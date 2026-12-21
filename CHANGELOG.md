@@ -2,6 +2,10 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## Unreleased
+
+- **Fixed**: on a busy machine, a call that passed its deadline could return `:cancelled`, which is not retryable, instead of `:timeout`.
+
 ## 0.1.1 (2026-12-21)
 
 The API is the same as in 0.1.0.

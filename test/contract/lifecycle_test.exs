@@ -41,6 +41,20 @@ defmodule Vortex.LifecycleTest do
       drained()
     end
 
+    test "a deadline that native code answers late is a timeout, not a cancellation", %{
+      path: path
+    } do
+      file = Vortex.open!(path)
+      Barrier.arm(:delivery)
+      call = Task.async(fn -> Vortex.read(file, timeout: 50) end)
+      gate = Barrier.await(:delivery)
+      # Past the deadline and the grace period, when the caller cancels its own job.
+      Process.sleep(50 + Vortex.Request.grace() + 100)
+      Barrier.release(gate)
+      assert {:error, %Error{code: :timeout, retryable: true}} = Task.await(call)
+      drained()
+    end
+
     test "explicit cancellation at first poll", %{path: path} do
       Barrier.arm(:first_poll)
       {:ok, job} = Native.file_open_path(path, self(), 5_000)

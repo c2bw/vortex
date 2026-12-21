@@ -103,6 +103,9 @@ defmodule Vortex.Request do
         Vortex.Native.job_cancel(job)
 
         receive do
+          # Cancelled by the line above because of the deadline, not by the caller. A
+          # publication that may have happened replies :commit_unknown instead.
+          {:vortex_reply, ^job, {:error, :cancelled}} -> {:error, :timeout}
           {:vortex_reply, ^job, result} -> result
         after
           @grace -> {:error, fallback}

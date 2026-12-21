@@ -109,7 +109,7 @@ are bounded independently by these stages, not by a single global figure.
 Every request-style call accepts `:timeout` in milliseconds (1 to 3,600,000). The
 native job starts its timer on submission and always sends exactly one terminal reply.
 The caller waits until the deadline plus a 250 ms grace, then cancels and waits at most
-one more grace period. Whatever terminal reply arrives is the single public outcome, so
+one more grace period. A job cancelled that way returns `:timeout`. Whatever other terminal reply arrives is the single public outcome, so
 a result that completed just before the deadline is returned rather than dropped. Only
 BEAM monotonic time is used; native timers receive relative durations.
 
