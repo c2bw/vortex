@@ -42,6 +42,12 @@ MIX_ENV=prod mix run --no-compile bench/abcd.exs --case take_100000 --test-misma
 MIX_ENV=prod mix run --no-compile scripts/scheduler_diag.exs --output /tmp/vortex-scheduler.json
 ```
 
+To compare with upstream Rust and the Python binding on public datasets, run `bench/public.exs`, which describes its layers. It downloads 225 MB once and takes about a minute after that.
+
+```sh
+MIX_ENV=prod mix run --no-compile bench/public.exs
+```
+
 The mismatch command should exit with a parity error. Use `--rows 10000000` for the larger timing profile and retain the complete raw JSON. Run the following campaigns individually, with adequate local disk for the large RSS fixtures.
 
 ```sh
