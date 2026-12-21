@@ -73,7 +73,7 @@ After each release, and before changing the version again, nothing under `test/f
 
 ## Combined package rehearsal
 
-On private pushes the packaged-consumer and packaged-alpine jobs provide separate receipts. The combined-package job validates commit, diff, lockfiles, packaged inputs and native archive digests. The verify-combined jobs install the same archive with compiler shims on Linux and macOS. Check those jobs on the intended release SHA. Nothing is published.
+`package.yml` runs on every push and in every release. The packaged-consumer and packaged-alpine jobs build the library on each platform and rehearse an install there: without Rust, with a corrupted archive, without the checksum file, and from source. The combined-package job checks that their commit, diff, lockfiles, packaged inputs and archives agree, and writes the checksum file with `scripts/checksums.sh`. The verify-combined jobs install the result. Nothing is published.
 
 For a local rehearsal, unpack the five same-run artifacts under receipts/private-candidate-<target> and use a fresh output directory.
 
@@ -82,15 +82,19 @@ python3 scripts/combined_candidate.py combined --assemble-from receipts
 HEX_OFFLINE=0 python3 scripts/combined_candidate.py combined
 ```
 
+## Installing the native library
+
+`lib/vortex/native_build.ex` decides between downloading and building, and lists the platforms. A checkout builds from source. A package downloads, and stops with instructions if it cannot: it never falls back to building, which is how 0.1.0 made everyone compile Rust. `mix hex.build` fails without `checksum-Elixir.Vortex.Native.exs`; rehearsals that add the file later set `VORTEX_PACKAGE_WITHOUT_CHECKSUMS=1`. That file is made for each release and is not committed. Never write it by hand.
+
 ## Releasing
 
 The version is `@version` in `mix.exs`. Also change it in `native/vortex_nif/Cargo.toml` and `Cargo.lock`, and, for a new minor version, in the install lines of `README.md`, `guides/getting_started.md` and `livebooks/vortex.livemd`. A test compares those lines with `mix.exs`.
 
 1. Replace "unreleased" in `CHANGELOG.md` with the date, commit and push. Wait for the `Check` workflow to pass.
-2. Download its `combined-private-package` artifact: the five archives in `prebuilt/`, and `checksum-Elixir.Vortex.Native.exs`. It is only made while the repository is private.
-3. Tag that commit `v<version>` and push the tag.
-4. Create a GitHub release for the tag with the five archives. The repository must be public, because Mix downloads them without signing in.
-5. Check that an archive downloads without signing in, for example with `curl -fIL`.
-6. Copy the checksum file to the root of the checkout. Without it, the package makes everyone build from source.
-7. Run `mix hex.build` and check that the checksum file is listed. Then run `mix hex.publish`, which also publishes the documentation.
-8. In a new project outside the checkout, install the package from Hex on a machine without Rust. Then remove the checksum file from the checkout.
+2. Tag that commit `v<version>` and push the tag. The `Release` workflow builds and tests all platforms again, makes the GitHub release with the five archives, downloads them back to write their checksums, and installs the resulting package from the release on each system. Wait for it to pass.
+3. In a clean checkout of the tag, run `mix deps.get`, then `scripts/checksums.sh`, which writes the checksum file from the archives of the release.
+4. Run `mix hex.publish`, which also publishes the documentation. It first runs `elixir scripts/check_release.exs package`, and stops unless the versions, tag, archives, checksums and contents of the package agree.
+5. Run the `Published package` workflow on the tag. It compares the package on Hex with the tag and installs it on each system without Rust.
+6. Remove the checksum file: with it, the checkout would use the released library instead of building your changes.
+
+If the `Release` workflow fails before making the GitHub release, fix the problem, move the tag and push it again. Once the release exists, its archives must not change: release a new patch version instead.

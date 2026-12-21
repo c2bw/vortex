@@ -1,0 +1,103 @@
+name: Release
+
+# Makes the GitHub release for a version tag, and the package for Hex from it. Publishing to Hex
+# stays a manual step: see CONTRIBUTING.md.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - run: elixir scripts/check_release.exs source
+
+  package:
+    needs: check
+    uses: ./.github/workflows/package.yml
+
+  # Uploads exactly the archives that were tested. Fails if the release exists: archives that
+  # people may have downloaded must never change.
+  github-release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: combined-private-package
+          path: combined
+      - run: (cd combined && sha256sum --check SHA256SUMS)
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "See the [changelog](https://hexdocs.pm/vortex/changelog.html)." \
+            combined/prebuilt/*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Downloads the archives again, as users do, and builds the package with their checksums.
+  hex-package:
+    needs: github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - uses: actions/download-artifact@v4
+        with:
+          name: combined-private-package
+          path: ${{ runner.temp }}/combined
+      - run: mix deps.get --check-locked
+      - run: scripts/checksums.sh
+      - run: diff "$RUNNER_TEMP/combined/checksum-Elixir.Vortex.Native.exs" checksum-Elixir.Vortex.Native.exs
+      - run: elixir scripts/check_release.exs package
+      - run: mix hex.build --output vortex.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hex-package
+          path: |
+            vortex.tar
+            checksum-Elixir.Vortex.Native.exs
+          if-no-files-found: error
+          retention-days: 30
+
+  install:
+    needs: hex-package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-package
+      - run: HEX_OFFLINE=0 python scripts/combined_candidate.py vortex.tar --released

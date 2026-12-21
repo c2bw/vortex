@@ -1,6 +1,10 @@
 name: Check
 
-on: [push, pull_request]
+on:
+  push:
+    # Tags run release.yml instead.
+    branches: ['**']
+  pull_request:
 
 permissions:
   contents: read
@@ -138,131 +142,6 @@ jobs:
       - run: mix deps.get --check-locked
       - run: scripts/consumers.sh
 
-  packaged-consumer:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The oldest runners, because a library needs at least the glibc it was built with.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            extension: so
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            extension: so
-          - os: macos-15
-            target: aarch64-apple-darwin
-            extension: dylib
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
-        id: cargo
-        with:
-          path: |
-            ~/.cargo/registry
-            _build/cargo
-          key: cargo-${{ matrix.os }}-release-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
-      - uses: erlef/setup-beam@v1
-        with:
-          otp-version: '29'
-          elixir-version: '1.20'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - run: mix deps.get --check-locked
-      # The rehearsal builds offline, and rustler's `cargo metadata` needs the crates of every
-      # platform, not only those that the build below downloads.
-      - run: cargo fetch --manifest-path native/vortex_nif/Cargo.toml --locked
-      - run: python scripts/third_party_notices.py --check
-      - run: cargo build --manifest-path native/vortex_nif/Cargo.toml --locked --release
-      - uses: actions/cache/save@v4
-        if: steps.cargo.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            _build/cargo
-          key: cargo-${{ matrix.os }}-release-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
-      - run: |
-          HEX_OFFLINE=0 CARGO_NET_OFFLINE=true python scripts/private_rehearsal.py \
-            "$CARGO_TARGET_DIR/release/libvortex_nif.${{ matrix.extension }}" \
-            release-artifacts/candidate --target "${{ matrix.target }}" --max-glibc 2.35
-      - uses: actions/upload-artifact@v4
-        if: github.event.repository.private && github.event_name == 'push'
-        with:
-          name: private-candidate-${{ matrix.target }}
-          path: release-artifacts/candidate
-          if-no-files-found: error
-          retention-days: 14
-
-  # GitHub's own steps do not run inside Alpine on ARM, so this one starts the container itself.
-  packaged-alpine:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: _build/alpine
-          key: cargo-${{ matrix.target }}-release-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
-      - run: scripts/alpine.sh release-artifacts/candidate
-      - uses: actions/upload-artifact@v4
-        if: github.event.repository.private && github.event_name == 'push'
-        with:
-          name: private-candidate-${{ matrix.target }}
-          path: release-artifacts/candidate
-          if-no-files-found: error
-          retention-days: 14
-
-  combined-package:
-    if: github.event.repository.private && github.event_name == 'push'
-    needs: [packaged-consumer, packaged-alpine]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
-        with:
-          otp-version: '29'
-          elixir-version: '1.20'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: private-candidate-*
-          path: receipts
-      - run: python scripts/combined_candidate.py combined --assemble-from receipts
-      - uses: actions/upload-artifact@v4
-        with:
-          name: combined-private-package
-          path: combined
-          retention-days: 7
-
-  verify-combined:
-    needs: combined-package
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
-        with:
-          otp-version: '29'
-          elixir-version: '1.20'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - uses: actions/download-artifact@v4
-        with:
-          name: combined-private-package
-          path: combined
-      - run: HEX_OFFLINE=0 python scripts/combined_candidate.py combined
+  # Builds, installs and combines the package for every platform, as a release does.
+  package:
+    uses: ./.github/workflows/package.yml

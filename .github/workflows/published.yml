@@ -1,0 +1,42 @@
+name: Published package
+
+# Run by hand after publishing to Hex, with the tag of the release selected as the branch.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  contents:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - run: mix deps.get --check-locked
+      - run: scripts/checksums.sh
+      - run: elixir scripts/check_release.exs published
+
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: |
+          version="$(sed -n 's/.*@version "\(.*\)"/\1/p' mix.exs)"
+          curl -fsSL -o vortex.tar "https://repo.hex.pm/tarballs/vortex-$version.tar"
+      - run: HEX_OFFLINE=0 python scripts/combined_candidate.py vortex.tar --released

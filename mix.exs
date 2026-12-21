@@ -79,6 +79,7 @@ defmodule Vortex.MixProject do
         {:stream_data, "~> 1.4", only: :test}
       ],
       aliases: [
+        "hex.publish": [&check_release/1, "hex.publish"],
         check: [
           "format --check-formatted",
           "compile --warnings-as-errors",
@@ -129,6 +130,16 @@ defmodule Vortex.MixProject do
           "mix.exs"
         ] ++ checksums
     ]
+  end
+
+  # Refuses to publish anything but a complete release. Documentation and reverts need no check.
+  defp check_release(_args) do
+    if "docs" not in System.argv() and "--revert" not in System.argv() do
+      {_, status} =
+        System.cmd("elixir", ["scripts/check_release.exs", "package"], into: IO.stream())
+
+      if status != 0, do: Mix.raise("Not published: the release check failed")
+    end
   end
 
   def cli, do: [preferred_envs: [check: :test]]

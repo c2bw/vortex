@@ -1,9 +1,15 @@
-"""Assemble the private rehearsals or test the same merged package on a native runner."""
+"""Assemble the rehearsals of every platform, or install a package on a native runner.
+
+combined_candidate.py <bundle> --assemble-from <receipts>   merge them into one package
+combined_candidate.py <bundle>                              install it, from a local mirror
+combined_candidate.py <package.tar> --released              install it, from the GitHub release
+"""
 import argparse
+import contextlib
 import functools
 import hashlib
 import http.server
-import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -12,6 +18,19 @@ import threading
 import private_rehearsal as r
 
 PACKAGE = f"vortex-{r.VERSION}-private.tar"
+
+
+@contextlib.contextmanager
+def serve(directory):
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(directory))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def assemble(inputs, output):
@@ -28,12 +47,14 @@ def assemble(inputs, output):
                                    hashlib.sha256(b"").hexdigest(), None)
         if set(records) != set(r.TARGET_ASSETS):
             raise ValueError("Incomplete target set")
-        lines = [
-            f'  {json.dumps(item["archive"])} => "sha256:{item["archive_sha256"]}"'
-            for _, item in sorted(records.items())
-        ]
+        # The same script as for a release, so that it is tested on every push.
+        with serve(output) as url:
+            r.run(["scripts/checksums.sh"], r.ROOT, dict(os.environ, VORTEX_PRECOMPILED_BASE_URL=f"{url}/prebuilt"))
         manifest = output / r.CHECKSUM
-        manifest.write_text("%{\n" + ",\n".join(lines) + "\n}\n")
+        shutil.move(r.ROOT / r.CHECKSUM, manifest)
+        for record in records.values():
+            entry = f'"{record["archive"]}" => "sha256:{record["archive_sha256"]}"'
+            assert entry in manifest.read_text(), entry
         shutil.copyfile(manifest, staged / r.CHECKSUM)
         package = output / PACKAGE
         r.run(["mix", "hex.build", "--output", str(package)], staged)
@@ -54,24 +75,26 @@ def verify(bundle):
         work = Path(tmp)
         r.extract_package(bundle / PACKAGE, work / "audit")
         assert (work / "audit" / r.CHECKSUM).read_bytes() == (bundle / r.CHECKSUM).read_bytes()
-        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(bundle))
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-            thread = threading.Thread(target=server.serve_forever)
-            thread.start()
-            try:
-                mirror = f"http://127.0.0.1:{server.server_port}/prebuilt"
-                r.probe_prebuilt(bundle / PACKAGE, work / "consumer", mirror, True)
-            finally:
-                server.shutdown()
-                thread.join()
+        with serve(bundle) as url:
+            r.probe_prebuilt(bundle / PACKAGE, work / "consumer", f"{url}/prebuilt", True)
+
+
+def verify_released(package):
+    if not __debug__:
+        raise RuntimeError("Verification requires Python assertions")
+    with tempfile.TemporaryDirectory() as tmp:
+        r.probe_prebuilt(package, Path(tmp) / "consumer", None, True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--assemble-from", type=Path)
+    parser.add_argument("--released", action="store_true")
     args = parser.parse_args()
     if args.assemble_from:
         assemble(args.assemble_from.resolve(), args.bundle.resolve())
+    elif args.released:
+        verify_released(args.bundle.resolve())
     else:
         verify(args.bundle.resolve())
