@@ -40,6 +40,7 @@ defmodule VortexS3Live do
       {"deadlines during an upload", &deadlines/1},
       {"killed writer", &killed/1},
       {"partitioned dataset", &dataset/1},
+      {"deleting one file", &delete/1},
       {"replaced file is noticed", &replaced/1},
       {"missing file and bucket", &missing/1},
       {"wrong secret key", &secret/1}
@@ -174,6 +175,25 @@ defmodule VortexS3Live do
     equal!(Enum.sum(groups["total"]), 4_501_500)
   end
 
+  defp delete(%{client: client} = context) do
+    folder = context.prefix <> "delete/"
+    names = ["a.vortex", "a.vortex.old", "run_id=abc/a b+c.vortex", "run_id=abc/a b+c%.vortex"]
+    for name <- names, do: Vortex.write!(object(context, "delete/" <> name), id: [1])
+    files = fn -> for %{key: key} <- Storage.list!(client, folder), do: URI.decode(key) end
+
+    Enum.reduce(names, Enum.sort(files.()), fn name, stored ->
+      equal!((folder <> name) in stored, true)
+      for _ <- 1..2, do: :ok = Storage.delete(client, folder <> name)
+      equal!(code(Vortex.open(object(context, "delete/" <> name))), :not_found)
+      left = List.delete(stored, folder <> name)
+      equal!(Enum.sort(files.()), left)
+      left
+    end)
+
+    :ok = write(context, "delete/a.vortex", [2], [])
+    equal!(stored(context, "delete/a.vortex"), [2])
+  end
+
   defp replaced(context) do
     Vortex.write!(object(context, "replaced.vortex"), id: Enum.to_list(1..200_000))
     client = client(cache_bytes: 0)
@@ -205,7 +225,8 @@ defmodule VortexS3Live do
       for result <- [
             Vortex.open(Storage.object(client, context.prefix <> "small.vortex")),
             Vortex.write(Storage.object(client, key), id: [1]),
-            Storage.list(client, context.prefix)
+            Storage.list(client, context.prefix),
+            Storage.delete(client, context.prefix <> "small.vortex")
           ],
           do: equal!(code(result), :permission_denied)
     end

@@ -77,6 +77,13 @@ ambiguous, pass the ID from the `:commit_unknown` error's details to
 returns `{:ok, :unconfirmed}`. A concurrent overwrite or deletion can remove
 evidence of an earlier successful write.
 
+`Vortex.Storage.delete/3` removes one object. Deleting an absent object succeeds, so after
+`:timeout` or `:io`, when the object may or may not be gone, call it again. Files that are open
+on the object give `:source_changed` on their next read, so stop readers first or let them
+handle it. With bucket versioning, open files keep working and the object remains as an older
+version that still takes up space. Writing never deletes objects: remove those that a failed
+write with `:partition_by` left behind yourself, from `details.remaining` of the error.
+
 Interrupted multipart uploads trigger an abort for their known upload ID.
 Inspect `:pending_multipart_uploads` and `:multipart_cleanup_failures` in
 `Vortex.Storage.stats/1`. Configure a bucket lifecycle rule to expire

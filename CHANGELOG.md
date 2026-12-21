@@ -4,6 +4,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 
 ## Unreleased
 
+- **Added**: `Vortex.Storage.delete/3` deletes one object from S3-compatible storage.
 - **Fixed**: on a busy machine, a call that passed its deadline could return `:cancelled`, which is not retryable, instead of `:timeout`.
 
 ## 0.1.1 (2026-12-21)

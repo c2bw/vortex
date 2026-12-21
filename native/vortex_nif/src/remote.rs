@@ -129,6 +129,17 @@ impl Cache {
         self.bytes += size;
         self.entries.push_back((key, data));
     }
+
+    /// Drops the ranges of an object, whatever its identity.
+    fn forget(&mut self, object: &str) {
+        self.entries
+            .retain(|(key, _)| key.object.as_ref() != object);
+        self.bytes = self
+            .entries
+            .iter()
+            .map(|(_, entry)| entry.len() as u64)
+            .sum();
+    }
 }
 
 enum Store {
@@ -237,6 +248,8 @@ fn new_storage(
             .with_allow_http(allow_http)
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
+            // One DELETE request for one key, not a POST that takes a list of keys.
+            .with_disable_bulk_delete(true)
             .with_retry(RetryConfig {
                 max_retries: 0,
                 ..Default::default()

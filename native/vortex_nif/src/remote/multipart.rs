@@ -10,8 +10,8 @@ use object_store::client::{HttpClient, HttpRequest};
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
-    Attribute, Attributes, GetOptions, MultipartId, ObjectStore, PutMode, PutMultipartOptions,
-    PutOptions,
+    Attribute, Attributes, GetOptions, MultipartId, ObjectStore, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use quick_xml::{Reader, events::Event};
@@ -325,6 +325,29 @@ impl S3 {
             Err(error) => Err(store_error(&error, false)),
         }
     }
+
+    async fn delete(&self, path: &Path) -> Result<(), Failure> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match self.client.delete(path).await {
+            Ok(()) => Ok(()),
+            Err(error) => deleted(&error),
+        }
+    }
+}
+
+/// S3 confirms the deletion of an absent object, but some servers answer that it is missing. Any
+/// other 404, such as that of a missing bucket, is an error: nothing shows that the object is gone.
+fn deleted(error: &object_store::Error) -> Result<(), Failure> {
+    if let object_store::Error::NotFound { source, .. } = error
+        && source.to_string().contains("<Code>NoSuchKey</Code>")
+    {
+        return Ok(());
+    }
+    Err(match store_error(error, false) {
+        // A 409 or 412 says that the server was busy with the object, not that it exists.
+        Failure::Exists | Failure::Changed => Failure::Temporary,
+        failure => failure,
+    })
 }
 
 fn ambiguous(failure: Failure) -> Failure {
@@ -751,6 +774,31 @@ fn storage_reconcile(
     })
 }
 
+/// Deletes one object. An absent object counts as deleted, so repeating this is safe.
+#[rustler::nif]
+fn storage_delete(
+    env: Env,
+    storage: ResourceArc<Storage>,
+    key: String,
+    owner: LocalPid,
+    timeout: u64,
+) -> Result<ResourceArc<request::Job>, Atom> {
+    let remote = storage.get()?;
+    let client = s3(&storage)?;
+    check_key(&key)?;
+    request::submit(env, owner, timeout, async move {
+        client
+            .delete(&Path::from(key.as_str()))
+            .await
+            .map_err(Failure::code)?;
+        // The same bytes written again may get the same ETag, which would match these ranges.
+        if let Ok(mut cache) = remote.cache.lock() {
+            cache.forget(&key);
+        }
+        Ok(atoms::ok())
+    })
+}
+
 /// The most objects that one listing returns, about 2,000 requests.
 const MAX_LISTED: usize = 2_000_000;
 
@@ -799,7 +847,22 @@ fn storage_list(
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure, completion_body};
+    use super::{Failure, completion_body, deleted};
+
+    #[test]
+    fn only_a_missing_key_counts_as_deleted() {
+        let not_found = |body: &str| object_store::Error::NotFound {
+            path: "bucket/NoSuchKey.vortex".into(),
+            source: format!("DELETE http://host/bucket/NoSuchKey.vortex - 404: {body}").into(),
+        };
+        assert_eq!(
+            deleted(&not_found("<Error><Code>NoSuchKey</Code></Error>")),
+            Ok(())
+        );
+        for body in ["<Error><Code>NoSuchBucket</Code></Error>", "", "not here"] {
+            assert_eq!(deleted(&not_found(body)), Err(Failure::NotFound));
+        }
+    }
 
     #[test]
     fn completion_requires_a_result_and_handles_embedded_errors() {

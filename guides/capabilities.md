@@ -59,7 +59,7 @@ Tier 0–2 describe the file, scan and array primitives exposed by this binding.
 | Capability | Tier | Upstream symbol | Elixir API | Execution | State | Stability | Test | Limits |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | http-range | — | VortexReadAt | Vortex.Storage.new/1, Vortex.open/2 | native | implemented | stable | test/integration/storage_test.exs (E1) |  |
-| s3-range-put | — | VortexReadAt | Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.open/2 | native | implemented | preview | test/integration/s3_test.exs (E3) | Objects above the configured threshold use multipart upload. Live R2 verification is pending |
+| s3-range-put | — | VortexReadAt | Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.Storage.delete/3, Vortex.open/2 | native | implemented | preview | test/integration/s3_test.exs (E3) | Objects above the configured threshold use multipart upload. Live R2 verification is pending |
 | s3-multipart | — | MultipartStore, AwsAuthorizer | Vortex.Storage.write/4, Vortex.Storage.write_stream/4, Vortex.Storage.reconcile/4 | native | implemented | preview | test/integration/s3_multipart_test.exs (E3) | The encoded object is staged on local disk before upload. Live R2 verification is pending |
 
 ## Library extras

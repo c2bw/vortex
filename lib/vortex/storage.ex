@@ -35,7 +35,7 @@ defmodule Vortex.Storage do
   Use `:allow_http` for local test servers, `:cache_bytes` to set the
   per-client range cache capacity, and `:staging_dir` to set the directory
   used for local S3 upload staging (default: system temporary directory).
-  Pass `:session` to apply a `Vortex.Session` to every open, write and
+  Pass `:session` to apply a `Vortex.Session` to every open, write, list, delete and
   reconcile made through this client.
   """
   @spec new(keyword()) :: {:ok, t()} | {:error, Error.t()}
@@ -176,6 +176,64 @@ defmodule Vortex.Storage do
   @doc "Lists objects or raises a typed error. See `list/3`."
   @spec list!(t(), String.t(), keyword()) :: [%{key: String.t(), bytes: non_neg_integer()}]
   def list!(client, prefix \\ "", opts \\ []), do: Error.unwrap!(list(client, prefix, opts))
+
+  @doc """
+  Deletes one object.
+
+      :ok = Vortex.Storage.delete(client, "events/2026/a.vortex")
+
+  An object that does not exist also gives `:ok`, so calling this again is safe. Do that after a
+  `:timeout` or `:io` error, when the object may or may not be gone. Takes `:timeout`. Only the
+  `:s3` backend can delete.
+
+  A missing bucket gives `:not_found`, and credentials that may not delete give
+  `:permission_denied`. An invalid key, such as an empty one or one that ends with `/`, gives
+  `:io` without a request to the server: a key never stands for a folder, a prefix or the bucket.
+
+  ## Keys from a listing
+
+  The key names the same object as in `object/2` and `write/4`. These store the characters
+  ``% ~ # * ? | \\ ^ " ` < > [ ] { }`` of a key percent-encoded, and `list/3` returns keys as they
+  are stored. Decode a listed key first, or a key with `%` in it names another object, whose
+  absence also gives `:ok`:
+
+      for %{key: key} <- Vortex.Storage.list!(client, "events/2025/") do
+        :ok = Vortex.Storage.delete(client, URI.decode(key))
+      end
+
+  Do this only for objects that this library wrote. Another program may have stored `%` or another
+  of these characters as they are. This client can neither open nor delete such an object, and
+  the decoded key could name a different one.
+
+  ## Open files
+
+  A file that is open when its object is deleted stays open, but reading it gives
+  `:source_changed`. Ranges that another client has cached can still be read there. In a bucket
+  with versioning, an open file keeps reading its version.
+
+  ## Versioned buckets
+
+  A bucket with versioning normally keeps the object as an older version behind a delete marker.
+  It can no longer be opened or listed here, but it still takes up space and can be restored.
+  This function does not remove versions; a lifecycle rule of the bucket can.
+  """
+  @spec delete(t(), String.t(), keyword()) :: :ok | {:error, Error.t()}
+  def delete(%__MODULE__{reference: reference} = client, key, opts \\ []) when is_binary(key) do
+    timeout = Options.request!(opts)[:timeout]
+    submit = &Native.storage_delete(reference, key, &1, &2)
+
+    Vortex.Telemetry.with_storage(client, :delete, fn ->
+      with {:ok, :ok} <-
+             Request.call(:delete, timeout, submit, :timeout, client.session)
+             |> missing_bucket()
+             |> Error.at(key),
+           do: :ok
+    end)
+  end
+
+  @doc "Deletes one object or raises a typed error. See `delete/3`."
+  @spec delete!(t(), String.t(), keyword()) :: :ok
+  def delete!(client, key, opts \\ []), do: Error.unwrap!(delete(client, key, opts))
 
   @doc "Closes the client to new operations. Open files retain their existing leases."
   @spec close(t()) :: :ok | {:error, Error.t()}
@@ -412,7 +470,7 @@ defmodule Vortex.Storage do
     result
   end
 
-  # Neither listing nor writing needs an object to exist.
+  # Neither listing, writing nor deleting needs an object to exist.
   defp missing_bucket({:error, %Error{code: :not_found}} = error),
     do: Error.with_hint(error, "the bucket does not exist")
 

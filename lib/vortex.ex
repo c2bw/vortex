@@ -875,7 +875,7 @@ defmodule Vortex do
 
     * on disk, the new files of this call are removed again. Files that `overwrite: true` has
       replaced cannot be brought back, and stay;
-    * in a storage client, the objects before it stay, because the client never deletes;
+    * in a storage client, the objects before it stay, because writing never deletes objects;
     * `details.remaining` of the error lists the files of this call that stayed, if any.
 
   A crash of the VM at that moment can also leave some of the files. For a dataset that must never

@@ -16,7 +16,7 @@ message.
 | `file_open_path`, `file_open_object`, `file_metadata`, `storage_list` | Path length and NUL check, spawn |
 | `scan_collect`, `scan_count`, `scan_reduce`, `scan_group`, `scan_top`, `cursor_next`, `file_take_prepared` | Lease clone, owner/state check, spawn |
 | `writer_append`, `writer_finish` | Owner check, spawn |
-| `array_to_binary`, `storage_write`, `storage_publish_stage`, `storage_reconcile` | Owner/size check, spawn |
+| `array_to_binary`, `storage_write`, `storage_publish_stage`, `storage_reconcile`, `storage_delete` | Owner/size check, spawn |
 | `reference_submit` | Test-only reference fixture, spawn |
 
 ## Normal scheduler: constant-time state

@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -12,12 +13,44 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 import boto3
 from moto.moto_server.werkzeug_app import DomainDispatcherApplication, create_backend_app
 from werkzeug.serving import WSGIRequestHandler, make_server
 from provider_verify import cleanup, read_download, sha256_file, verify_e7, verify_multipart, verify_smoke
+
+
+SECRETS = {"test": "test", "cred-a": "secret-a", "cred-b": "secret-b"}
+
+
+def signature_error(env, path):
+    """Checks the signature of a request without a query, which Moto does not. Returns an error code."""
+    fields = dict(
+        field.strip().split("=", 1)
+        for field in env.get("HTTP_AUTHORIZATION", "").removeprefix("AWS4-HMAC-SHA256 ").split(",")
+        if "=" in field
+    )
+    key_id, *scope = fields.get("Credential", "").split("/")
+    if key_id not in SECRETS:
+        return "InvalidAccessKeyId"
+    names = fields["SignedHeaders"].split(";")
+    headers = "".join(
+        f"{name}:{env.get('HTTP_' + name.upper().replace('-', '_'), env.get(name.upper().replace('-', '_'), ''))}\n"
+        for name in names
+    )
+    canonical = "\n".join((
+        env["REQUEST_METHOD"], quote(path, safe="/-._~"), "", headers, ";".join(names),
+        env.get("HTTP_X_AMZ_CONTENT_SHA256", ""),
+    ))
+    text = "\n".join((
+        "AWS4-HMAC-SHA256", env["HTTP_X_AMZ_DATE"], "/".join(scope),
+        hashlib.sha256(canonical.encode()).hexdigest(),
+    ))
+    key = ("AWS4" + SECRETS[key_id]).encode()
+    for part in (*scope, text):
+        key = hmac.digest(key, part.encode(), "sha256")
+    return None if hmac.compare_digest(key.hex(), fields["Signature"]) else "SignatureDoesNotMatch"
 
 
 class MultipartFaults:
@@ -35,6 +68,8 @@ class MultipartFaults:
         self.single_puts = Counter()
         self.creates = Counter()
         self.aborts = Counter()
+        self.deletes = Counter()
+        self.bulk_deletes = 0
         self.part_sizes = {}
 
     @staticmethod
@@ -70,6 +105,25 @@ class MultipartFaults:
                     self.single_puts[path] += 1
                 elif method == "POST" and "uploads" in parse_qs(env["QUERY_STRING"], keep_blank_values=True):
                     self.creates[path] += 1
+
+        if method == "POST" and "delete" in parse_qs(env["QUERY_STRING"], keep_blank_values=True):
+            with self.lock:
+                self.bulk_deletes += 1
+        if method == "DELETE" and not upload:
+            with self.lock:
+                self.deletes[path] += 1
+                first = self.deletes[path] == 1
+            if error := signature_error(env, path):
+                return self.reply(start_response, "403 Forbidden", error)
+            if path.endswith("/denied-delete.vortex") and first:
+                return self.reply(start_response, "403 Forbidden", "AccessDenied")
+            if path.endswith("/busy-delete.vortex") and first:
+                return self.reply(start_response, "409 Conflict", "OperationAborted")
+            if path.endswith("/strict-delete.vortex"):
+                # Some servers do not confirm the deletion of an absent object.
+                return self.reply(start_response, "404 Not Found", "NoSuchKey")
+            if path.endswith("/slow-delete.vortex") and first:
+                time.sleep(1)
 
         if (
             method == "GET" and env.get("HTTP_RANGE")
@@ -166,11 +220,20 @@ def run_campaign(signals, output):
             aws_access_key_id="test", aws_secret_access_key="test",
         )
         s3.create_bucket(Bucket=bucket)
+        s3.create_bucket(Bucket="vortex-versioned")
+        s3.put_bucket_versioning(Bucket="vortex-versioned", VersioningConfiguration={"Status": "Enabled"})
         env = dict(
             os.environ, VORTEX_S3_ENDPOINT=endpoint, VORTEX_S3_BUCKET=bucket,
             VORTEX_PROVIDER_SIGNALS=str(signals),
         )
         subprocess.run(["mix", "test", "--only", "s3", "--warnings-as-errors"], env=env, check=True)
+
+        # The library deletes one key per request, and a versioned bucket keeps what was deleted.
+        assert faults.bulk_deletes == 0
+        assert faults.deletes[f"/{bucket}/delete/runs/run_id=abc/a b+c.vortex"] == 2
+        assert faults.deletes[f"/{bucket}/"] == faults.deletes[f"/{bucket}"] == 0
+        versions = s3.list_object_versions(Bucket="vortex-versioned")
+        assert len(versions["Versions"]) == len(versions["DeleteMarkers"]) == 1
 
         # Only the disposable test bucket is enumerated.
         deadline = time.monotonic() + 5

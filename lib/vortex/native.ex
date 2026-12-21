@@ -171,6 +171,8 @@ defmodule Vortex.Native do
   def storage_list(_storage, _prefix, _max_objects, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def storage_delete(_storage, _key, _owner, _timeout), do: :erlang.nif_error(:nif_not_loaded)
+
   def storage_publish_stage(_storage, _key, _staged, _settings, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)
 

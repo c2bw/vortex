@@ -937,7 +937,7 @@
       "id": "s3-range-put",
       "tier": null,
       "symbol": "VortexReadAt",
-      "binding": "Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.open/2",
+      "binding": "Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.Storage.delete/3, Vortex.open/2",
       "source": "https://docs.rs/vortex/0.97.0/vortex/io/index.html",
       "status": "implemented",
       "stability": "preview",
