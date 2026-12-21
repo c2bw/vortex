@@ -121,7 +121,8 @@ defmodule Vortex.Writer do
       Enum.any?(metadata, fn {key, _} -> byte_size(key) not in 1..64 end) ->
         raise ArgumentError, "a :metadata name has 1 to 64 bytes"
 
-      Enum.sum_by(metadata, fn {_, value} -> byte_size(value) end) > @max_metadata_bytes ->
+      Enum.reduce(metadata, 0, fn {_, value}, sum -> sum + byte_size(value) end) >
+          @max_metadata_bytes ->
         raise ArgumentError, ":metadata holds at most 16 MiB"
 
       true ->

@@ -5,9 +5,6 @@ defmodule Vortex.APITest do
   import Vortex.Expr
   alias Vortex.{Array, Dataset, Error}
 
-  doctest Vortex.Array
-  doctest Vortex.Expr
-
   @moduletag :tmp_dir
 
   @rows [

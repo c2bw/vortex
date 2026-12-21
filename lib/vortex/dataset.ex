@@ -209,7 +209,11 @@ defmodule Vortex.Dataset do
         true ->
           # Only keys that every file has, and that are not columns of the files already.
           held = Enum.map(fields, &elem(&1, 0))
-          shared = values |> Enum.map(&Map.keys/1) |> Enum.reduce(&(&2 -- (&2 -- &1)))
+
+          shared =
+            values
+            |> Enum.map(&Map.keys/1)
+            |> Enum.reduce(fn keys, common -> Enum.filter(common, &(&1 in keys)) end)
 
           order =
             sources

@@ -75,7 +75,7 @@ defmodule Vortex.DatasetTest do
       none = Vortex.filter(events, Vortex.expr(year == 1999))
       assert Vortex.count!(none) == 0
       assert columns(Vortex.collect!(none)) == %{"id" => [], "year" => [], "month" => []}
-      assert Enum.sum_by(Vortex.stream!(none), &Array.length/1) == 0
+      assert none |> Vortex.stream!() |> Enum.map(&Array.length/1) |> Enum.sum() == 0
       assert Vortex.aggregate!(none, n: :count, top: {:max, :id}) == %{n: 0, top: nil}
       assert code(Vortex.count(Vortex.filter(events, Vortex.expr(year == "x")))) == :type_mismatch
       assert code(Vortex.collect(Vortex.select(none, [:nope]))) == :invalid_expression

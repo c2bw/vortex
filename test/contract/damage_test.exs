@@ -20,7 +20,7 @@ defmodule Vortex.DamageTest do
       |> Enum.map(fn _ -> Task.async(fn -> Damage.run(inputs, seconds: 60) end) end)
       |> Task.await_many(200_000)
 
-    IO.puts("damaged files: #{Enum.sum_by(results, &elem(&1, 0))}")
+    IO.puts("damaged files: #{results |> Enum.map(&elem(&1, 0)) |> Enum.sum()}")
     assert Enum.flat_map(results, &elem(&1, 1)) == []
   end
 end
