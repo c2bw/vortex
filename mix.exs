@@ -92,7 +92,12 @@ defmodule Vortex.MixProject do
   end
 
   defp package do
-    checksums = Path.wildcard("checksum-Elixir.Vortex.Native.exs")
+    # Listed even when it is missing, so that Hex refuses to build a package without it. Only the
+    # rehearsals, which add their own file later, may leave it out.
+    checksums =
+      if System.get_env("VORTEX_PACKAGE_WITHOUT_CHECKSUMS") == "1",
+        do: [],
+        else: ["checksum-Elixir.Vortex.Native.exs"]
 
     [
       licenses: ["MIT"],

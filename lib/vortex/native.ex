@@ -15,42 +15,17 @@ defmodule Vortex.Native do
       Application.compile_env(:vortex, :precompiled_base_url) ||
       "https://github.com/c2bw/vortex/releases/download/v#{version}"
 
-  checksum_file = Path.expand("../../checksum-Elixir.Vortex.Native.exs", __DIR__)
-  force_source? = System.get_env("VORTEX_BUILD_FROM_SOURCE") in ["1", "true"]
-  use_prebuilt? = not force_source? and File.exists?(checksum_file)
-  nif_version = "2.16"
+  force_source? =
+    System.get_env("VORTEX_BUILD_FROM_SOURCE") in ["1", "true"] or
+      System.get_env("RUSTLER_PRECOMPILED_FORCE_BUILD_ALL") in ["1", "true"] or
+      Application.compile_env(:rustler_precompiled, :force_build_all, false) == true or
+      Application.compile_env(:rustler_precompiled, [:force_build, :vortex], false) == true
 
-  supported_targets = [
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "aarch64-apple-darwin"
-  ]
+  root = Path.expand("../..", __DIR__)
+  # Also while the file is missing, so that adding it compiles this module again.
+  @external_resource Path.join(root, Vortex.NativeBuild.checksum_file())
 
-  targets =
-    if use_prebuilt? do
-      @external_resource checksum_file
-
-      case Code.string_to_quoted!(File.read!(checksum_file)) do
-        {:%{}, _, entries} ->
-          Enum.filter(supported_targets, fn target ->
-            archive = "libvortex_nif-v#{version}-nif-#{nif_version}-#{target}.so.tar.gz"
-
-            case List.keyfind(entries, archive, 0) do
-              {^archive, "sha256:" <> digest} -> Regex.match?(~r/\A[0-9a-f]{64}\z/, digest)
-              _ -> false
-            end
-          end)
-
-        _ ->
-          raise "expected a checksum map in #{checksum_file}"
-      end
-    else
-      ["x86_64-unknown-linux-gnu"]
-    end
-
-  if targets == [], do: raise("no supported Vortex prebuilt checksums in #{checksum_file}")
+  build = Vortex.NativeBuild.choose!(root, version, force_source?, RustlerPrecompiled.target())
 
   # The library reads its configuration through this module while it is being loaded.
   require Vortex.RuntimeConfig
@@ -60,9 +35,9 @@ defmodule Vortex.Native do
     crate: "vortex_nif",
     base_url: base_url,
     version: version,
-    nif_versions: [nif_version],
-    targets: targets,
-    force_build: not use_prebuilt?,
+    nif_versions: [Vortex.NativeBuild.nif_version()],
+    targets: Vortex.NativeBuild.targets(),
+    force_build: build == :source,
     mode: build_mode,
     load_data_fun: {Vortex.RuntimeConfig, :load_data}
 

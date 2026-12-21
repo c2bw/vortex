@@ -8,3 +8,5 @@
 /release-artifacts/
 /tmp/
 __pycache__/
+# Made for each release by scripts/checksums.sh. Without it, a checkout builds from source.
+/checksum-Elixir.Vortex.Native.exs

@@ -5,10 +5,19 @@ Use this decision tree to diagnose common failures quickly from the typed `%Vort
 ```
 Symptom / Error
 ├── Compilation or load fails
-│   ├── "checksum" mismatch on precompiled install
-│   │   └─ Verify VORTEX_PRECOMPILED_BASE_URL / mirror integrity and checksum-Elixir.Vortex.Native.exs
-│   ├── Missing precompiled target for OS/arch/NIF ABI
-│   │   └─ Install Rust (see rust-toolchain.toml) and set VORTEX_BUILD_FROM_SOURCE=1
+│   ├── "integrity check failed because the checksum of files does not match"
+│   │   └─ A damaged download or a wrong mirror. Check VORTEX_PRECOMPILED_BASE_URL, and delete the cached
+│   │      archive: ~/.cache/rustler_precompiled (Linux) or ~/Library/Caches/rustler_precompiled (macOS)
+│   ├── "Error while downloading precompiled NIF"
+│   │   └─ GitHub is out of reach. Set HTTPS_PROXY, or VORTEX_PRECOMPILED_BASE_URL to a mirror of the archives
+│   ├── "no precompiled native library for ..."
+│   │   └─ Install Rust and a C++ compiler, then VORTEX_BUILD_FROM_SOURCE=1 mix deps.compile vortex --force
+│   ├── "lacks checksum-Elixir.Vortex.Native.exs"
+│   │   └─ A mistake in the published package: please report it. Building from source works meanwhile
+│   ├── "GLIBC_2.35 not found" when the library loads
+│   │   └─ The system is older than Ubuntu 22.04 or Debian 12. Upgrade it, or build from source on it
+│   ├── Compiling 0.1.0 runs Cargo or fails without it
+│   │   └─ That package lacked its checksums. Upgrade to 0.1.1
 │   ├── "failed to find tool" or "Unable to find libclang" in a source build
 │   │   └─ Install a C++ compiler and libclang; on Alpine, apk add build-base clang-dev
 │   └── Missing optional adapter (Explorer, Nx, Kino) -> :unsupported_operation

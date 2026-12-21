@@ -18,11 +18,12 @@ profiles=("$@")
 cleanup() { if [ -z "${VORTEX_CONSUMER_WORK:-}" ]; then rm -rf "$work"; fi; }
 trap cleanup EXIT
 
-(cd "$root" && MIX_ENV=prod mix hex.build --unpack -o "$work/vortex" >/dev/null)
+(cd "$root" && VORTEX_PACKAGE_WITHOUT_CHECKSUMS=1 MIX_ENV=prod mix hex.build --unpack -o "$work/vortex" >/dev/null)
 test -f "$work/vortex/native/vortex_nif/Cargo.lock"
 test ! -e "$work/vortex/test"
 echo "packaged source: $work/vortex ($(find "$work/vortex" -type f | wc -l) files)"
 
+export VORTEX_BUILD_FROM_SOURCE=1
 export VORTEX_SOURCE="$work/vortex"
 export VORTEX_EXAMPLE_DIR="$work/data"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/native/vortex_nif/target}"

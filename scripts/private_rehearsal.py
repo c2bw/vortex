@@ -5,7 +5,8 @@ Exercises on the unpacked Hex tarball outside the repository:
   1. Normal precompiled install from a loopback private mirror with Rust unavailable
      (including doc walkthrough, clean OTP release boot, and shutdown while a scan is parked).
   2. Rejection of a corrupted mirrored artifact by mandatory SHA-256 checksum.
-  3. Forced source build (`VORTEX_BUILD_FROM_SOURCE=1`) from the identical packaged tarball.
+  3. Rejection of a package without the checksum file, instead of a silent source build.
+  4. Forced source build (`VORTEX_BUILD_FROM_SOURCE=1`) from the identical packaged tarball.
 """
 
 import argparse
@@ -30,13 +31,10 @@ CHECKSUM = "checksum-Elixir.Vortex.Native.exs"
 RECEIPTS = "verified-targets.json"
 
 VERSION = re.search(r'@version "([^"]+)"', (ROOT / "mix.exs").read_text())[1]
-TARGETS = (
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "aarch64-apple-darwin",
-)
+TARGETS = tuple(re.findall(
+    r'"([^"]+)"',
+    re.search(r"@targets \[(.*?)\]", (ROOT / "lib/vortex/native_build.ex").read_text(), re.S)[1],
+))
 TARGET_ASSETS = {target: f"libvortex_nif-v{VERSION}-nif-2.16-{target}.so" for target in TARGETS}
 
 MIX = """defmodule VortexPrivateProbe.MixProject do
@@ -94,6 +92,19 @@ def extract_package(archive, target):
             payload.extractall(target, filter="data")
 
 
+def without_rust(directory, env):
+    """Puts compilers in PATH that fail and leave the returned file behind."""
+    shims = directory / "without-rust"
+    shims.mkdir()
+    marker = directory / "unexpected-rust"
+    for compiler in ("cargo", "rustc", "rustup"):
+        tool = shims / compiler
+        tool.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 99\n')
+        tool.chmod(0o755)
+    env["PATH"] = f"{shims}:{os.environ['PATH']}"
+    return marker
+
+
 def base_env(directory):
     env = dict(
         os.environ,
@@ -109,6 +120,7 @@ def base_env(directory):
         "VORTEX_BUILD_FROM_SOURCE",
         "VORTEX_PRECOMPILED_BASE_URL",
         "VORTEX_NATIVE_MODE",
+        "RUSTLER_PRECOMPILED_FORCE_BUILD_ALL",
     ):
         env.pop(variable, None)
     return env
@@ -124,17 +136,11 @@ def probe_prebuilt(archive, directory, endpoint, expect_valid):
     shutil.copyfile(ROOT / "scripts/doc_walkthrough.exs", consumer / "walkthrough.exs")
     (consumer / "shutdown_probe.exs").write_text(SHUTDOWN_PROBE)
 
-    shims = directory / "without-rust"
-    shims.mkdir()
-    marker = directory / "unexpected-rust"
-    for compiler in ("cargo", "rustc", "rustup"):
-        tool = shims / compiler
-        tool.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 99\n')
-        tool.chmod(0o755)
-
     env = base_env(directory)
-    env["VORTEX_PRECOMPILED_BASE_URL"] = endpoint
-    env["PATH"] = f"{shims}:{os.environ['PATH']}"
+    # Without an endpoint, the package downloads from its GitHub release, as for its users.
+    if endpoint:
+        env["VORTEX_PRECOMPILED_BASE_URL"] = endpoint
+    marker = without_rust(directory, env)
 
     run(["mix", "deps.get", "--check-locked"], consumer, env)
     result = run(["mix", "compile", "--warnings-as-errors"], consumer, env,
@@ -171,6 +177,25 @@ def probe_prebuilt(archive, directory, endpoint, expect_valid):
     assert "release-shutdown-parked-ok" in shut.stdout
     assert not marker.exists(), "precompiled release invoked the Rust toolchain"
     print("PASS: precompiled install, doc walkthrough, OTP release boot and parked-scan shutdown")
+
+
+def probe_missing_checksums(archive, directory):
+    """The mistake in the package of 0.1.0, which made everyone compile Rust."""
+    directory.mkdir()
+    extract_package(archive, directory / "vortex")
+    assert not (directory / "vortex" / CHECKSUM).exists()
+    consumer = directory / "consumer"
+    consumer.mkdir()
+    (consumer / "mix.exs").write_text(MIX)
+    shutil.copyfile(ROOT / "mix.lock", consumer / "mix.lock")
+    env = base_env(directory)
+    marker = without_rust(directory, env)
+    run(["mix", "deps.get", "--check-locked"], consumer, env)
+    result = run(["mix", "compile"], consumer, env, capture=True, check=False)
+    assert result.returncode != 0 and f"lacks {CHECKSUM}" in result.stdout, result.stdout
+    assert "VORTEX_BUILD_FROM_SOURCE=1" in result.stdout, result.stdout
+    assert not marker.exists(), "a package without checksums invoked the Rust toolchain"
+    print("PASS: package without checksums rejected, with instructions")
 
 
 def probe_source_build(archive, directory):
@@ -233,7 +258,8 @@ def inspect_library(path, target, max_glibc=None):
         assert machine in elf, elf
         # Musl's ldd also tries to resolve the enif_ functions, which only the BEAM has.
         if target.endswith("musl"):
-            assert "libc.musl-" in libs and "GLIBC" not in elf, libs
+            # Alpine's own libgcc_s has symbols of version GLIBC_2.0, so look for the libraries.
+            assert "libc.musl-" in libs and "libc.so.6" not in libs + elf, libs + elf
             return {"readelf -h -n -V": elf, "ldd": re.sub(r"Error relocating.*\n?", "", libs)}
         assert "libc.so.6" in libs and "not found" not in libs, libs
         needed = required_glibc(elf)
@@ -331,7 +357,8 @@ def main(args):
         bundle = work / "bundle"
         bundle.mkdir()
         source = bundle / f"vortex-{VERSION}-source.tar"
-        run(["mix", "hex.build", "--output", str(source)], ROOT)
+        run(["mix", "hex.build", "--output", str(source)], ROOT,
+            dict(os.environ, VORTEX_PACKAGE_WITHOUT_CHECKSUMS="1"))
         good_mirror = bundle / "prebuilt"
         good_mirror.mkdir()
         archive = good_mirror / f"{name}.tar.gz"
@@ -369,6 +396,7 @@ def main(args):
                 server.shutdown()
                 thread.join()
 
+        probe_missing_checksums(source, work / "missing")
         probe_source_build(packaged, work / "source")
         record = target_provenance(args.target, native, archive, source_sha, diff_sha, input_hash, inspection)
         records = sorted([record, *other_records.values()], key=lambda item: item["target"])
