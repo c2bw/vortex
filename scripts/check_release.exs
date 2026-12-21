@@ -108,8 +108,7 @@ defmodule CheckRelease do
     command!("mix", ["hex.build", "--output", path])
     {:ok, outer} = :erl_tar.extract(to_charlist(path), [:memory])
     outer = Map.new(outer)
-    {:ok, files} = :erl_tar.extract({:binary, outer[~c"contents.tar.gz"]}, [:memory, :compressed])
-    files = Map.new(files, fn {name, content} -> {to_string(name), content} end)
+    files = files(outer)
 
     check(outer[~c"metadata.config"] =~ ~s({<<"version">>,<<"#{version}">>}), "package version")
 
@@ -125,16 +124,33 @@ defmodule CheckRelease do
     outer
   end
 
-  # Hex signs nothing in the archive itself, and its checksum covers all of the contents.
+  # The checksums of the two packages may differ, because Hex records its own version in them.
   defp published(version, built, work) do
     path = Path.join(work, "published.tar")
     command!("curl", ["-fsSL", "-o", path, "https://repo.hex.pm/tarballs/vortex-#{version}.tar"])
     {:ok, outer} = :erl_tar.extract(to_charlist(path), [:memory])
+    published = Map.new(outer)
+
+    check(files(published) == files(built), "the files on Hex are the ones built here")
 
     check(
-      Map.new(outer)[~c"CHECKSUM"] == built[~c"CHECKSUM"],
-      "the package on Hex is the one built here"
+      metadata(published, work) == metadata(built, work),
+      "the metadata on Hex is the one built here"
     )
+  end
+
+  defp files(package) do
+    {:ok, files} =
+      :erl_tar.extract({:binary, package[~c"contents.tar.gz"]}, [:memory, :compressed])
+
+    Map.new(files, fn {name, content} -> {to_string(name), content} end)
+  end
+
+  defp metadata(package, work) do
+    path = Path.join(work, "metadata.config")
+    File.write!(path, package[~c"metadata.config"])
+    {:ok, terms} = :file.consult(path)
+    terms |> Map.new() |> Map.delete("build_env")
   end
 
   defp list([]), do: ""
