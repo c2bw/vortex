@@ -2,7 +2,7 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2026-12-21)
 
 The API is the same as in 0.1.0.
 
