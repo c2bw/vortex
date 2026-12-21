@@ -182,6 +182,12 @@ defmodule Vortex.Storage do
 
       :ok = Vortex.Storage.delete(client, "events/2026/a.vortex")
 
+  To delete several, list them first:
+
+      for %{key: key} <- Vortex.Storage.list!(client, "events/2025/") do
+        :ok = Vortex.Storage.delete(client, key)
+      end
+
   An object that does not exist also gives `:ok`, so calling this again is safe. Do that after a
   `:timeout` or `:io` error, when the object may or may not be gone. Takes `:timeout`. Only the
   `:s3` backend can delete.
@@ -189,21 +195,6 @@ defmodule Vortex.Storage do
   A missing bucket gives `:not_found`, and credentials that may not delete give
   `:permission_denied`. An invalid key, such as an empty one or one that ends with `/`, gives
   `:io` without a request to the server: a key never stands for a folder, a prefix or the bucket.
-
-  ## Keys from a listing
-
-  The key names the same object as in `object/2` and `write/4`. These store the characters
-  ``% ~ # * ? | \\ ^ " ` < > [ ] { }`` of a key percent-encoded, and `list/3` returns keys as they
-  are stored. Decode a listed key first, or a key with `%` in it names another object, whose
-  absence also gives `:ok`:
-
-      for %{key: key} <- Vortex.Storage.list!(client, "events/2025/") do
-        :ok = Vortex.Storage.delete(client, URI.decode(key))
-      end
-
-  Do this only for objects that this library wrote. Another program may have stored `%` or another
-  of these characters as they are. This client can neither open nor delete such an object, and
-  the decoded key could name a different one.
 
   ## Open files
 

@@ -62,7 +62,7 @@ defmodule VortexS3Live do
   defp small(context) do
     columns = [id: Enum.to_list(1..1_000), name: Enum.map(1..1_000, &"né-#{&1}")]
 
-    for name <- ["small.vortex", "a folder/b+c=é&%.vortex"] do
+    for name <- ["small.vortex", "a folder/b+c=é&%~#.vortex"] do
       Vortex.write!(object(context, name), columns)
       read = context |> object(name) |> Vortex.read!() |> Array.to_columns!()
       equal!(read, %{"id" => columns[:id], "name" => columns[:name]})
@@ -179,7 +179,7 @@ defmodule VortexS3Live do
     folder = context.prefix <> "delete/"
     names = ["a.vortex", "a.vortex.old", "run_id=abc/a b+c.vortex", "run_id=abc/a b+c%.vortex"]
     for name <- names, do: Vortex.write!(object(context, "delete/" <> name), id: [1])
-    files = fn -> for %{key: key} <- Storage.list!(client, folder), do: URI.decode(key) end
+    files = fn -> for %{key: key} <- Storage.list!(client, folder), do: key end
 
     Enum.reduce(names, Enum.sort(files.()), fn name, stored ->
       equal!((folder <> name) in stored, true)

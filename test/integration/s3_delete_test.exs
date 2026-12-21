@@ -53,11 +53,9 @@ defmodule Vortex.S3DeleteTest do
 
     assert :ok = Storage.delete(client, folder <> "run_id=abc/a b+c.vortex")
 
-    # Listed keys are in the stored form. Decoded, they name the same object again.
     listed = keys(client, folder)
-    assert length(listed) == 4
-    assert (folder <> "100%25.vortex.old") in listed
-    for key <- listed, do: assert(:ok = Storage.delete(client, URI.decode(key)))
+    assert listed == Enum.sort(for name <- names, do: folder <> name <> ".old")
+    for key <- listed, do: assert(:ok = Storage.delete(client, key))
     assert keys(client, folder) == []
   end
 

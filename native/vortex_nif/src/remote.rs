@@ -767,7 +767,7 @@ impl Remote {
             Store::S3(store) => {
                 let meta = store
                     .client
-                    .head(&Path::from(object))
+                    .head(&object_path(object)?)
                     .await
                     .map_err(|error| store_error(&error, false))?;
                 let etag = meta.e_tag.filter(|etag| strong_etag(etag));
@@ -805,7 +805,7 @@ impl Remote {
                 let response = store
                     .client
                     .get_opts(
-                        &Path::from(key.object.as_ref()),
+                        &object_path(&key.object)?,
                         GetOptions {
                             range: Some(GetRange::Bounded(range.clone())),
                             if_match: key.identity.etag.clone(),
@@ -852,6 +852,12 @@ impl Remote {
             }
         }
     }
+}
+
+/// The key as it is. `Path::from` would percent-encode some characters in the stored key, which
+/// `check_key` allows.
+fn object_path(key: &str) -> Result<Path, Failure> {
+    Path::parse(key).map_err(|_| Failure::InvalidResponse)
 }
 
 fn object_url(base: &Url, object: &str) -> Result<Url, Failure> {

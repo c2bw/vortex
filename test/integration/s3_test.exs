@@ -313,6 +313,33 @@ defmodule Vortex.S3Test do
     assert all_files - one_file == 4 * (one_file - before)
   end
 
+  @tag :s3
+  test "keys are stored, listed and opened exactly as given" do
+    client = fresh_client()
+    folder = "exact/50%/"
+    names = ["100%.vortex", "100%25.vortex", "a%3Ab.vortex", "x~y#z?[1]{2}|^`\"<*>\\.vortex"]
+    parts = [multipart_threshold: 0]
+
+    for {name, id} <- Enum.with_index(names), {prefix, opts} <- [{"p-", parts}, {"", []}] do
+      key = folder <> prefix <> name
+      array = Array.from_list!([id])
+      assert {:ok, %{write_id: receipt}} = Storage.write(client, key, array, opts)
+      assert {:ok, {:committed, _}} = Storage.reconcile(client, key, receipt)
+      assert [%{key: ^key}] = Storage.list!(client, key)
+      assert client |> Storage.object(key) |> Vortex.read!() |> Array.to_list!() == [id]
+    end
+
+    expected = for name <- names, prefix <- ["", "p-"], do: folder <> prefix <> name
+    assert Enum.map(Storage.list!(client, folder), & &1.key) == Enum.sort(expected)
+
+    values = ["a:b", "50%", "x/y", "é~", "plain"]
+    base = Storage.object(client, "exact/dataset")
+    assert :ok = Vortex.write(base, [id: Enum.to_list(1..5), k: values], partition_by: :k)
+    dataset = Vortex.Dataset.open!(Storage.object(client, "exact/dataset/"))
+    read = dataset |> Vortex.scan() |> Vortex.collect!() |> Array.to_columns!()
+    assert Map.new(Enum.zip(read["k"], read["id"])) == Map.new(Enum.zip(values, 1..5))
+  end
+
   defp fresh_client do
     {:ok, client} =
       Storage.new(

@@ -52,9 +52,10 @@ Requirements for HTTP endpoints:
 ```
 
 - Requests address objects as `endpoint/bucket/key` (path style), which self-hosted servers expect.
+- Keys are used exactly as given, also those with `%`, `~` or `#`.
 - Writes are create-only (`If-None-Match: *`) unless `overwrite: true` is set.
 - Objects larger than `:multipart_threshold` (default 64 MiB) use multipart upload with `:part_size` (5–64 MiB, default 8 MiB).
-- `Vortex.Storage.list/3` lists objects and `Vortex.Storage.delete/3` deletes one, given its exact key. Only the `:s3` backend has them. Deleting needs the `s3:DeleteObject` permission, and a bucket with versioning normally keeps the older versions behind a delete marker. Before deleting keys from a listing, read the section about them in `Vortex.Storage.delete/3`.
+- `Vortex.Storage.list/3` lists objects and `Vortex.Storage.delete/3` deletes one, given its exact key. Only the `:s3` backend has them. Deleting needs the `s3:DeleteObject` permission, and a bucket with versioning normally keeps the older versions behind a delete marker.
 - Configure a bucket lifecycle rule to abort incomplete multipart uploads in case an initiation response is lost before an upload ID is returned.
 - Call `Vortex.Storage.cleanup_staging/1` at application startup on `:staging_dir` to remove any `.vortex-stage-*` orphans left by an abrupt process crash.
 - Servers differ, for example in create-only writes. `scripts/s3_live.py` in the repository checks one in about a minute, in a new folder of a test bucket; see its header for the settings.

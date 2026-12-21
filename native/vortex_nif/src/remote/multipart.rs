@@ -22,7 +22,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{Failure, MAX_RANGE, Storage, Store, check_key, store_error};
+use super::{Failure, MAX_RANGE, Storage, Store, check_key, object_path, store_error};
 use crate::hooks::{self, Fault};
 use crate::policy::{self, Policy};
 use crate::{Array, atoms, local, request, stats};
@@ -36,7 +36,7 @@ const STAGE_PREFIX: &str = ".vortex-stage-";
 static ACTIVE_STAGES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-// Match object_store's encoding for the already normalized object_store Path.
+// Match object_store's encoding of a Path in a URL.
 const QUERY_ENCODING: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -568,6 +568,7 @@ fn storage_write(
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let client = s3(&storage)?;
     check_key(&key)?;
+    let path = object_path(&key).map_err(Failure::code)?;
     let options = WriteOptions::decode(settings)?;
     let policy = Policy::decode(policy)?;
     request::submit_publication(env, owner, timeout, |publishing| async move {
@@ -600,7 +601,7 @@ fn storage_write(
             .await
             .map_err(|error| local::io_error(&error))?;
         client
-            .publish(Path::from(key), file, bytes, options, &publishing)
+            .publish(path, file, bytes, options, &publishing)
             .await?;
         Ok((summary.row_count(), bytes))
     })
@@ -724,6 +725,7 @@ fn storage_publish_stage(
     let (stage, summary) = staged;
     let client = s3(&storage)?;
     check_key(&key)?;
+    let path = object_path(&key).map_err(Failure::code)?;
     let options = WriteOptions::decode(settings)?;
     if options.max_staging_bytes.is_some_and(|cap| summary.1 > cap) {
         return Err(atoms::resource_limit());
@@ -748,7 +750,7 @@ fn storage_publish_stage(
             return Err(atoms::invalid_format());
         }
         client
-            .publish(Path::from(key), file, summary.1, options, &publishing)
+            .publish(path, file, summary.1, options, &publishing)
             .await?;
         Ok(summary)
     })
@@ -766,9 +768,10 @@ fn storage_reconcile(
     let client = s3(&storage)?;
     check_key(&key)?;
     validate_write_id(&write_id)?;
+    let path = object_path(&key).map_err(Failure::code)?;
     request::submit(env, owner, timeout, async move {
         client
-            .published_size(&Path::from(key), &write_id)
+            .published_size(&path, &write_id)
             .await
             .map_err(Failure::code)
     })
@@ -786,11 +789,9 @@ fn storage_delete(
     let remote = storage.get()?;
     let client = s3(&storage)?;
     check_key(&key)?;
+    let path = object_path(&key).map_err(Failure::code)?;
     request::submit(env, owner, timeout, async move {
-        client
-            .delete(&Path::from(key.as_str()))
-            .await
-            .map_err(Failure::code)?;
+        client.delete(&path).await.map_err(Failure::code)?;
         // The same bytes written again may get the same ETag, which would match these ranges.
         if let Ok(mut cache) = remote.cache.lock() {
             cache.forget(&key);
@@ -824,7 +825,11 @@ fn storage_list(
     } else {
         parent
     };
-    let within = within.filter(|path| !path.is_empty()).map(Path::from);
+    let within = within
+        .filter(|path| !path.is_empty())
+        .map(object_path)
+        .transpose()
+        .map_err(Failure::code)?;
     let max_objects = max_objects.min(MAX_LISTED);
     request::submit(env, owner, timeout, async move {
         client.requests.fetch_add(1, Ordering::Relaxed);
