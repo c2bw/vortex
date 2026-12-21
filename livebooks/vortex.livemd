@@ -1,0 +1,80 @@
+# Read, query and measure a Vortex file
+
+```elixir
+# Set VORTEX_CHECKOUT to use a local copy of the repository.
+vortex =
+  case System.get_env("VORTEX_CHECKOUT") do
+    nil -> {:vortex, "~> 0.1.0"}
+    checkout -> {:vortex, path: checkout}
+  end
+
+Mix.install([vortex, {:kino, "~> 0.19"}, {:explorer, "~> 0.13"}])
+```
+
+## Build a telemetry segment
+
+```elixir
+alias Vortex.Array
+require Vortex
+
+events =
+  Array.from_columns!(
+    [{"id", [1, 2, 3, 4]}, {"status", [200, 500, nil, 503]},
+     {"duration_ms", [11, 72, 4, 95]}],
+    schema: [{"id", :u64}, {"status", {:nullable, :u16}}, {"duration_ms", :u32}]
+  )
+
+path = Path.join(System.tmp_dir!(), "vortex-livebook-#{System.unique_integer([:positive])}.vortex")
+:ok = Vortex.write(path, events)
+```
+
+## Query a filter-only column
+
+```elixir
+result =
+  Vortex.with_file!(path, fn file ->
+    plan =
+      file
+      |> Vortex.filter(Vortex.expr(status >= 500))
+      |> Vortex.select([:id, :duration_ms])
+      |> Vortex.limit(100)
+
+    2 = Enum.reduce(Vortex.stream!(plan, batch_size: 1), 0, fn batch, n -> n + Array.length(batch) end)
+    Vortex.collect!(plan)
+  end)
+
+%{"id" => [2, 4], "duration_ms" => [72, 95]} = Array.to_columns!(result)
+Vortex.Kino.render(result)
+```
+
+## How Vortex stored these columns
+
+```elixir
+:rand.seed(:exsss, {9, 2, 7})
+
+columns =
+  Array.from_columns!([
+    {"category", Enum.map(0..4095, &if(rem(&1, 2) == 0, do: "write", else: "read"))},
+    {"sequence", Enum.to_list(0..4095)},
+    {"nullable", Enum.map(0..4095, &if(rem(&1, 17) == 0, do: nil, else: &1))},
+    {"noise", Enum.map(0..4095, fn _ -> :rand.uniform() end)}
+  ])
+
+compressed = Array.compress!(columns)
+true = Array.to_columns!(compressed) == Array.to_columns!(columns)
+IO.inspect({Array.nbytes(columns), Array.nbytes(compressed)}, label: "Estimated buffer bytes before and after")
+Vortex.Kino.render(compressed)
+```
+
+## Export a bounded selection to Explorer
+
+```elixir
+{:ok, frame} = Vortex.Explorer.to_dataframe(result, max_rows: 100)
+frame
+```
+
+IPC export builds an Arrow stream and Explorer imports it into a new frame.
+
+```elixir
+File.rm(path)
+```

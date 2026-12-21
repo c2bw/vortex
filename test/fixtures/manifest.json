@@ -1,0 +1,18 @@
+{
+  "producer": "vortex-data 0.97.0 with PyArrow 26.0.1",
+  "edition": "core2026.08.3",
+  "reference": {
+    "row_count": 4,
+    "schema": [["id", "u64"], ["status", "nullable u16"], ["duration_ms", "u32"]],
+    "rows": [["1", 200, 11], ["2", 500, 72], ["3", null, 4], ["4", 503, 95]],
+    "projected_ids": ["2", "4"],
+    "reference_batches_input_lengths": [1, 2, 1]
+  },
+  "boundary": {
+    "row_count": 2,
+    "schema": [["max_u64", "nullable u64"], ["bytes", "nullable binary"], ["text", "nullable utf8"]],
+    "rows": [["18446744073709551615", "AP8=", "caffè"], [null, "", null]]
+  },
+  "empty": {"row_count": 0, "schema_ref": "reference"},
+  "gated": {"row_count": 90000, "generator_seed": 12}
+}

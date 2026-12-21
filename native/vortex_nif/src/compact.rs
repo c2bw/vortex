@@ -1,0 +1,217 @@
+//! Copies the visible values of an array into new, minimal buffers.
+//!
+//! Filters, takes and slices are lazy or share buffers upstream, so a handful of rows can keep
+//! every buffer of the chunks they came from alive.
+
+use vortex::array::arrays::bool::BoolDataParts;
+use vortex::array::arrays::decimal::DecimalDataParts;
+use vortex::array::arrays::extension::ExtensionArrayExt;
+use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListDataParts};
+use vortex::array::arrays::listview::{ListViewDataParts, ListViewRebuildMode};
+use vortex::array::arrays::primitive::PrimitiveDataParts;
+use vortex::array::arrays::struct_::StructDataParts;
+use vortex::array::arrays::varbinview::VarBinViewDataParts;
+use vortex::array::arrays::{
+    BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, ListViewArray, PrimitiveArray,
+    StructArray, VarBinViewArray,
+};
+use vortex::array::buffer::BufferHandle;
+use vortex::array::validity::Validity;
+use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex::buffer::ByteBuffer;
+use vortex::dtype::DType;
+use vortex::error::VortexResult;
+use vortex::session::VortexSession;
+
+/// Results smaller than this are returned as they are.
+const MIN_RETAINED_BYTES: u64 = 16 * 1024;
+/// A compacted copy replaces the original only if it retains at most 1/N of the bytes.
+const MIN_REDUCTION: u64 = 2;
+
+/// Replaces a sparse result by a compacted copy when that releases most of its memory. Dense
+/// and well-compressed results keep their encodings.
+pub fn compact_sparse(session: &VortexSession, array: ArrayRef) -> VortexResult<ArrayRef> {
+    if !is_sparse(&array) {
+        return Ok(array);
+    }
+    let retained = array.nbytes();
+    let compacted = compact(array.clone(), &mut session.create_execution_ctx())?;
+    Ok(
+        if compacted.nbytes().saturating_mul(MIN_REDUCTION) <= retained {
+            compacted
+        } else {
+            array
+        },
+    )
+}
+
+/// Whether compaction can release enough memory to be worth trying.
+pub fn is_sparse(array: &ArrayRef) -> bool {
+    let retained = array.nbytes();
+    retained >= MIN_RETAINED_BYTES
+        && min_canonical_bytes(array.dtype())
+            .saturating_mul(array.len() as u64)
+            .saturating_mul(MIN_REDUCTION)
+            <= retained
+}
+
+/// Lower bound of the canonical bytes per row, which bounds the work spent on compaction.
+fn min_canonical_bytes(dtype: &DType) -> u64 {
+    match dtype {
+        DType::Primitive(ptype, _) => ptype.byte_width() as u64,
+        DType::Decimal(..) => 1,
+        DType::Utf8(_) | DType::Binary(_) | DType::List(..) => 16,
+        DType::FixedSizeBinary(size, _) => u64::from(*size),
+        DType::FixedSizeList(child, size, _) => {
+            min_canonical_bytes(child).saturating_mul(u64::from(*size))
+        }
+        DType::Struct(fields, _) => fields
+            .fields()
+            .map(|field| min_canonical_bytes(&field))
+            .fold(0, u64::saturating_add),
+        DType::Extension(ext) => min_canonical_bytes(ext.storage_dtype()),
+        _ => 0,
+    }
+}
+
+/// Canonicalizes `array` and copies its values into buffers that hold nothing else.
+pub fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    Ok(match array.execute::<Canonical>(ctx)? {
+        Canonical::Bool(array) => {
+            let validity = compact_validity(array.validity()?, ctx)?;
+            let array = array.trim_bits()?;
+            let len = array.len();
+            let BoolDataParts { bits, meta } = array.into_data().into_parts(len);
+            BoolArray::try_new_from_handle(copy(bits), meta.offset(), meta.len(), validity)?
+                .into_array()
+        }
+        Canonical::Primitive(array) => {
+            let PrimitiveDataParts {
+                ptype,
+                buffer,
+                validity,
+            } = array.into_data_parts();
+            let validity = compact_validity(validity, ctx)?;
+            PrimitiveArray::try_from_buffer_handle(copy(buffer), ptype, validity)?.into_array()
+        }
+        Canonical::Decimal(array) => {
+            let DecimalDataParts {
+                decimal_dtype,
+                values,
+                values_type,
+                validity,
+            } = array.into_data_parts();
+            let validity = compact_validity(validity, ctx)?;
+            DecimalArray::try_new_handle(copy(values), values_type, decimal_dtype, validity, ctx)?
+                .into_array()
+        }
+        Canonical::VarBinView(array) => compact_strings(array, ctx)?,
+        Canonical::List(array) => {
+            let array = array.rebuild(ListViewRebuildMode::MakeExact, ctx)?;
+            let ListViewDataParts {
+                elements,
+                offsets,
+                sizes,
+                validity,
+                ..
+            } = array.into_data_parts();
+            ListViewArray::try_new(
+                compact(elements, ctx)?,
+                compact(offsets, ctx)?,
+                compact(sizes, ctx)?,
+                compact_validity(validity, ctx)?,
+                ctx,
+            )?
+            .into_array()
+        }
+        Canonical::FixedSizeList(array) => {
+            let (size, len) = (array.list_size(), array.len());
+            let FixedSizeListDataParts {
+                elements, validity, ..
+            } = array.into_data_parts();
+            FixedSizeListArray::try_new(
+                compact(elements, ctx)?,
+                size,
+                compact_validity(validity, ctx)?,
+                len,
+            )?
+            .into_array()
+        }
+        Canonical::Struct(array) => {
+            let len = array.len();
+            let StructDataParts {
+                struct_fields,
+                fields,
+                validity,
+            } = array.into_data_parts();
+            let fields = fields
+                .into_iter()
+                .map(|field| compact(field, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            StructArray::try_new_with_dtype(
+                fields,
+                struct_fields,
+                len,
+                compact_validity(validity, ctx)?,
+            )?
+            .into_array()
+        }
+        Canonical::Extension(array) => ExtensionArray::try_new(
+            array.ext_dtype().clone(),
+            compact(array.storage_array().clone(), ctx)?,
+        )?
+        .into_array(),
+        other => other.compact(ctx)?.into_array(),
+    })
+}
+
+/// Rows that repeat values, such as those of a dictionary, share payloads. Writing every payload
+/// out would then take more memory than the buffers it frees, so those are copied as they are.
+fn compact_strings(array: VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let valid = array
+        .as_ref()
+        .validity()?
+        .execute_mask(array.as_ref().len(), ctx)?;
+    let referenced: u64 = array
+        .views()
+        .iter()
+        .enumerate()
+        .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
+        .map(|(_, view)| u64::from(view.len()))
+        .sum();
+    let stored: u64 = array
+        .data_buffers()
+        .iter()
+        .map(|buffer| buffer.len() as u64)
+        .sum();
+    if referenced <= stored {
+        // No buffer reaches this utilization, so every payload is copied.
+        return Ok(array
+            .compact_with_threshold(f64::INFINITY, ctx)?
+            .into_array());
+    }
+    let VarBinViewDataParts {
+        dtype,
+        buffers,
+        views,
+        validity,
+    } = array.into_data_parts();
+    let buffers = buffers.iter().cloned().map(copy).collect();
+    let validity = compact_validity(validity, ctx)?;
+    Ok(VarBinViewArray::new_handle(copy(views), buffers, dtype, validity).into_array())
+}
+
+fn compact_validity(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+    Ok(match validity {
+        Validity::Array(array) => Validity::Array(compact(array, ctx)?),
+        other => other,
+    })
+}
+
+fn copy(handle: BufferHandle) -> BufferHandle {
+    let alignment = handle.alignment();
+    BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+        handle.to_host_sync().as_slice(),
+        alignment,
+    ))
+}

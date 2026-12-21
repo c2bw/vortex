@@ -1,0 +1,435 @@
+defmodule Vortex.GroupTest do
+  use ExUnit.Case, async: true
+
+  require Vortex
+  alias Vortex.{Array, Error}
+
+  @moduletag :tmp_dir
+
+  @columns [
+    region: ["eu", "us", nil, "eu", "us", nil],
+    amount: [1, 2, 3, nil, 5, 6],
+    ms: [1.5, :nan, 2.5, 3.0, nil, 4.0]
+  ]
+
+  defp open(columns, dir, opts \\ []) do
+    path = Path.join(dir, "#{System.unique_integer([:positive])}.vortex")
+    Vortex.write!(path, columns, opts)
+    file = Vortex.open!(path)
+    on_exit(fn -> Vortex.close(file) end)
+    file
+  end
+
+  defp rows(array), do: Array.to_rows!(array)
+
+  describe "group_by" do
+    test "computes every aggregate per group, with a group for null", %{tmp_dir: dir} do
+      groups =
+        @columns
+        |> open(dir)
+        |> Vortex.group_by!(:region,
+          rows: :count,
+          known: {:count, :amount},
+          unknown: {:null_count, :amount},
+          total: {:sum, :amount},
+          mean: {:mean, :amount},
+          low: {:min, :ms},
+          high: {:max, "ms"},
+          first: {:first, :ms},
+          last: {:last, :amount}
+        )
+
+      assert Vortex.Array.dtype(groups) ==
+               {:struct,
+                [
+                  {"region", {:nullable, :utf8}},
+                  {"rows", :u64},
+                  {"known", :u64},
+                  {"unknown", :u64},
+                  {"total", {:nullable, :i64}},
+                  {"mean", {:nullable, :f64}},
+                  {"low", {:nullable, :f64}},
+                  {"high", {:nullable, :f64}},
+                  {"first", {:nullable, :f64}},
+                  {"last", {:nullable, :i64}}
+                ]}
+
+      assert [eu, us, none] = rows(groups)
+
+      assert eu == %{
+               "region" => "eu",
+               "rows" => 2,
+               "known" => 1,
+               "unknown" => 1,
+               "total" => 1,
+               "mean" => 1.0,
+               "low" => 1.5,
+               "high" => 3.0,
+               "first" => 1.5,
+               "last" => 1
+             }
+
+      assert %{"region" => "us", "total" => 7, "mean" => 3.5, "low" => nil, "last" => 5} = us
+      assert us["first"] == :nan
+      assert %{"region" => nil, "total" => 9, "low" => 2.5, "high" => 4.0} = none
+    end
+
+    test "takes several keys, computed keys and conditions", %{tmp_dir: dir} do
+      file = open([a: [1, 1, 2, 2, 1], b: [true, false, true, true, true], c: 1..5], dir)
+
+      assert file |> Vortex.group_by!([:a, :b], n: :count) |> rows() == [
+               %{"a" => 1, "b" => true, "n" => 2},
+               %{"a" => 1, "b" => false, "n" => 1},
+               %{"a" => 2, "b" => true, "n" => 2}
+             ]
+
+      assert file
+             |> Vortex.filter(Vortex.expr(c > 1))
+             |> Vortex.group_by!([odd: Vortex.expr(c - div(c, 2) * 2)],
+               total: {:sum, Vortex.expr(c * 10)}
+             )
+             |> rows() == [%{"odd" => 0, "total" => 60}, %{"odd" => 1, "total" => 80}]
+
+      # Without aggregates: the distinct keys.
+      assert file |> Vortex.group_by!(:a) |> Array.to_columns!() == %{"a" => [1, 2]}
+    end
+
+    test "names refer to selected fields and a limit applies first", %{tmp_dir: dir} do
+      query =
+        [a: [1, 2, 3, 4]] |> open(dir) |> Vortex.select(half: Vortex.expr(div(a, 2)))
+
+      assert query |> Vortex.group_by!(:half, n: :count) |> Array.to_columns!() ==
+               %{"half" => [0, 1, 2], "n" => [1, 2, 1]}
+
+      assert query |> Vortex.limit(2) |> Vortex.group_by!(:half, n: :count) |> rows() ==
+               [%{"half" => 0, "n" => 1}, %{"half" => 1, "n" => 1}]
+
+      assert {:error, %Error{code: :invalid_expression}} = Vortex.group_by(query, :a, n: :count)
+    end
+
+    test "keeps the type of every kind of key and extreme", %{tmp_dir: dir} do
+      uuids = ["550e8400-e29b-41d4-a716-446655440000", "00000000-0000-0000-0000-000000000001"]
+      long = String.duplicate("long text ", 5)
+
+      columns = [
+        bool: {[true, false], :bool},
+        u8: {[255, 0], :u8},
+        i8: {[-128, 127], :i8},
+        u64: {[18_446_744_073_709_551_615, 0], :u64},
+        i64: {[-9_223_372_036_854_775_808, 1], :i64},
+        f32: {[-1.5, 2.5], :f32},
+        text: {[long <> "a", "short"], :utf8},
+        bytes: {[<<255, 0>>, <<1>>], :binary},
+        decimal: {[Decimal.new("-1.50"), Decimal.new("10.25")], {:decimal, 10, 2}},
+        date: {[~D[2026-12-21], ~D[1969-01-01]], {:date, :days}},
+        time: {[~T[10:00:00.000000], ~T[09:00:00.000000]], {:time, :us}},
+        at:
+          {[~U[2026-12-21 10:00:00.000Z], ~U[1960-01-01 00:00:00.000Z]], {:timestamp, :ms, "UTC"}},
+        uuid: {uuids, :uuid}
+      ]
+
+      schema = for {name, {_, dtype}} <- columns, do: {name, dtype}
+
+      file =
+        open(for({name, {values, _}} <- columns, do: {name, values ++ values}), dir,
+          schema: schema
+        )
+
+      for {name, {values, dtype}} <- columns do
+        groups = Vortex.group_by!(file, name, n: :count, low: {:min, name}, last: {:last, name})
+        result = Array.to_columns!(groups)
+
+        assert result[to_string(name)] == values
+        assert result["n"] == [2, 2]
+        assert result["low"] == values
+        assert result["last"] == values
+        assert {:struct, [{_, ^dtype} | _]} = Array.dtype(groups)
+
+        both = %{low: {:min, name}, high: {:max, name}}
+        assert {:ok, %{low: low, high: high}} = Vortex.aggregate(file, both)
+        assert Enum.sort([low, high]) == Enum.sort(values)
+        if name != :uuid, do: assert({:ok, low} == Vortex.min(file, name))
+        if name != :uuid, do: assert({:ok, high} == Vortex.max(file, name))
+      end
+    end
+
+    test "treats both zeros and all NaNs as one key", %{tmp_dir: dir} do
+      file = open([x: [0.0, -0.0, :nan, :nan, 1.0]], dir)
+
+      assert file |> Vortex.group_by!(:x, n: :count) |> Array.to_columns!() |> Map.get("n") == [
+               2,
+               2,
+               1
+             ]
+    end
+
+    test "agrees with Elixir on many groups across batches", %{tmp_dir: dir} do
+      :rand.seed(:exsss, {1, 2, 3})
+      rows = 40_000
+      keys = for _ <- 1..rows, do: "key-#{:rand.uniform(5_000)}-of-some-length"
+      values = for _ <- 1..rows, do: :rand.uniform(1000)
+      file = open([key: keys, value: values], dir)
+
+      expected =
+        Enum.zip(keys, values)
+        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+        |> Map.new(fn {key, values} ->
+          {key,
+           {length(values), Enum.sum(values), Enum.min(values), hd(values), List.last(values)}}
+        end)
+
+      groups =
+        Vortex.group_by!(file, :key,
+          n: :count,
+          sum: {:sum, :value},
+          min: {:min, :value},
+          first: {:first, :value},
+          last: {:last, :value}
+        )
+
+      actual =
+        Map.new(
+          rows(groups),
+          &{&1["key"], {&1["n"], &1["sum"], &1["min"], &1["first"], &1["last"]}}
+        )
+
+      assert actual == expected
+      assert groups |> Array.to_columns!() |> Map.get("key") == Enum.uniq(keys)
+    end
+
+    test "limits the groups and their size", %{tmp_dir: dir} do
+      file = open([id: 1..1000], dir)
+
+      assert {:error, %Error{code: :resource_limit} = error} =
+               Vortex.group_by(file, :id, [n: :count], max_rows: 10)
+
+      assert error.message =~ "max_rows"
+
+      assert {:error, %Error{code: :resource_limit}} =
+               Vortex.group_by(file, :id, [], max_bytes: 100)
+    end
+
+    test "explains what it cannot do", %{tmp_dir: dir} do
+      file = open([tags: [["a"], []], name: ["x", "y"]], dir)
+
+      assert {:error, %Error{code: :unsupported_type} = error} =
+               Vortex.group_by(file, :tags, n: :count)
+
+      assert error.message =~ "group by numbers"
+
+      assert {:error, %Error{code: :unsupported_operation}} =
+               Vortex.aggregate(file, n: {:sum, :name})
+
+      assert {:error, %Error{code: :invalid_expression}} = Vortex.group_by(file, :nope, n: :count)
+
+      table = Vortex.read!(file)
+
+      for {name, spec, message} <- [
+            {:mid, {:median, :name},
+             ~s|field "mid": medians and quantiles need numbers, and "name"|},
+            {:dev, {:stddev, Vortex.expr(name)}, "stddev needs numbers, and the expression"},
+            {:top, {:max, :tags}, ~s|"tags" has no order|},
+            {:all, {:count_distinct, :tags}, ~s|"tags" holds lists|},
+            {:some, {:count, where: Vortex.expr(name)}, "where: is not a boolean"}
+          ],
+          source <- [file, table] do
+        module = if source == file, do: Vortex, else: Array
+
+        assert {:error, %Error{operation: :aggregate} = error} =
+                 module.aggregate(source, [{:rows, :count}, {name, spec}])
+
+        assert error.message =~ message
+      end
+
+      for result <- [
+            Vortex.group_by(file, :name, [n: :count], order_by: [desc: :total]),
+            Array.group_by(table, :name, [n: :count], order_by: [desc: :total])
+          ] do
+        assert {:error, %Error{code: :invalid_expression, operation: :group_by} = error} = result
+        assert error.message =~ ~s|no field "total"|
+        assert error.message =~ "names of the result: name, n"
+      end
+
+      assert {:error, %Error{operation: :sort}} = Array.sort(table, :nope)
+
+      for {:error, error} <- [Array.sort(table, :tags), Vortex.top(file, 1, :tags)] do
+        assert error.message =~ "sort by numbers"
+      end
+
+      assert {:error, error} = Vortex.group_by(file, [:name, :tags], n: :count)
+      assert error.message =~ ~s|field "tags": lists and structs cannot be keys|
+
+      assert_raise ArgumentError, ~r/expected aggregates such as/, fn ->
+        Vortex.aggregate(file, n: {:mode, :name})
+      end
+
+      assert_raise ArgumentError, ~r/duplicate name/, fn ->
+        Vortex.group_by(file, :name, name: :count)
+      end
+
+      assert_raise ArgumentError, ~r/use aggregate/, fn ->
+        apply(Vortex, :group_by, [file, [], [n: :count]])
+      end
+
+      assert_raise ArgumentError, ~r/name a computed key/, fn ->
+        Vortex.group_by(file, Vortex.expr(name))
+      end
+    end
+  end
+
+  describe "aggregate" do
+    test "returns the names as given", %{tmp_dir: dir} do
+      file = open(@columns, dir)
+
+      assert Vortex.aggregate!(file, %{
+               "rows" => :count,
+               total: {:sum, :amount},
+               mean: {:mean, :ms}
+             }) ==
+               %{"rows" => 6, total: 17, mean: 2.75}
+
+      assert Vortex.aggregate!(file, rows: :count) == %{rows: 6}
+    end
+
+    test "has a result for no rows", %{tmp_dir: dir} do
+      none = @columns |> open(dir) |> Vortex.filter(Vortex.expr(amount > 100))
+
+      assert Vortex.aggregate!(none, rows: :count, sum: {:sum, :amount}, max: {:max, :region}) ==
+               %{rows: 0, sum: nil, max: nil}
+
+      assert none |> Vortex.group_by!(:region, rows: :count) |> Array.length() == 0
+    end
+
+    test "reports an overflow and adds decimals exactly", %{tmp_dir: dir} do
+      file =
+        open(
+          [
+            big: List.duplicate(9_223_372_036_854_775_807, 2),
+            money: [Decimal.new("0.10"), Decimal.new("0.20")]
+          ],
+          dir
+        )
+
+      assert {:error, %Error{code: :overflow}} = Vortex.aggregate(file, sum: {:sum, :big})
+
+      assert %{sum: sum, mean: mean} =
+               Vortex.aggregate!(file, sum: {:sum, :money}, mean: {:mean, :money})
+
+      assert Decimal.equal?(sum, Decimal.new("0.30"))
+      assert_in_delta mean, 0.15, 1.0e-12
+      assert {:ok, ^sum} = Vortex.sum(file, :money)
+    end
+  end
+
+  describe "sort" do
+    test "orders by several keys, nulls last, and keeps equal rows in order" do
+      table = Array.from_columns!(a: [2, nil, 1, 2, 1], b: ["x", "y", nil, "a", "z"], i: 1..5)
+      order = &(table |> Array.sort!(&1) |> Array.to_columns!() |> Map.get("i"))
+
+      assert order.(:a) == [3, 5, 1, 4, 2]
+      assert order.(desc: :a) == [1, 4, 3, 5, 2]
+      assert order.([:a, :b]) == [5, 3, 4, 1, 2]
+      assert order.(asc: :a, desc: "b") == [5, 3, 1, 4, 2]
+      assert order.(Vortex.expr(0 - i)) == [5, 4, 3, 2, 1]
+      assert {:error, %Error{code: :invalid_expression}} = Array.sort(table, :nope)
+    end
+
+    test "agrees with Elixir on every kind of value" do
+      :rand.seed(:exsss, {4, 5, 6})
+      long = String.duplicate("p", 20)
+
+      for values <- [
+            for(_ <- 1..500, do: :rand.uniform(200) - 100),
+            for(_ <- 1..500, do: :rand.normal()),
+            for(_ <- 1..500, do: long <> <<Enum.random(?a..?z), Enum.random(?a..?z)>>)
+          ] do
+        assert values |> Array.from_list!() |> Array.sort!() |> Array.to_list!() ==
+                 Enum.sort(values)
+
+        assert values
+               |> Array.from_list!()
+               |> Array.sort!(desc: Vortex.Expr.root())
+               |> Array.to_list!() ==
+                 Enum.sort(values, :desc)
+      end
+
+      floats = [1.0, :nan, :infinity, -1.0, :neg_infinity, nil]
+
+      assert floats |> Array.from_list!() |> Array.sort!() |> Array.to_list!() == [
+               :neg_infinity,
+               -1.0,
+               1.0,
+               :infinity,
+               :nan,
+               nil
+             ]
+    end
+  end
+
+  describe "dates and times" do
+    setup %{tmp_dir: dir} do
+      at = [~U[2026-12-21 23:30:00Z], ~U[2026-12-22 00:10:00Z], nil]
+
+      %{
+        events:
+          open(
+            [id: 1..3, at: at, local: [~N[2026-12-21 08:00:00], ~N[1969-12-31 23:59:59], nil]],
+            dir
+          )
+      }
+    end
+
+    test "filters and groups by the day of a timestamp", %{events: file} do
+      day = ~D[2026-12-21]
+
+      assert [%{"id" => 1}] =
+               file
+               |> Vortex.read!(where: Vortex.expr(date(at) == ^day), columns: [:id])
+               |> rows()
+
+      assert file
+             |> Vortex.group_by!([day: Vortex.expr(date(at))], n: :count)
+             |> Array.to_columns!() ==
+               %{"day" => [day, ~D[2026-12-22], nil], "n" => [1, 1, 1]}
+
+      assert file
+             |> Vortex.select(d: Vortex.expr(date(local)), t: Vortex.expr(time(local)))
+             |> Vortex.collect!()
+             |> rows()
+             |> Enum.map(&{&1["d"], &1["t"] && Time.truncate(&1["t"], :second)}) ==
+               [{day, ~T[08:00:00]}, {~D[1969-12-31], ~T[23:59:59]}, {nil, nil}]
+    end
+
+    test "changes time zones", %{events: file} do
+      paris = "Europe/Paris"
+      count = &Vortex.count!(Vortex.filter(file, &1))
+      assert count.(Vortex.expr(date(convert_time_zone(at, ^paris)) == ~D[2026-12-22])) == 2
+      assert count.(Vortex.expr(time(replace_time_zone(local, "UTC")) == ~T[08:00:00])) == 1
+
+      assert {:error, %Error{code: :type_mismatch}} =
+               Vortex.count(Vortex.filter(file, Vortex.expr(date(id) == ^~D[2026-12-22])))
+
+      assert {:error, %Error{}} =
+               Vortex.collect(
+                 Vortex.select(file, x: Vortex.expr(convert_time_zone(at, "Nowhere/None")))
+               )
+    end
+
+    test "survive a round trip as text" do
+      expression =
+        Vortex.expr(
+          date(convert_time_zone(at, "Europe/Paris")) == ~D[2026-12-22] and
+            time(replace_time_zone(b, nil)) < ~T[10:00:00]
+        )
+
+      assert {:ok, ^expression} =
+               expression
+               |> Vortex.Expr.to_portable()
+               |> Jason.encode!()
+               |> Jason.decode!()
+               |> Vortex.Expr.from_portable()
+
+      assert inspect(expression) =~ ~s{date(convert_time_zone(col("at"), "Europe/Paris"))}
+    end
+  end
+end

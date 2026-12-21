@@ -1,0 +1,112 @@
+defmodule Vortex.Request do
+  @moduledoc false
+
+  # Deadline model
+  #
+  # Admission to the session and to the native runtime waits within the same deadline. Every
+  # native job carries its own timer started on submission and always sends exactly
+  # one terminal reply. The caller waits for that reply until the operation deadline plus a
+  # bounded grace. Only if no reply arrives does it cancel the job, then waits one more grace
+  # period for the terminal reply. Whatever terminal reply arrives is the single public
+  # outcome, so a result that raced the deadline is never dropped. The reply is received by
+  # an isolated task, so a late reply can never land in the caller's mailbox. Durations are
+  # computed from BEAM monotonic time only and passed to native code as relative
+  # milliseconds; the two clocks are never compared.
+
+  alias Vortex.Error
+
+  @grace 250
+
+  @doc false
+  def grace, do: @grace
+
+  @doc "Returns an absolute monotonic deadline in milliseconds."
+  def deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  @doc "Remaining milliseconds before `deadline`, or `:expired`."
+  def remaining(deadline) do
+    case deadline - System.monotonic_time(:millisecond) do
+      left when left > 0 -> left
+      _ -> :expired
+    end
+  end
+
+  def call(operation, timeout, submit, fallback \\ :timeout, session \\ nil)
+
+  def call(operation, :expired, _submit, fallback, _session),
+    do: Error.translate({:error, fallback}, operation)
+
+  def call(operation, timeout, submit, fallback, session) do
+    owner = self()
+    deadline = deadline(timeout)
+
+    # The isolated task holds the session admission until the native terminal reply arrives,
+    # so work stays accounted to its session even after the caller exits.
+    task =
+      Task.Supervisor.async_nolink(Vortex.RequestSupervisor, fn ->
+        with {:ok, release} <- admit(operation, session, owner, timeout) do
+          try do
+            run(operation, submit, owner, remaining(deadline), fallback)
+          after
+            release.()
+          end
+        end
+      end)
+
+    result =
+      case Task.yield(task, timeout + 3 * @grace) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, _} -> {:error, if(fallback == :timeout, do: :internal, else: fallback)}
+        nil -> {:error, fallback}
+      end
+
+    if result == {:error, :cancelled}, do: Vortex.Telemetry.cancelled(operation, :native)
+    Error.translate(result, operation)
+  end
+
+  defp admit(operation, session, owner, timeout) do
+    with {:error, code} <- Vortex.Session.admit(session, owner, timeout),
+         do: rejected(operation, code, :session)
+  end
+
+  defp run(operation, _submit, _owner, :expired, _fallback),
+    do: rejected(operation, :queue_expired, :runtime)
+
+  defp run(operation, submit, owner, timeout, fallback) do
+    case submit.(owner, timeout) do
+      {:ok, job} ->
+        case await(operation, job, timeout, fallback) do
+          {:error, :queue_expired} -> rejected(operation, :queue_expired, :runtime)
+          result -> result
+        end
+
+      {:error, code} ->
+        rejected(operation, code, :runtime)
+    end
+  end
+
+  # A request turned away by a full queue, or by its deadline while it was still queued, has
+  # not started.
+  defp rejected(operation, code, scope) when code in [:busy, :queue_expired] do
+    Vortex.Telemetry.admission_rejected(operation, scope)
+    {:error, if(code == :busy, do: :busy, else: {:busy, %{queued: true}})}
+  end
+
+  defp rejected(_operation, code, _scope), do: {:error, code}
+
+  defp await(operation, job, timeout, fallback) do
+    receive do
+      {:vortex_reply, ^job, result} -> result
+    after
+      timeout + @grace ->
+        Vortex.Telemetry.cancelled(operation, :timeout)
+        Vortex.Native.job_cancel(job)
+
+        receive do
+          {:vortex_reply, ^job, result} -> result
+        after
+          @grace -> {:error, fallback}
+        end
+    end
+  end
+end

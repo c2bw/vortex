@@ -1,0 +1,1319 @@
+{
+  "format_version": 2,
+  "upstream": "0.97.0",
+  "python": "vortex-data==0.97.0",
+  "arrow_rust": "60.2.0",
+  "writer_edition": "core2026.08.3",
+  "features": [
+    "files",
+    "tokio",
+    "zstd",
+    "parquet-variant",
+    "arrow-ipc",
+    "http",
+    "s3"
+  ],
+  "capabilities": [
+    {
+      "id": "file-open",
+      "tier": 0,
+      "symbol": "VortexFile",
+      "binding": "Vortex.open/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/local_storage_test.exs",
+        "id": "B1/B2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "path | {:binary, bytes} | {:object, storage, key}",
+      "outputs": "Vortex.File"
+    },
+    {
+      "id": "file-metadata",
+      "tier": 0,
+      "symbol": "VortexFile::row_count",
+      "binding": "Vortex.schema/1, Vortex.row_count/1, Vortex.metadata/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/local_storage_test.exs",
+        "id": "B1/B2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.File",
+      "outputs": "schema, row count"
+    },
+    {
+      "id": "file-read",
+      "tier": 0,
+      "symbol": "ScanBuilder::into_array_stream",
+      "binding": "Vortex.read/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/local_storage_test.exs",
+        "id": "B4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "path | Vortex.File",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "file-write",
+      "tier": 0,
+      "symbol": "VortexWriteOptions::writer",
+      "binding": "Vortex.write/3, Vortex.Writer.write_stream/3, Vortex.Writer.options/0",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/writer_policy_test.exs",
+        "id": "H2 settings apply identically"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Editions core2025.05.0 to core2026.08.3 with :default, :compact or :none compression and per-column presets for top-level fields."
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array | Enumerable of Vortex.Array",
+      "outputs": "file at path"
+    },
+    {
+      "id": "file-bytes",
+      "tier": 0,
+      "symbol": "VortexWriteOptions::write",
+      "binding": "Vortex.Array.to_binary/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/writer_test.exs",
+        "id": "B3"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array",
+      "outputs": "binary"
+    },
+    {
+      "id": "arrow-import",
+      "tier": 0,
+      "symbol": "ArrowSession::from_arrow_record_batch",
+      "binding": "Vortex.Arrow.from_ipc_stream/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/interop/arrow_test.exs",
+        "id": "D1/D2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Arbitrary metadata may normalize",
+        "LZ4 frame and Zstd buffer compression are read and written; a compressed message may declare at most 256 MiB of decompressed buffers, checked before decoding",
+        "The Arrow C bridge is internal"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Arrow IPC stream bytes",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "arrow-stream",
+      "tier": 0,
+      "symbol": "ExecuteArrowExt::execute_arrow",
+      "binding": "Vortex.Arrow.to_ipc_stream!/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/interop/arrow_test.exs",
+        "id": "D2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Arbitrary metadata may normalize",
+        "LZ4 frame and Zstd buffer compression are read and written; a compressed message may declare at most 256 MiB of decompressed buffers, checked before decoding",
+        "The Arrow C bridge is internal"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array | Vortex.Scan",
+      "outputs": "Arrow IPC stream bytes"
+    },
+    {
+      "id": "arrow-file",
+      "tier": 0,
+      "symbol": "ArrowSession::from_arrow_schema",
+      "binding": "Vortex.Arrow.read_ipc_file/2, Vortex.Arrow.write_ipc_file/3",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/interop/arrow_test.exs",
+        "id": "D2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Arbitrary metadata may normalize",
+        "LZ4 frame and Zstd buffer compression are read and written; a compressed message may declare at most 256 MiB of decompressed buffers, checked before decoding",
+        "The Arrow C bridge is internal"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Arrow IPC file",
+      "outputs": "Vortex.Array / Arrow IPC file"
+    },
+    {
+      "id": "scan-predicate",
+      "tier": 1,
+      "symbol": "ScanBuilder::with_filter",
+      "binding": "Vortex.filter/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C1/C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Operand dtypes must match exactly (type_mismatch), and plain values take the dtype of the other operand when they fit it exactly; casts must widen exactly, or convert an integer to f64 (invalid_cast); integer overflow returns overflow and a zero integer divisor division_by_zero; an unknown field returns invalid_expression",
+        "Floats compare in IEEE-754 total order (NaN = NaN, -0.0 < +0.0); see test/fixtures/float_truth_table.json.",
+        "Functions: if_else, coalesce, like/ilike, starts_with/ends_with/contains (escaped LIKE), strpos, date, time, convert_time_zone, replace_time_zone, lower, upper, trim, concat, matches (regular expressions), byte_length, year, quarter, month, day, weekday, hour, minute, second, start_of, time_bucket, change_time_unit, round_to, round_down, round_up, absolute, remainder, list_length, list_sum (null on overflow), list_contains (null elements ignored), is_nan, between, pack, exclude. List element access by index has no upstream primitive in 0.97.0"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan, Vortex.Expr",
+      "outputs": "Vortex.Scan"
+    },
+    {
+      "id": "scan-projection",
+      "tier": 1,
+      "symbol": "ScanBuilder::with_projection",
+      "binding": "Vortex.select/2, Vortex.with_columns/2, Vortex.rename/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C1/C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan, field list",
+      "outputs": "Vortex.Scan"
+    },
+    {
+      "id": "scan-limit",
+      "tier": 1,
+      "symbol": "ScanBuilder::with_limit",
+      "binding": "Vortex.limit/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan, integer",
+      "outputs": "Vortex.Scan"
+    },
+    {
+      "id": "scan-range",
+      "tier": 1,
+      "symbol": "ScanBuilder::with_row_range",
+      "binding": "Vortex.row_range/3, Vortex.slice/3",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan, offset, count",
+      "outputs": "Vortex.Scan"
+    },
+    {
+      "id": "scan-take",
+      "tier": 1,
+      "symbol": "ScanBuilder::with_row_indices",
+      "binding": "Vortex.take/3",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/take_budget_test.exs",
+        "id": "G1 order, multiplicity"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.File, index list",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "scan-count",
+      "tier": 1,
+      "symbol": "ScanBuilder::into_array_stream",
+      "binding": "Vortex.count/2, Vortex.sum/3, Vortex.min/3, Vortex.max/3, Vortex.aggregate/3, Vortex.group_by/4, Vortex.top/4",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C1/C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan",
+      "outputs": "integer"
+    },
+    {
+      "id": "scan-expressions",
+      "tier": 1,
+      "symbol": "Expression::bind",
+      "binding": "Vortex.Expr.col/1, Vortex.Expr.lit/2, Vortex.Expr.if_else/3, Vortex.Expr.coalesce/2, Vortex.Expr.like/2, Vortex.Expr.list_contains/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/expr/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C2"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Operand dtypes must match exactly (type_mismatch), and plain values take the dtype of the other operand when they fit it exactly; casts must widen exactly, or convert an integer to f64 (invalid_cast); integer overflow returns overflow and a zero integer divisor division_by_zero; an unknown field returns invalid_expression",
+        "Floats compare in IEEE-754 total order (NaN = NaN, -0.0 < +0.0); see test/fixtures/float_truth_table.json.",
+        "Functions: if_else, coalesce, like/ilike, starts_with/ends_with/contains (escaped LIKE), strpos, date, time, convert_time_zone, replace_time_zone, lower, upper, trim, concat, matches (regular expressions), byte_length, year, quarter, month, day, weekday, hour, minute, second, start_of, time_bucket, change_time_unit, round_to, round_down, round_up, absolute, remainder, list_length, list_sum (null on overflow), list_contains (null elements ignored), is_nan, between, pack, exclude. List element access by index has no upstream primitive in 0.97.0"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "BEAM terms",
+      "outputs": "Vortex.Expr"
+    },
+    {
+      "id": "array-stream",
+      "tier": 2,
+      "symbol": "ArrayStream",
+      "binding": "Vortex.stream!/2, Vortex.stream_rows!/2, Vortex.Cursor.next/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/scan_test.exs",
+        "id": "C4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Prefetch defaults to zero and is explicitly bounded when enabled; a filtered dataset stream starts on up to three later files early"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Scan",
+      "outputs": "Enumerable of Vortex.Array"
+    },
+    {
+      "id": "array-tree",
+      "tier": 2,
+      "symbol": "ArrayRef::children_iter",
+      "binding": "Vortex.Array.tree/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/compute_test.exs",
+        "id": "D4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Describes the in-memory array after execution, not the persisted file layout"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array",
+      "outputs": "encoding tree map"
+    },
+    {
+      "id": "array-buffers",
+      "tier": 2,
+      "symbol": "PrimitiveArray::from_byte_buffer",
+      "binding": "Vortex.Array.from_buffer/3, Vortex.Array.to_buffer/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/buffer_test.exs",
+        "id": "every fixed-width dtype round-trips"
+      },
+      "types": [
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "temporal",
+        "fixed-size list"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Values are copied, native-endian; decimals, strings and nested lists are not fixed-width columns"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "binary, dtype, validity bytes | Vortex.Array",
+      "outputs": "Vortex.Array | {data, validity}"
+    },
+    {
+      "id": "array-shape",
+      "tier": 2,
+      "symbol": "ArrayRef::slice",
+      "binding": "Vortex.Array.slice/3, Vortex.Array.take/3, Vortex.Array.concat/2, Vortex.Array.sort/2, Vortex.Array.with_columns/2, Vortex.Array.rename/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/compute_test.exs",
+        "id": "D4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "array-scalar",
+      "tier": 2,
+      "symbol": "ArrayRef::execute_scalar",
+      "binding": "Vortex.Array.at/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/local_storage_test.exs",
+        "id": "B4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array, position",
+      "outputs": "BEAM term"
+    },
+    {
+      "id": "array-kernels",
+      "tier": 2,
+      "symbol": "ArrayExprExt::apply_bound",
+      "binding": "Vortex.Array.evaluate/2, Vortex.Array.filter/2, Vortex.Array.cast/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/expr/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/expressions_test.exs",
+        "id": "H4 error classes are distinct"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Operand dtypes must match exactly (type_mismatch), and plain values take the dtype of the other operand when they fit it exactly; casts must widen exactly, or convert an integer to f64 (invalid_cast); integer overflow returns overflow and a zero integer divisor division_by_zero; an unknown field returns invalid_expression",
+        "Floats compare in IEEE-754 total order (NaN = NaN, -0.0 < +0.0); see test/fixtures/float_truth_table.json.",
+        "Functions: if_else, coalesce, like/ilike, starts_with/ends_with/contains (escaped LIKE), strpos, date, time, convert_time_zone, replace_time_zone, lower, upper, trim, concat, matches (regular expressions), byte_length, year, quarter, month, day, weekday, hour, minute, second, start_of, time_bucket, change_time_unit, round_to, round_down, round_up, absolute, remainder, list_length, list_sum (null on overflow), list_contains (null elements ignored), is_nan, between, pack, exclude. List element access by index has no upstream primitive in 0.97.0"
+      ],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array, Vortex.Expr",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "array-compression",
+      "tier": 2,
+      "symbol": "BtrBlocksCompressor::compress",
+      "binding": "Vortex.Array.compress/1, Vortex.Array.canonicalize/1",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/compressor/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/compute_test.exs",
+        "id": "D4"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "array-reductions",
+      "tier": 2,
+      "symbol": "vortex_aggregates",
+      "binding": "Vortex.Array.sum/2, Vortex.Array.min/2, Vortex.Array.max/2, Vortex.Array.aggregate/3, Vortex.Array.group_by/4",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/aggregates/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/compute_test.exs",
+        "id": "D4"
+      },
+      "types": [
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "decimal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array",
+      "outputs": "BEAM term"
+    },
+    {
+      "id": "array-child",
+      "tier": 2,
+      "symbol": "ArrayExprExt::apply_bound",
+      "binding": "Vortex.Array.child/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/expr/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/compute_test.exs",
+        "id": "D6"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "upstream",
+      "execution": "native",
+      "inputs": "Vortex.Array, field",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "http-range",
+      "tier": null,
+      "symbol": "VortexReadAt",
+      "binding": "Vortex.Storage.new/1, Vortex.open/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/io/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/integration/storage_test.exs",
+        "id": "E1"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [],
+      "class": "service",
+      "execution": "native",
+      "inputs": "HTTP URL with strong ETag",
+      "outputs": "Vortex.File"
+    },
+    {
+      "id": "s3-range-put",
+      "tier": null,
+      "symbol": "VortexReadAt",
+      "binding": "Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.open/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/io/index.html",
+      "status": "implemented",
+      "stability": "preview",
+      "tested_by": {
+        "path": "test/integration/s3_test.exs",
+        "id": "E3"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "Objects above the configured threshold use multipart upload",
+        "Live R2 verification is pending"
+      ],
+      "class": "service",
+      "execution": "native",
+      "inputs": "S3 key",
+      "outputs": "Vortex.File / object"
+    },
+    {
+      "id": "s3-multipart",
+      "tier": null,
+      "symbol": "MultipartStore, AwsAuthorizer",
+      "binding": "Vortex.Storage.write/4, Vortex.Storage.write_stream/4, Vortex.Storage.reconcile/4",
+      "source": "https://docs.rs/object_store/0.14.2/object_store/trait.MultipartStore.html",
+      "status": "implemented",
+      "stability": "preview",
+      "tested_by": {
+        "path": "test/integration/s3_multipart_test.exs",
+        "id": "E3"
+      },
+      "types": [
+        "null",
+        "bool",
+        "i8/i16/i32/i64",
+        "u8/u16/u32/u64",
+        "f16/f32/f64",
+        "utf8",
+        "binary",
+        "struct",
+        "list",
+        "fixed-size list",
+        "decimal",
+        "temporal"
+      ],
+      "features": [
+        "files",
+        "tokio"
+      ],
+      "limitations": [
+        "The encoded object is staged on local disk before upload",
+        "Live R2 verification is pending"
+      ],
+      "class": "service",
+      "execution": "native",
+      "inputs": "Vortex.Array | Enumerable",
+      "outputs": "object"
+    },
+    {
+      "id": "arrow-c-public",
+      "tier": null,
+      "symbol": "Arrow C Data/C Stream bridge",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Kept private: the internal C Data/C Stream ownership matrix (native/vortex_nif/tests/arrow_c.rs) passes, but no public API passes raw addresses and no cooperating BEAM consumer exists; Arrow IPC is the public exchange format"
+      ],
+      "class": "extra"
+    },
+    {
+      "id": "serialized-expressions",
+      "tier": null,
+      "symbol": "Expression protobuf serialization",
+      "binding": "Vortex.Expr.to_upstream/2, Vortex.Expr.from_upstream/1, Vortex.Expr.to_portable/1, Vortex.Expr.from_portable/1",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/expr/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/expr_portability_test.exs",
+        "id": "H5 upstream expressions exchange with Python"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "to_upstream/from_upstream use the upstream vortex.expr protobuf, cross-tested with vortex-data 0.97.0; is_nan and the functions this library adds, such as round_to, year and matches, have no upstream serialized form",
+        "Imported functions must be registered in the session; integer divisors gain the zero-divisor check",
+        "to_portable/from_portable is a versioned JSON form private to this library (version 1), not an upstream protocol"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "Vortex.Expr and scope dtype | upstream protobuf bytes | portable map",
+      "outputs": "protobuf bytes | Vortex.Expr | portable map"
+    },
+    {
+      "id": "file-physical-layout",
+      "tier": null,
+      "symbol": "VortexFile::footer",
+      "binding": "Vortex.layout/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/layout_test.exs",
+        "id": "H3 inspection reads no payload"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Reads only the decoded footer: layout tree, segment map and file statistics. The pinned footer does not record the writer edition, so :edition is :unavailable",
+        "Traversal is bounded by :max_depth (≤256) and :max_nodes (≤100,000); layout metadata text is truncated at 4 KiB"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "Vortex.File",
+      "outputs": "map of footer layout, segments and statistics"
+    },
+    {
+      "id": "vortex-ipc",
+      "tier": null,
+      "symbol": "Vortex IPC stream",
+      "binding": "Vortex.IPC.from_stream/2, Vortex.IPC.stream_from!/2, Vortex.IPC.to_stream!/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/ipc/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/vortex_ipc_test.exs",
+        "id": "H5 exchange with the upstream Python producer and consumer"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Upstream vortex-ipc 0.97.0 messages: one DType message then Array messages, no end marker",
+        "Messages over :max_message_bytes (default 64 MiB) are refused before buffering; at most 1,000,000 rows per batch",
+        "Nodes without a serialized form (lazy slices, expression results) are executed before encoding; other encodings are kept"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "Vortex IPC bytes (binary or enumerable) | Vortex.Array | Vortex.Scan",
+      "outputs": "Vortex.Array | stream of Vortex.Array | stream of binaries"
+    },
+    {
+      "id": "python-datasets",
+      "tier": null,
+      "symbol": "Python dataset and dataframe protocol helpers",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/scan/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Dataset and distributed integrations are outside core"
+      ],
+      "class": "extra"
+    },
+    {
+      "id": "extension-storage",
+      "tier": null,
+      "symbol": "ExtDTypeRef",
+      "binding": "Vortex.Array.extension_storage/1, Vortex.Array.from_storage/2",
+      "source": "https://docs.rs/vortex/0.97.0/vortex/dtype/index.html",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/layout_test.exs",
+        "id": "custom logical types keep ID, metadata"
+      },
+      "types": [
+        "extension"
+      ],
+      "features": [],
+      "limitations": [
+        "Unknown extension IDs open as foreign placeholders that keep ID, metadata (≤4 KiB) and storage; their values convert through extension_storage/1, not to_list/1",
+        "Writing an extension the edition does not list requires allow_unknown_extensions: true",
+        "Nested extension storage dtypes are rejected on construction"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "Vortex.Array with an extension dtype | storage Vortex.Array and dtype",
+      "outputs": "Vortex.Array"
+    },
+    {
+      "id": "plugin-array",
+      "tier": 3,
+      "symbol": "ArrayVTable",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Versioned external extensions are deferred"
+      ],
+      "class": "plugin"
+    },
+    {
+      "id": "plugin-compute",
+      "tier": 3,
+      "symbol": "ScalarFnVTable",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/scalar_fn/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Versioned external extensions are deferred"
+      ],
+      "class": "plugin"
+    },
+    {
+      "id": "plugin-layout",
+      "tier": 3,
+      "symbol": "LayoutVTable",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Versioned external extensions are deferred"
+      ],
+      "class": "plugin"
+    },
+    {
+      "id": "plugin-dtype",
+      "tier": 3,
+      "symbol": "ExtVTable",
+      "binding": null,
+      "source": "https://docs.rs/vortex/0.97.0/vortex/dtype/index.html",
+      "status": "pending",
+      "stability": "unavailable",
+      "tested_by": null,
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Versioned external extensions are deferred"
+      ],
+      "class": "plugin"
+    }
+  ],
+  "upstream_tiers": [
+    {
+      "tier": 0,
+      "name": "Open a Vortex file",
+      "capabilities": [
+        "file-open",
+        "file-metadata"
+      ]
+    },
+    {
+      "tier": 0,
+      "name": "Write a Vortex file",
+      "capabilities": [
+        "file-write",
+        "file-bytes"
+      ]
+    },
+    {
+      "tier": 0,
+      "name": "Export to Arrow stream",
+      "capabilities": [
+        "file-read",
+        "arrow-stream"
+      ]
+    },
+    {
+      "tier": 0,
+      "name": "Import from Arrow stream",
+      "capabilities": [
+        "arrow-import",
+        "file-write"
+      ]
+    },
+    {
+      "tier": 1,
+      "name": "Scan with expressions",
+      "capabilities": [
+        "scan-predicate",
+        "scan-projection",
+        "scan-limit",
+        "scan-range"
+      ]
+    },
+    {
+      "tier": 1,
+      "name": "Construct expressions",
+      "capabilities": [
+        "scan-expressions"
+      ]
+    },
+    {
+      "tier": 1,
+      "name": "Consume scan results as Arrow",
+      "capabilities": [
+        "arrow-stream"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Consume Vortex array stream",
+      "capabilities": [
+        "array-stream"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Inspect array trees",
+      "capabilities": [
+        "array-tree",
+        "array-child"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Execute compute over arrays",
+      "capabilities": [
+        "array-kernels",
+        "array-shape",
+        "array-reductions"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Export arrays to Arrow",
+      "capabilities": [
+        "arrow-stream"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Access scalars",
+      "capabilities": [
+        "array-scalar"
+      ]
+    }
+  ],
+  "upstream_tiers_source": "https://docs.vortex.dev/developer-guide/language-bindings",
+  "writer_editions": [
+    "core2025.05.0",
+    "core2025.06.0",
+    "core2025.10.0",
+    "core2026.08.0",
+    "core2026.08.1",
+    "core2026.08.2",
+    "core2026.08.3"
+  ],
+  "writer_compression": [
+    "default",
+    "compact",
+    "none"
+  ]
+}

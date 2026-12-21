@@ -1,0 +1,219 @@
+{
+  "status": "pass",
+  "provider": "moto",
+  "live_r2": "unverified",
+  "source_sha": "50047422c23cef1ace3f73fbb9667f6745187b9c",
+  "tracked_diff_sha256": "6fb0f0dd6f19a85ce3725b26c75a962bf93359c8f7f2e59e764953794a940c68",
+  "library_sha256": "7fe2704d595b4a0df4b76d2c2b35b85ef5a895130714e126321f6fd5561a60fd",
+  "single_puts": {
+    "/vortex-integration/test/single-put-race.vortex": 2,
+    "/vortex-integration/e7/events.vortex": 1,
+    "/vortex-integration/test/events.vortex": 2,
+    "/vortex-integration/j1/8261-same-len.vortex": 2,
+    "/vortex-integration/j1/8261/mid-expire.vortex": 1,
+    "/vortex-integration/test/cancel-read.vortex": 1,
+    "/vortex-integration/policy/8325-none.vortex": 1,
+    "/vortex-integration/policy/8325-none.vortex.stream": 1,
+    "/vortex-integration/policy/8325-compact.vortex": 1,
+    "/vortex-integration/policy/8325-compact.vortex.stream": 1,
+    "/vortex-integration/multipart/producer.vortex": 1,
+    "/vortex-integration/multipart/failed-part.vortex": 1,
+    "/vortex-integration/multipart/embedded-error.vortex": 1
+  },
+  "multipart_creates": {
+    "/vortex-integration/multipart/slow-part-2.vortex": 1,
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
+    "/vortex-integration/multipart/race.vortex": 3,
+    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": 1,
+    "/vortex-integration/multipart/lost-completion.vortex": 1,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
+    "/vortex-integration/multipart/owner-exit.vortex": 1,
+    "/vortex-integration/multipart/failed-part.vortex": 1,
+    "/vortex-integration/multipart/embedded-error.vortex": 1,
+    "/vortex-integration/multipart/slow-part.vortex": 1,
+    "/vortex-integration/multipart/slow-completion.vortex": 1,
+    "/vortex-integration/j3/multipart-staged.vortex": 1
+  },
+  "parts_by_path": {
+    "/vortex-integration/multipart/slow-part-2.vortex": {
+      "1": 5242880,
+      "2": 5242880
+    },
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": {
+      "1": 5242880,
+      "2": 5242880
+    },
+    "/vortex-integration/multipart/race.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": {
+      "1": 5242880,
+      "2": 5242880,
+      "3": 2102092
+    },
+    "/vortex-integration/multipart/lost-completion.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/owner-exit.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/failed-part.vortex": {
+      "1": 5242880,
+      "2": 3148356
+    },
+    "/vortex-integration/multipart/embedded-error.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/slow-part.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/slow-completion.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/j3/multipart-staged.vortex": {
+      "1": 5242880,
+      "2": 3148356
+    }
+  },
+  "completions": [
+    [
+      "/vortex-integration/multipart/race.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/multipart/race.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/multipart/race.vortex",
+      null,
+      false
+    ],
+    [
+      "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/multipart/lost-completion.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/multipart/lost-and-unavailable.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/multipart/embedded-error.vortex",
+      null,
+      false
+    ],
+    [
+      "/vortex-integration/multipart/slow-completion.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/j3/multipart-staged.vortex",
+      "*",
+      true
+    ]
+  ],
+  "multipart_aborts": {
+    "/vortex-integration/multipart/slow-part-2.vortex": 1,
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
+    "/vortex-integration/multipart/race.vortex": 1,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
+    "/vortex-integration/multipart/owner-exit.vortex": 1,
+    "/vortex-integration/multipart/failed-part.vortex": 1,
+    "/vortex-integration/multipart/embedded-error.vortex": 1,
+    "/vortex-integration/multipart/slow-part.vortex": 1,
+    "/vortex-integration/multipart/slow-completion.vortex": 1
+  },
+  "range_gets_by_path": {
+    "/vortex-integration/test/single-put-race.vortex": 2,
+    "/vortex-integration/e7/events.vortex": 10,
+    "/vortex-integration/test/events.vortex": 1,
+    "/vortex-integration/j1/8261-same-len.vortex": 8,
+    "/vortex-integration/test/cancel-read.vortex": 2,
+    "/vortex-integration/policy/8325-none.vortex": 2,
+    "/vortex-integration/policy/8325-none.vortex.stream": 2,
+    "/vortex-integration/policy/8325-compact.vortex": 1,
+    "/vortex-integration/policy/8325-compact.vortex.stream": 1,
+    "/vortex-integration/multipart/race.vortex": 1,
+    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": 4,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
+    "/vortex-integration/multipart/failed-part.vortex": 1,
+    "/vortex-integration/multipart/embedded-error.vortex": 1
+  },
+  "expired_token_rejections": 4,
+  "e7": {
+    "count": 10001,
+    "first": 0,
+    "last": 1000000,
+    "requests": 12,
+    "digest": "c5294ea07ba0d4b22716275e732dfab5228abf3030255e493e25116939c5f864",
+    "bytes_fetched": 1318711,
+    "duration_sum": 2500000
+  },
+  "multipart": {
+    "bytes": 12587852,
+    "key": "multipart/large space + percent% and caf\u00e9.vortex",
+    "staged_bytes": 12587852,
+    "upload_buffer_bytes": 5242880,
+    "payload_digest": "d5c1c750db57f1cabd4769fa61ebade24fd2e2bcec380b7df3e1f6142661344c",
+    "process_peak_rss_mib": 518.9,
+    "provider_key": "multipart/large space + percent%25 and caf%C3%A9.vortex"
+  },
+  "python": {
+    "smoke": {
+      "rows": 3
+    },
+    "e7": {
+      "count": 10001,
+      "first": 0,
+      "last": 1000000,
+      "duration_sum": 2500000,
+      "digest": "c5294ea07ba0d4b22716275e732dfab5228abf3030255e493e25116939c5f864"
+    },
+    "multipart": {
+      "rows": 96,
+      "payload_digest": "d5c1c750db57f1cabd4769fa61ebade24fd2e2bcec380b7df3e1f6142661344c"
+    }
+  },
+  "cleanup": {
+    "verified_absent": [
+      "e7/events.vortex",
+      "j1/8261-same-len.vortex",
+      "j1/8261/mid-expire.vortex",
+      "j3/multipart-staged.vortex",
+      "multipart/embedded-error.vortex",
+      "multipart/failed-part.vortex",
+      "multipart/large space + percent%25 and caf%C3%A9.vortex",
+      "multipart/lost-and-unavailable.vortex",
+      "multipart/lost-completion.vortex",
+      "multipart/owner-exit-part-2.vortex",
+      "multipart/owner-exit.vortex",
+      "multipart/producer.vortex",
+      "multipart/race.vortex",
+      "multipart/slow-completion.vortex",
+      "multipart/slow-part-2.vortex",
+      "multipart/slow-part.vortex",
+      "policy/8325-compact.vortex",
+      "policy/8325-compact.vortex.stream",
+      "policy/8325-none.vortex",
+      "policy/8325-none.vortex.stream",
+      "test/cancel-read.vortex",
+      "test/events.vortex",
+      "test/single-put-race.vortex"
+    ],
+    "multipart_pending": 0,
+    "required_abort": 0
+  }
+}

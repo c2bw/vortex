@@ -1,0 +1,452 @@
+defmodule Vortex.DatasetTest do
+  use ExUnit.Case, async: true
+
+  require Vortex
+  alias Vortex.{Array, Dataset, Error, Session}
+
+  @moduletag :tmp_dir
+
+  defp write(dir, path, columns, opts \\ []) do
+    path = Path.join(dir, path)
+    File.mkdir_p!(Path.dirname(path))
+    Vortex.write!(path, columns, opts)
+    path
+  end
+
+  defp columns(array), do: Array.to_columns!(array)
+  defp code({:error, %Error{code: code}}), do: code
+
+  describe "partition columns" do
+    setup %{tmp_dir: dir} do
+      for {year, month, ids} <- [{2025, "12", 1..2}, {2026, "01", 3..4}, {2026, "02", 5..6}],
+          do: write(dir, "year=#{year}/month=#{month}/part.vortex", id: ids)
+
+      %{events: Dataset.open!(dir)}
+    end
+
+    test "come after the columns of the files", %{events: events} do
+      assert Vortex.schema(events) == [{"id", :i64}, {"year", :i64}, {"month", :i64}]
+      assert Vortex.columns(events) == ["id", "year", "month"]
+
+      assert columns(Vortex.read!(events)) == %{
+               "id" => [1, 2, 3, 4, 5, 6],
+               "year" => [2025, 2025, 2026, 2026, 2026, 2026],
+               "month" => [12, 12, 1, 1, 2, 2]
+             }
+
+      assert events |> Vortex.stream!(batch_size: 1) |> Enum.map(&columns/1) |> length() == 6
+    end
+
+    test "work in filters, selections and aggregates", %{events: events} do
+      late = Vortex.filter(events, Vortex.expr(year == 2026 and id != 4))
+      assert Vortex.count!(late) == 3
+
+      selected = Vortex.select(late, key: Vortex.expr(year * 100 + month), id: Vortex.expr(id))
+
+      assert columns(Vortex.collect!(selected)) == %{
+               "key" => [202_601, 202_602, 202_602],
+               "id" => [3, 5, 6]
+             }
+
+      assert Vortex.sum!(late, :month) == 5
+      assert Vortex.max!(events, :year) == 2026
+      assert Vortex.count!(Vortex.filter(events, Vortex.expr(month > id))) == 2
+      assert Vortex.count!(Vortex.filter(events, Vortex.expr(month > id or year == 2026))) == 6
+
+      assert events |> Vortex.group_by!(:year, n: :count, last: {:last, :id}) |> Array.to_rows!() ==
+               [
+                 %{"year" => 2025, "n" => 2, "last" => 2},
+                 %{"year" => 2026, "n" => 4, "last" => 6}
+               ]
+    end
+
+    test "let a filter skip files without opening them", %{events: events, tmp_dir: dir} do
+      File.write!(Path.join(dir, "year=2025/month=12/part.vortex"), "damaged")
+      assert Vortex.count!(Vortex.filter(events, Vortex.expr(year > 2025))) == 4
+      assert Vortex.count!(Vortex.filter(events, Vortex.expr(id > 0 and month in [1, 2]))) == 4
+
+      assert {:error, %Error{source: source}} =
+               Vortex.count(Vortex.filter(events, Vortex.expr(id > 0)))
+
+      assert source =~ "year=2025"
+    end
+
+    test "give a typed, empty result when no file matches", %{events: events} do
+      none = Vortex.filter(events, Vortex.expr(year == 1999))
+      assert Vortex.count!(none) == 0
+      assert columns(Vortex.collect!(none)) == %{"id" => [], "year" => [], "month" => []}
+      assert Enum.sum_by(Vortex.stream!(none), &Array.length/1) == 0
+      assert Vortex.aggregate!(none, n: :count, top: {:max, :id}) == %{n: 0, top: nil}
+      assert code(Vortex.count(Vortex.filter(events, Vortex.expr(year == "x")))) == :type_mismatch
+      assert code(Vortex.collect(Vortex.select(none, [:nope]))) == :invalid_expression
+    end
+
+    test "can be chosen, typed or ignored", %{tmp_dir: dir} do
+      assert Vortex.schema(Dataset.open!(dir, partition_columns: false)) == [{"id", :i64}]
+      typed = Dataset.open!(dir, partition_columns: [month: :utf8])
+      assert Vortex.schema(typed) == [{"id", :i64}, {"month", :utf8}]
+      assert Vortex.count!(Vortex.filter(typed, Vortex.expr(month == "01"))) == 2
+      assert code(Dataset.open(dir, partition_columns: [year: :i8])) == :schema_mismatch
+      assert 2 == dir |> Dataset.open!(partitions: [year: 2026]) |> Dataset.sources() |> length()
+    end
+
+    test "leave a column of the files alone", %{tmp_dir: dir} do
+      path = write(dir, "own/id=9/part.vortex", id: [1])
+      assert Vortex.schema(Dataset.open!([path], [])) == [{"id", :i64}]
+    end
+  end
+
+  describe "missing: nil" do
+    setup %{tmp_dir: dir} do
+      one = write(dir, "1.vortex", id: 1..2, user: [%{name: "ada"}, %{name: "bob"}])
+      two = write(dir, "2.vortex", id: [3, nil], note: ["new", nil])
+      %{files: [one, two]}
+    end
+
+    test "fills columns that some files lack", %{files: files} do
+      assert code(files |> Dataset.open!() |> Vortex.collect()) == :schema_mismatch
+      dataset = Dataset.open!(files, missing: nil)
+
+      assert Vortex.schema(dataset) == [
+               {"id", {:nullable, :i64}},
+               {"user", {:nullable, {:struct, [{"name", :utf8}]}}},
+               {"note", {:nullable, :utf8}}
+             ]
+
+      assert columns(Vortex.collect!(dataset)) == %{
+               "id" => [1, 2, 3, nil],
+               "user" => [%{"name" => "ada"}, %{"name" => "bob"}, nil, nil],
+               "note" => [nil, nil, "new", nil]
+             }
+
+      name = Vortex.select(dataset, name: Vortex.expr(user.name))
+      assert columns(Vortex.collect!(name)) == %{"name" => ["ada", "bob", nil, nil]}
+      assert Vortex.count!(Vortex.filter(dataset, Vortex.expr(note == "new"))) == 1
+      assert Vortex.count!(Vortex.filter(dataset, Vortex.expr(is_nil(note) and id >= 2))) == 1
+      assert Vortex.sum!(dataset, :id) == 6
+
+      assert dataset |> Vortex.group_by!(:note, n: :count) |> columns() == %{
+               "note" => [nil, "new"],
+               "n" => [3, 1]
+             }
+    end
+
+    test "still needs matching types", %{files: files, tmp_dir: dir} do
+      other = write(dir, "3.vortex", id: ["text"])
+
+      assert {:error, %Error{code: :schema_mismatch} = error} =
+               Dataset.open(files ++ [other], missing: nil)
+
+      assert error.message =~ "3.vortex"
+      assert error.message =~ "id"
+    end
+  end
+
+  describe "reading several files at a time" do
+    test "keeps the order and the limits", %{tmp_dir: dir} do
+      files =
+        for n <- 1..30,
+            do:
+              write(dir, "#{n}.vortex", id: List.duplicate(n, 10), x: Enum.map(1..10, &(&1 / n)))
+
+      ids = Enum.flat_map(1..30, &List.duplicate(&1, 10))
+
+      for concurrency <- [1, 4, 16] do
+        dataset = Dataset.open!(files, concurrency: concurrency)
+        assert dataset |> Vortex.read!(columns: [:id]) |> columns() == %{"id" => ids}
+
+        assert dataset
+               |> Vortex.limit(25)
+               |> Vortex.select([:id])
+               |> Vortex.collect!()
+               |> columns() == %{"id" => Enum.take(ids, 25)}
+
+        assert Vortex.count!(Vortex.filter(dataset, Vortex.expr(id > 20))) == 100
+        assert Vortex.sum!(dataset, :id) == Enum.sum(ids)
+        assert Vortex.sum!(Vortex.limit(dataset, 25), :id) == 35 + 10
+        assert {:error, %Error{code: :resource_limit}} = Vortex.collect(dataset, max_rows: 299)
+
+        assert Vortex.aggregate!(Vortex.limit(dataset, 25), n: :count, last: {:last, :id}) == %{
+                 n: 25,
+                 last: 3
+               }
+
+        assert dataset |> Vortex.group_by!(:id, n: :count) |> columns() == %{
+                 "id" => Enum.to_list(1..30),
+                 "n" => List.duplicate(10, 30)
+               }
+
+        assert {:error, %Error{code: :resource_limit}} =
+                 Vortex.group_by(dataset, :id, [n: :count], max_rows: 29)
+      end
+    end
+
+    test "returns the first error and leaves no messages", %{tmp_dir: dir} do
+      files = for n <- 1..10, do: write(dir, "#{n}.vortex", id: [n])
+      dataset = Dataset.open!(files)
+      File.write!(Enum.at(files, 4), "damaged")
+      File.rm!(Enum.at(files, 7))
+      assert {:error, %Error{source: source}} = Vortex.collect(dataset)
+      assert source == Enum.at(files, 4)
+      refute_receive _, 50
+    end
+
+    test "merges extremes of dates and decimals by value", %{tmp_dir: dir} do
+      files =
+        for {n, day, amount} <- [{1, ~D[2026-02-01], "9.50"}, {2, ~D[2026-01-31], "10.25"}],
+            do: write(dir, "#{n}.vortex", day: [day], amount: [Decimal.new(amount)])
+
+      dataset = Dataset.open!(files)
+      assert Vortex.min!(dataset, :day) == ~D[2026-01-31]
+      assert Vortex.max!(dataset, :day) == ~D[2026-02-01]
+      assert Decimal.equal?(Vortex.sum!(dataset, :amount), "19.75")
+      assert Decimal.equal?(Vortex.max!(dataset, :amount), "10.25")
+      assert Decimal.equal?(Vortex.min!(dataset, :amount), "9.5")
+    end
+  end
+
+  describe "a session" do
+    test "limits every read of a dataset and gives its timeout", %{tmp_dir: dir} do
+      files =
+        for n <- 1..12,
+            do:
+              write(dir, "s#{n}.vortex",
+                id: Enum.to_list(1..2_000),
+                k: [n] |> Stream.cycle() |> Enum.take(2_000)
+              )
+
+      {:ok, session} = Session.new(max_active_jobs: 1)
+      dataset = Dataset.open!(files, session: session, missing: nil)
+      count = fn -> elem(Session.metrics(session), 1).session.admitted end
+      assert count.() >= 12
+
+      for query <- [
+            &Vortex.count!/1,
+            &Vortex.sum!(&1, :id),
+            &Vortex.collect!/1,
+            &Vortex.top!(&1, 2, :id),
+            &Vortex.group_by!(&1, :k, n: :count),
+            &(&1 |> Vortex.filter(Vortex.expr(id > 5)) |> Vortex.stream!() |> Enum.to_list())
+          ] do
+        before = count.()
+        query.(dataset)
+        # Each file is opened and read under it.
+        assert count.() - before >= 24
+      end
+
+      assert {:ok, %{session: %{active_jobs: 0, queued_jobs: 0}}} = Session.metrics(session)
+
+      {:ok, strict} = Session.new(max_active_jobs: 1, max_queued: 0)
+      crowded = Dataset.open!(files, session: strict)
+      assert code(Vortex.collect(crowded)) == :busy
+      {:ok, strict} = Session.new(max_active_jobs: 1, max_queued: 0)
+      assert Vortex.count!(Dataset.open!(files, session: strict, concurrency: 1)) == 24_000
+
+      Session.close(session)
+      assert code(Dataset.open(files, session: session)) == :closed
+      assert_raise ArgumentError, fn -> Dataset.open(files, session: :none) end
+      assert_raise ArgumentError, fn -> Dataset.open(files, timeout: 0) end
+      assert Vortex.count!(Dataset.open!(files, timeout: 5_000)) == 24_000
+    end
+  end
+
+  test "a total over files overflows as it does in one file", %{tmp_dir: dir} do
+    high = 9_000_000_000_000_000_000
+    signed = for n <- 1..2, do: write(dir, "s#{n}.vortex", n: [high])
+    assert code(Vortex.sum(Dataset.open!(signed), :n)) == :overflow
+    low = for n <- 1..2, do: write(dir, "l#{n}.vortex", n: [-high])
+    assert code(Vortex.sum(Dataset.open!(low), :n)) == :overflow
+
+    unsigned =
+      for n <- 1..2 do
+        path = Path.join(dir, "u#{n}.vortex")
+        Vortex.write!(path, [n: [high]], schema: [n: :u64])
+        path
+      end
+
+    assert Vortex.sum!(Dataset.open!(unsigned), :n) == 2 * high
+  end
+
+  test "top works over partitions, also when no file or few rows match", %{tmp_dir: dir} do
+    base = Path.join(dir, "top")
+    Vortex.write!(base, [g: [1, 1, 2, 3], v: [5, nil, 7, 1]], partition_by: :g)
+    dataset = Dataset.open!(base)
+    top = &(&1 |> Vortex.top!(&2, &3) |> columns())
+
+    assert top.(dataset, 2, desc: :v) == %{"v" => [7, 5], "g" => [2, 1]}
+    # More than a million rows when counted for each file.
+    assert top.(dataset, 1_000_000, desc: :g, asc: :v) == %{
+             "v" => [1, 7, 5, nil],
+             "g" => [3, 2, 1, 1]
+           }
+
+    none = Vortex.filter(dataset, Vortex.expr(g == 9))
+    assert top.(none, 2, :v) == %{"v" => [], "g" => []}
+  end
+
+  test "a filtered stream starts on later files early", %{tmp_dir: dir} do
+    files =
+      for n <- 0..9, do: write(dir, "a#{n}.vortex", id: Enum.to_list((n * 100)..(n * 100 + 99)))
+
+    query = files |> Dataset.open!() |> Vortex.filter(Vortex.expr(id != 50))
+
+    ids = fn stream -> Enum.flat_map(stream, &Array.to_columns!(&1)["id"]) end
+    all = Enum.to_list(0..999) -- [50]
+    assert ids.(Vortex.stream!(query)) == all
+    assert ids.(Vortex.stream!(query, batch_size: 7)) == all
+    assert ids.(Vortex.stream!(query, prefetch: 2)) == all
+    assert query |> Vortex.stream!() |> Enum.take(1) |> ids.() == Enum.take(all, 99)
+
+    # A bad file is reported when the stream gets to it, after the rows before it.
+    File.write!(Enum.at(files, 2), "not a vortex file")
+    parent = self()
+
+    assert_raise Error, fn ->
+      query |> Vortex.stream!() |> Enum.each(&send(parent, {:rows, Array.length(&1)}))
+    end
+
+    assert_received {:rows, 99}
+    assert_received {:rows, 100}
+    refute_received {:rows, _}
+  end
+
+  describe "partition_by" do
+    @rows [
+      %{day: ~D[2026-12-20], kind: "a/b c", id: 1},
+      %{day: ~D[2026-12-21], kind: "x=y", id: 2},
+      %{day: ~D[2026-12-20], kind: "a/b c", id: 3},
+      %{day: ~D[2026-12-21], kind: nil, id: 4}
+    ]
+
+    test "writes one file per value, which a dataset reads back", %{tmp_dir: dir} do
+      base = Path.join(dir, "events")
+      assert :ok = Vortex.write(base, @rows, partition_by: [:day, :kind])
+      assert File.exists?(Path.join(base, "day=2026-12-20/kind=a%2Fb c/part-0.vortex"))
+
+      dataset = Dataset.open!(base)
+
+      assert Vortex.schema(dataset) == [
+               {"id", :i64},
+               {"day", {:date, :days}},
+               {"kind", {:nullable, :utf8}}
+             ]
+
+      rows = dataset |> Vortex.read!() |> Array.to_rows!() |> Enum.sort_by(& &1["id"])
+      assert rows == for(row <- @rows, do: Map.new(row, fn {k, v} -> {to_string(k), v} end))
+
+      assert Vortex.count!(
+               Vortex.filter(dataset, Vortex.expr(day == ~D[2026-12-21] and is_nil(kind)))
+             ) == 1
+
+      # Existing files are kept unless asked.
+      assert code(Vortex.write(base, @rows, partition_by: [:day, :kind])) == :already_exists
+      assert :ok = Vortex.write(base, @rows, partition_by: [:day, :kind], overwrite: true)
+
+      assert :ok =
+               Vortex.write(base, @rows, partition_by: [:day, :kind], file_name: "more.vortex")
+
+      assert Vortex.count!(Dataset.open!(base)) == 8
+    end
+
+    test "keeps folder names with odd characters apart", %{tmp_dir: dir} do
+      base = Path.join(dir, "odd")
+      rows = [%{"a b" => 1, "a/b" => 2, id: 1}, %{"a b" => 3, "a/b" => 4, id: 2}]
+      assert :ok = Vortex.write(base, rows, partition_by: ["a/b", "a b"])
+      read = base |> Dataset.open!() |> Vortex.read!()
+      assert Array.to_columns!(read) == %{"id" => [1, 2], "a/b" => [2, 4], "a b" => [1, 3]}
+      assert Enum.map(Vortex.schema(Dataset.open!(base)), &elem(&1, 0)) == ["id", "a/b", "a b"]
+    end
+
+    test "streams batches and queries", %{tmp_dir: dir} do
+      base = Path.join(dir, "stream")
+      batches = Stream.map(1..20, fn n -> [id: [n, n + 100], shard: [rem(n, 3), 7]] end)
+      assert :ok = Vortex.write(base, batches, partition_by: :shard)
+      dataset = Dataset.open!(base)
+      assert length(Dataset.sources(dataset)) == 4
+      assert Vortex.count!(Vortex.filter(dataset, Vortex.expr(shard == 7))) == 20
+
+      copy = Path.join(dir, "copy")
+
+      assert :ok =
+               Vortex.write(copy, Vortex.filter(dataset, Vortex.expr(shard < 7)),
+                 partition_by: "shard"
+               )
+
+      assert Vortex.sum!(Dataset.open!(copy), :id) == Enum.sum(1..20)
+    end
+
+    test "takes back its new files when a later one cannot be published", %{tmp_dir: dir} do
+      base = Path.join(dir, "back")
+
+      names = fn ->
+        base
+        |> Path.join("**/*.vortex")
+        |> Path.wildcard()
+        |> Enum.map(&Path.relative_to(&1, base))
+      end
+
+      rows = [id: 1..4, k: 1..4]
+      # A folder in the way of the third file, which only publishing finds.
+      File.mkdir_p!(Path.join(base, "k=3/part-0.vortex/x"))
+      blocked = Path.join(base, "k=3/part-0.vortex")
+
+      assert {:error, %Error{source: ^blocked} = error} =
+               Vortex.write(base, rows, partition_by: :k, overwrite: true)
+
+      refute is_map_key(error.details, :remaining)
+      assert names.() == ["k=3/part-0.vortex"]
+
+      # A file that was replaced stays, and the error says so.
+      Vortex.write!(base, [id: [0], k: [1]], partition_by: :k)
+
+      assert {:error, %Error{source: ^blocked} = error} =
+               Vortex.write(base, rows, partition_by: :k, overwrite: true)
+
+      replaced = Path.join(base, "k=1/part-0.vortex")
+      assert error.details.remaining == [replaced]
+      assert error.message =~ "some files of this call remain"
+      assert names.() == ["k=1/part-0.vortex", "k=3/part-0.vortex"]
+      assert replaced |> Vortex.read!() |> columns() == %{"id" => [1]}
+
+      # Without :overwrite, an existing file stops the write and is left alone.
+      assert {:error, %Error{code: :already_exists}} = Vortex.write(base, rows, partition_by: :k)
+      assert replaced |> Vortex.read!() |> columns() == %{"id" => [1]}
+      assert names.() == ["k=1/part-0.vortex", "k=3/part-0.vortex"]
+    end
+
+    test "leaves nothing behind when it fails", %{tmp_dir: dir} do
+      base = Path.join(dir, "failed")
+
+      files = fn ->
+        Path.wildcard(Path.join(base, "**/*"), match_dot: true) |> Enum.filter(&File.regular?/1)
+      end
+
+      # Aborted writers delete their files in the background.
+      settled = fn ->
+        Enum.find_value(1..200, files.(), fn _ -> files.() == [] || (Process.sleep(10) && nil) end)
+      end
+
+      failing =
+        Stream.map(1..3, fn n -> if n == 3, do: raise("stop"), else: [id: [n], k: [n]] end)
+
+      assert_raise RuntimeError, fn -> Vortex.write(base, failing, partition_by: :k) end
+      assert settled.() == true
+
+      assert {:error, %Error{code: :resource_limit} = error} =
+               Vortex.write(base, [id: 1..10, k: 1..10], partition_by: :k, max_partitions: 5)
+
+      assert error.message =~ "max_partitions: 5"
+
+      assert code(Vortex.write(base, [id: 1..2, k: [1.5, 2.5]], partition_by: :k)) ==
+               :unsupported_type
+
+      assert code(Vortex.write(base, [id: 1..2], partition_by: :k)) == :invalid_expression
+      assert settled.() == true
+      assert_raise ArgumentError, fn -> Vortex.write(base, [id: 1..2], partition_by: :id) end
+
+      assert_raise ArgumentError, fn ->
+        Vortex.write(base, [id: 1..2, k: 1..2], partition_by: :k, file_name: "../x.vortex")
+      end
+    end
+  end
+end

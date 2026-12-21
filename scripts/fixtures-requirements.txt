@@ -1,0 +1,7 @@
+protobuf==6.33.6
+pyarrow==26.0.1
+substrait==0.28.0
+substrait-extensions==0.79.0
+substrait-protobuf==0.79.0
+typing_extensions==4.16.0
+vortex-data==0.97.0

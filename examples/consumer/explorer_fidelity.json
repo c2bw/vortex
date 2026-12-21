@@ -1,0 +1,122 @@
+[
+  {
+    "back": "{:nullable, :bool}",
+    "dtype": ":bool",
+    "explorer": ":boolean",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :i64}",
+    "dtype": "{:nullable, :i64}",
+    "explorer": "{:s, 64}",
+    "strict": "accepted",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :u64}",
+    "dtype": ":u64",
+    "explorer": "{:u, 64}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :u8}",
+    "dtype": ":u8",
+    "explorer": "{:u, 8}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :f64}",
+    "dtype": "{:nullable, :f64}",
+    "explorer": "{:f, 64}",
+    "strict": "accepted",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :f32}",
+    "dtype": ":f32",
+    "explorer": "{:f, 32}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :utf8}",
+    "dtype": "{:nullable, :utf8}",
+    "explorer": ":string",
+    "strict": "accepted",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, :binary}",
+    "dtype": ":binary",
+    "explorer": ":binary",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:decimal, 38, 4}}",
+    "dtype": "{:decimal, 38, 4}",
+    "explorer": "{:decimal, 38, 4}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:timestamp, :us, nil}}",
+    "dtype": "{:timestamp, :us, nil}",
+    "explorer": "{:naive_datetime, :microsecond}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:timestamp, :ms, \"UTC\"}}",
+    "dtype": "{:timestamp, :ms, \"UTC\"}",
+    "explorer": "{:datetime, :millisecond, \"UTC\"}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:timestamp, :ns, \"America/New_York\"}}",
+    "dtype": "{:timestamp, :ns, \"America/New_York\"}",
+    "explorer": "{:datetime, :nanosecond, \"America/New_York\"}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:date, :days}}",
+    "dtype": "{:date, :days}",
+    "explorer": ":date",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:time, :ns}}",
+    "dtype": "{:time, :us}",
+    "explorer": ":time",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": false
+  },
+  {
+    "back": "{:nullable, {:duration, :ms}}",
+    "dtype": "{:duration, :ms}",
+    "explorer": "{:duration, :millisecond}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:list, {:nullable, :i32}}}",
+    "dtype": "{:list, {:nullable, :i32}}",
+    "explorer": "{:list, {:s, 32}}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  },
+  {
+    "back": "{:nullable, {:struct, [{\"a\", {:nullable, :utf8}}]}}",
+    "dtype": "{:struct, [{\"a\", {:nullable, :utf8}}]}",
+    "explorer": "{:struct, [{\"a\", :string}]}",
+    "strict": "x: nullable false becomes true",
+    "values_preserved": true
+  }
+]
+

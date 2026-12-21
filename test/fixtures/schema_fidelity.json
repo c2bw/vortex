@@ -1,0 +1,477 @@
+{
+  "arrow": [
+    {
+      "arrow_back": "binary_view",
+      "case": "binary",
+      "strict": "x: type Binary becomes BinaryView",
+      "values_preserved": true,
+      "vortex": "{:nullable, :binary}"
+    },
+    {
+      "arrow_back": "bool",
+      "case": "bool",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, :bool}"
+    },
+    {
+      "arrow_back": "date32[day]",
+      "case": "date32",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:date, :days}}"
+    },
+    {
+      "arrow_back": "date64[ms]",
+      "case": "date64",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:date, :ms}}"
+    },
+    {
+      "arrow_back": "decimal128(38, 10)",
+      "case": "decimal128",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:decimal, 38, 10}}"
+    },
+    {
+      "arrow_back": "decimal256(60, 5)",
+      "case": "decimal256",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:decimal, 60, 5}}"
+    },
+    {
+      "arrow_back": "string_view",
+      "case": "dictionary",
+      "strict": "x: type Dictionary(Int32, Utf8) becomes Utf8View",
+      "values_preserved": true,
+      "vortex": "{:nullable, :utf8}"
+    },
+    {
+      "arrow_back": "duration[ms]",
+      "case": "duration_ms",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:duration, :ms}}"
+    },
+    {
+      "arrow_back": "int32",
+      "case": "field_metadata",
+      "strict": "x: field metadata is not preserved",
+      "values_preserved": true,
+      "vortex": "{:nullable, :i32}"
+    },
+    {
+      "arrow_back": "fixed_size_binary[4]",
+      "case": "fixed_binary_4",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:unsupported_type, \"fixed_size_binary[4]?\"}}"
+    },
+    {
+      "arrow_back": "fixed_size_list<item: float>[2]",
+      "case": "fixed_size_list",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:fixed_size_list, {:nullable, :f32}, 2}}"
+    },
+    {
+      "arrow_back": "double",
+      "case": "float64_specials",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, :f64}"
+    },
+    {
+      "arrow_back": "int32",
+      "case": "int32",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, :i32}"
+    },
+    {
+      "arrow_back": "binary_view",
+      "case": "large_binary",
+      "strict": "x: type LargeBinary becomes BinaryView",
+      "values_preserved": true,
+      "vortex": "{:nullable, :binary}"
+    },
+    {
+      "arrow_back": "list<item: int32>",
+      "case": "large_list",
+      "strict": "x: type LargeList(Int32) becomes List(Int32)",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:list, {:nullable, :i32}}}"
+    },
+    {
+      "arrow_back": "string_view",
+      "case": "large_utf8",
+      "strict": "x: type LargeUtf8 becomes Utf8View",
+      "values_preserved": true,
+      "vortex": "{:nullable, :utf8}"
+    },
+    {
+      "arrow_back": "list<item: int32>",
+      "case": "list",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:list, {:nullable, :i32}}}"
+    },
+    {
+      "arrow_back": "list<item: int32>",
+      "case": "list_element_name",
+      "strict": "x[]: field name becomes \"item\"",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:list, {:nullable, :i32}}}"
+    },
+    {
+      "arrow_back": "map<string_view, int32>",
+      "case": "map",
+      "strict": "x: type Map(\"entries\": non-null Struct(\"key\": non-null Utf8, \"value\": Int32), unsorted) becomes Map(\"entries\": non-null Struct(\"key\": non-null Utf8View, \"value\": Int32), unsorted)",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:unsupported_type, \"map(utf8, i32?, keys_sorted=false)?\"}}"
+    },
+    {
+      "arrow_back": "int32",
+      "case": "non_nullable",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": ":i32"
+    },
+    {
+      "arrow_back": "null",
+      "case": "null",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": ":null"
+    },
+    {
+      "arrow_back": "struct<a: int8, b: struct<c: string_view>>",
+      "case": "struct_nested",
+      "strict": "x.b.c: type Utf8 becomes Utf8View",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:struct, [{\"a\", {:nullable, :i8}}, {\"b\", {:nullable, {:struct, [{\"c\", {:nullable, :utf8}}]}}}]}}"
+    },
+    {
+      "arrow_back": "time32[s]",
+      "case": "time32_s",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:time, :seconds}}"
+    },
+    {
+      "arrow_back": "time64[ns]",
+      "case": "time64_ns",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:time, :ns}}"
+    },
+    {
+      "arrow_back": "timestamp[ns]",
+      "case": "timestamp_ns",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:timestamp, :ns, nil}}"
+    },
+    {
+      "arrow_back": "timestamp[us, tz=America/New_York]",
+      "case": "timestamp_us_tz",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, {:timestamp, :us, \"America/New_York\"}}"
+    },
+    {
+      "arrow_back": "uint64",
+      "case": "uint64_max",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, :u64}"
+    },
+    {
+      "arrow_back": "string_view",
+      "case": "utf8",
+      "strict": "x: type Utf8 becomes Utf8View",
+      "values_preserved": true,
+      "vortex": "{:nullable, :utf8}"
+    },
+    {
+      "arrow_back": "string_view",
+      "case": "utf8_view",
+      "strict": "accepted",
+      "values_preserved": true,
+      "vortex": "{:nullable, :utf8}"
+    },
+    {
+      "arrow_back": "extension<arrow.uuid>",
+      "case": "uuid",
+      "strict": "x: field metadata is not preserved",
+      "values_preserved": true,
+      "vortex": "{:nullable, :uuid}"
+    }
+  ],
+  "vortex": [
+    {
+      "arrow": "Null",
+      "arrow_back": ":null",
+      "arrow_nullable": true,
+      "beam": "nil",
+      "dtype": ":null",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Boolean",
+      "arrow_back": ":bool",
+      "arrow_nullable": false,
+      "beam": "true",
+      "dtype": ":bool",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Boolean",
+      "arrow_back": "{:nullable, :bool}",
+      "arrow_nullable": true,
+      "beam": "true",
+      "dtype": "{:nullable, :bool}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Int8",
+      "arrow_back": ":i8",
+      "arrow_nullable": false,
+      "beam": "-128",
+      "dtype": ":i8",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "UInt64",
+      "arrow_back": ":u64",
+      "arrow_nullable": false,
+      "beam": "0",
+      "dtype": ":u64",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Int64",
+      "arrow_back": ":i64",
+      "arrow_nullable": false,
+      "beam": "-9223372036854775808",
+      "dtype": ":i64",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Float16",
+      "arrow_back": ":f16",
+      "arrow_nullable": false,
+      "beam": "1.5",
+      "dtype": ":f16",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Float32",
+      "arrow_back": ":f32",
+      "arrow_nullable": false,
+      "beam": "-0.0",
+      "dtype": ":f32",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Float64",
+      "arrow_back": "{:nullable, :f64}",
+      "arrow_nullable": true,
+      "beam": "-0.0",
+      "dtype": "{:nullable, :f64}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Utf8View",
+      "arrow_back": ":utf8",
+      "arrow_nullable": false,
+      "beam": "\"\"",
+      "dtype": ":utf8",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "BinaryView",
+      "arrow_back": "{:nullable, :binary}",
+      "arrow_nullable": true,
+      "beam": "<<0, 255>>",
+      "dtype": "{:nullable, :binary}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Decimal128(10, 2)",
+      "arrow_back": "{:decimal, 10, 2}",
+      "arrow_nullable": false,
+      "beam": "12345",
+      "dtype": "{:decimal, 10, 2}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Decimal128(38, 4)",
+      "arrow_back": "{:decimal, 38, 4}",
+      "arrow_nullable": false,
+      "beam": "10000000000000000000000000000000000000",
+      "dtype": "{:decimal, 38, 4}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Decimal256(76, 0)",
+      "arrow_back": "{:decimal, 76, 0}",
+      "arrow_nullable": false,
+      "beam": "1000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "dtype": "{:decimal, 76, 0}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Timestamp(µs)",
+      "arrow_back": "{:timestamp, :us, nil}",
+      "arrow_nullable": false,
+      "beam": "0",
+      "dtype": "{:timestamp, :us, nil}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Timestamp(ns, \"UTC\")",
+      "arrow_back": "{:timestamp, :ns, \"UTC\"}",
+      "arrow_nullable": false,
+      "beam": "-1",
+      "dtype": "{:timestamp, :ns, \"UTC\"}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Timestamp(ms, \"America/New_York\")",
+      "arrow_back": "{:timestamp, :ms, \"America/New_York\"}",
+      "arrow_nullable": false,
+      "beam": "1700000000000",
+      "dtype": "{:timestamp, :ms, \"America/New_York\"}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Date32",
+      "arrow_back": "{:date, :days}",
+      "arrow_nullable": false,
+      "beam": "19000",
+      "dtype": "{:date, :days}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Date64",
+      "arrow_back": "{:date, :ms}",
+      "arrow_nullable": false,
+      "beam": "86400000",
+      "dtype": "{:date, :ms}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Time64(µs)",
+      "arrow_back": "{:time, :us}",
+      "arrow_nullable": false,
+      "beam": "1",
+      "dtype": "{:time, :us}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Time32(s)",
+      "arrow_back": "{:time, :seconds}",
+      "arrow_nullable": false,
+      "beam": "59",
+      "dtype": "{:time, :seconds}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Duration(ns)",
+      "arrow_back": "{:duration, :ns}",
+      "arrow_nullable": false,
+      "beam": "-5",
+      "dtype": "{:duration, :ns}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "List(non-null Int32)",
+      "arrow_back": "{:list, :i32}",
+      "arrow_nullable": false,
+      "beam": "[1, 2]",
+      "dtype": "{:list, :i32}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "List(Int32)",
+      "arrow_back": "{:nullable, {:list, {:nullable, :i32}}}",
+      "arrow_nullable": true,
+      "beam": "[1, nil]",
+      "dtype": "{:nullable, {:list, {:nullable, :i32}}}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "FixedSizeList(3 x non-null Float32)",
+      "arrow_back": "{:fixed_size_list, :f32, 3}",
+      "arrow_nullable": false,
+      "beam": "[1.0, -0.0, :nan]",
+      "dtype": "{:fixed_size_list, :f32, 3}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Struct(\"a\": Utf8View, \"b\": non-null Struct(\"c\": non-null Int8))",
+      "arrow_back": "{:struct, [{\"a\", {:nullable, :utf8}}, {\"b\", {:struct, [{\"c\", :i8}]}}]}",
+      "arrow_nullable": false,
+      "beam": "%{\"a\" => nil, \"b\" => %{\"c\" => 1}}",
+      "dtype": "{:struct, [{\"a\", {:nullable, :utf8}}, {\"b\", {:struct, [{\"c\", :i8}]}}]}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Struct(\"a\": non-null Int32)",
+      "arrow_back": "{:nullable, {:struct, [{\"a\", :i32}]}}",
+      "arrow_nullable": true,
+      "beam": "%{\"a\" => 1}",
+      "dtype": "{:nullable, {:struct, [{\"a\", :i32}]}}",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "FixedSizeBinary(16)",
+      "arrow_back": ":uuid",
+      "arrow_nullable": false,
+      "beam": "\"\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\"",
+      "dtype": ":uuid",
+      "dtype_preserved": true,
+      "values_preserved": true
+    },
+    {
+      "arrow": "Int64",
+      "arrow_back": ":i64",
+      "arrow_nullable": false,
+      "beam": "error: unsupported_type",
+      "dtype": "{:extension, \"acme.custom\", <<1>>, :i64}",
+      "dtype_preserved": false,
+      "values_preserved": true
+    }
+  ]
+}

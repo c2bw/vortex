@@ -1,0 +1,4 @@
+/_build/
+/deps/
+/telemetry.vortex
+/erl_crash.dump

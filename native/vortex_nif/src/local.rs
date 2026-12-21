@@ -1,0 +1,225 @@
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rustler::{Atom, Binary, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
+use vortex::buffer::ByteBuffer;
+use vortex::error::VortexError;
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::io::VortexReadAt;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileReadAt;
+
+use crate::{atoms, convert, engine, request, stats};
+
+pub struct File {
+    inner: Mutex<Option<Arc<VortexFile>>>,
+    /// Reads the bytes of the file itself, for what the query engine does not read.
+    reader: Mutex<Option<Arc<dyn VortexReadAt>>>,
+    dtype: vortex::dtype::DType,
+    rows: u64,
+    split_bytes: OnceLock<u64>,
+    _tracked: stats::Tracked,
+}
+
+#[rustler::resource_impl]
+impl Resource for File {}
+
+impl File {
+    pub fn new(inner: VortexFile, reader: Arc<dyn VortexReadAt>) -> ResourceArc<Self> {
+        ResourceArc::new(Self {
+            dtype: inner.dtype().clone(),
+            rows: inner.row_count(),
+            split_bytes: OnceLock::new(),
+            _tracked: stats::Tracked::new(stats::Kind::File),
+            inner: Mutex::new(Some(Arc::new(inner))),
+            reader: Mutex::new(Some(reader)),
+        })
+    }
+
+    pub fn lease(&self) -> Result<Arc<VortexFile>, Atom> {
+        self.inner
+            .lock()
+            .map_err(|_| atoms::internal())?
+            .clone()
+            .ok_or_else(atoms::closed)
+    }
+
+    /// See `engine::split_bytes`. The layout does not change, so it is computed once.
+    pub fn split_bytes(&self, lease: &VortexFile) -> Result<u64, Atom> {
+        if let Some(bytes) = self.split_bytes.get() {
+            return Ok(*bytes);
+        }
+        let bytes = engine::split_bytes(lease).map_err(read_error)?;
+        Ok(*self.split_bytes.get_or_init(|| bytes))
+    }
+}
+
+pub fn io_error(error: &std::io::Error) -> Atom {
+    match error.kind() {
+        ErrorKind::NotFound => atoms::not_found(),
+        ErrorKind::PermissionDenied => atoms::permission_denied(),
+        ErrorKind::AlreadyExists => atoms::already_exists(),
+        ErrorKind::UnexpectedEof => atoms::invalid_format(),
+        ErrorKind::StorageFull => atoms::resource_limit(),
+        _ if error.raw_os_error() == Some(28) => atoms::resource_limit(),
+        _ => atoms::io(),
+    }
+}
+
+pub fn read_error(error: VortexError) -> Atom {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(error) = source {
+        if let Some(remote) = error.downcast_ref::<crate::remote::Failure>() {
+            return remote.code();
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return io_error(io);
+        }
+        source = error.source();
+    }
+    // The pinned upstream exposes arithmetic failures as messages rather than error variants.
+    // Translate only the specific messages and never return native text to the caller.
+    let message = error.to_string();
+    if message.contains(crate::guard::MESSAGE) {
+        atoms::division_by_zero()
+    } else if message.contains("integer division by zero or overflow in checked div") {
+        // Zero divisors are rejected by the guard first, so this is MIN / -1.
+        atoms::overflow()
+    } else if message.contains("integer overflow in checked ") {
+        atoms::overflow()
+    } else {
+        atoms::invalid_format()
+    }
+}
+
+#[rustler::nif]
+fn file_open_path(
+    env: Env<'_>,
+    path: String,
+    owner: LocalPid,
+    timeout: u64,
+) -> Result<ResourceArc<request::Job>, Atom> {
+    if path.contains('\0') || path.len() > 4096 {
+        return Err(atoms::io());
+    }
+    request::submit(env, owner, timeout, async move {
+        let session = &request::executor()?.session;
+        let reader: Arc<dyn VortexReadAt> =
+            Arc::new(FileReadAt::open(Path::new(&path), session.handle()).map_err(read_error)?);
+        let file = session
+            .open_options()
+            .without_segment_cache()
+            .open(reader.clone())
+            .await
+            .map_err(read_error)?;
+        Ok(File::new(file, reader))
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn file_open_buffer(
+    env: Env<'_>,
+    bytes: Binary,
+    owner: LocalPid,
+    timeout: u64,
+) -> Result<ResourceArc<request::Job>, Atom> {
+    if bytes.len() > convert::MAX_INPUT_BYTES {
+        return Err(atoms::resource_limit());
+    }
+    request::submit_with(env, owner, timeout, || {
+        let bytes = ByteBuffer::from(bytes.as_slice().to_vec());
+        async move {
+            let session = &request::executor()?.session;
+            let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
+            Ok(File::new(file, Arc::new(bytes)))
+        }
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn file_info(env: Env<'_>, file: ResourceArc<File>) -> (u64, Term<'_>) {
+    (file.rows, convert::schema(env, &file.dtype, 0))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn file_close(file: ResourceArc<File>) -> Result<Atom, Atom> {
+    let lease = file.inner.lock().map_err(|_| atoms::internal())?.take();
+    drop(lease);
+    let reader = file.reader.lock().map_err(|_| atoms::internal())?.take();
+    drop(reader);
+    Ok(atoms::ok())
+}
+
+struct Metadata(Vec<(String, ByteBuffer)>);
+
+impl Encoder for Metadata {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key, convert::binary(env, value.as_slice())))
+            .collect::<Vec<_>>()
+            .encode(env)
+    }
+}
+
+/// Reads the metadata that the writer of a file attached to it.
+#[rustler::nif]
+fn file_metadata(
+    env: Env<'_>,
+    file: ResourceArc<File>,
+    max_bytes: u64,
+    owner: LocalPid,
+    timeout: u64,
+) -> Result<ResourceArc<request::Job>, Atom> {
+    let lease = file.lease()?;
+    let reader = file
+        .reader
+        .lock()
+        .map_err(|_| atoms::internal())?
+        .clone()
+        .ok_or_else(atoms::closed)?;
+    request::submit(env, owner, timeout, async move {
+        let segments: Vec<_> = lease
+            .footer()
+            .metadata_segments()
+            .map(|(key, segment)| (key.to_owned(), *segment))
+            .collect();
+        let bytes: u64 = segments
+            .iter()
+            .map(|(_, segment)| u64::from(segment.length))
+            .sum();
+        if bytes > max_bytes {
+            return Err(atoms::resource_limit());
+        }
+        let mut metadata = Vec::with_capacity(segments.len());
+        for (key, segment) in segments {
+            let bytes = reader
+                .read_at(
+                    segment.offset,
+                    segment.length as usize,
+                    vortex::buffer::Alignment::none(),
+                )
+                .await
+                .and_then(|handle| handle.try_into_host())
+                .map_err(read_error)?
+                .await
+                .map_err(read_error)?;
+            metadata.push((key, bytes));
+        }
+        metadata.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(Metadata(metadata))
+    })
+}
+
+pub fn engine_error(error: engine::EngineError) -> Atom {
+    match error {
+        engine::EngineError::ResourceLimit => atoms::resource_limit(),
+        engine::EngineError::OutOfBounds => atoms::out_of_bounds(),
+        engine::EngineError::Overflow => atoms::overflow(),
+        engine::EngineError::Cancelled => atoms::cancelled(),
+        engine::EngineError::Internal => atoms::internal(),
+        engine::EngineError::Vortex(err) => read_error(err),
+    }
+}

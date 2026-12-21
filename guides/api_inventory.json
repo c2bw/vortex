@@ -1,0 +1,2978 @@
+[
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "aggregate",
+    "specs": [
+      "aggregate(queryable(), aggregates(), keyword()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Computes several aggregates of a query in one pass over its rows.\n\n    Vortex.aggregate(file, rows: :count, average: {:mean, :ms}, slowest: {:max, :ms})\n    #=> {:ok, %{rows: 4, average: 21.5, slowest: 60}}\n\nEach aggregate is `:count`, for the number of rows, or a function and a column:\n\n  * `:count` and `:null_count` - the number of values that are not null, or that are;\n  * `:count_distinct` - the number of different values. It holds them all in memory;\n  * `:sum` and `:mean` - of numbers and booleans. A mean is a float;\n  * `:median`, or `{:quantile, :ms, 0.95}` for any share from 0 to 1 - the exact value,\n    interpolated between the two nearest. It holds all numbers in memory;\n  * `:stddev` and `:variance` - of a sample, so `nil` for fewer than two values;\n  * `:min` and `:max` - of numbers, booleans, text, bytes, times and UUIDs;\n  * `:first` and `:last` - the first or last value that is not null, in file order.\n\nA column is a name or an expression, as in `{:sum, Vortex.expr(price * quantity)}`. Nulls are\nskipped, as are NaNs by sums, means and extremes, and the result is `nil` when no value is left. The keys of the result are\nthe names as given.\n\nA last element `where: condition` counts only some rows for that aggregate:\n\n    Vortex.aggregate(file,\n      requests: :count,\n      errors: {:count, where: Vortex.expr(status >= 500)},\n      slow: {:quantile, :ms, 0.99, where: Vortex.expr(method == \"GET\")}\n    )\n\nTakes `:timeout` and `:structs`, as `sum/3` does, and `:max_bytes`, the most memory that\ndistinct values and quantiles may take (256 MiB).\n",
+    "signatures": [
+      "aggregate(source, aggregates, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "aggregate!",
+    "specs": [
+      "aggregate!(queryable(), aggregates(), keyword()) :: map()"
+    ],
+    "documentation": "Computes several aggregates or raises a typed error. See `aggregate/3`.",
+    "signatures": [
+      "aggregate!(source, aggregates, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex",
+    "name": "capabilities",
+    "specs": [
+      "capabilities() :: map()"
+    ],
+    "documentation": "Returns the checked-in capability matrix for the compiled library.",
+    "signatures": [
+      "capabilities()"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "close",
+    "specs": [
+      "close(Vortex.File.t()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Closes the file for all aliases. Calling close again succeeds.",
+    "signatures": [
+      "close(file)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "collect",
+    "specs": [
+      "collect(\n  queryable(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Runs a query and returns its result as a native array. Takes the `:max_rows`, `:max_bytes`\nand `:timeout` options of `read/2`.\n",
+    "signatures": [
+      "collect(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "collect!",
+    "specs": [
+      "collect!(\n  queryable(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Runs a query or raises a typed error.",
+    "signatures": [
+      "collect!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "columns",
+    "specs": [
+      "columns(Vortex.File.t() | Vortex.Dataset.t()) :: [String.t()]"
+    ],
+    "documentation": "Returns the field names of a file or dataset in schema order.",
+    "signatures": [
+      "columns(file)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "count",
+    "specs": [
+      "count(\n  queryable(),\n  keyword()\n) :: {:ok, non_neg_integer()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Counts the rows of a query without reading its columns. Accepts `:timeout`.",
+    "signatures": [
+      "count(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "count!",
+    "specs": [
+      "count!(\n  queryable(),\n  keyword()\n) :: non_neg_integer()"
+    ],
+    "documentation": "Counts the rows of a query or raises a typed error.",
+    "signatures": [
+      "count!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "explain",
+    "specs": [
+      "explain(queryable()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Describes what a query will read and return, without running it: the filter, the fields it\nneeds and the schema of the result.\n",
+    "signatures": [
+      "explain(source)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "filter",
+    "specs": [
+      "filter(queryable(), Vortex.Expr.t()) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Keeps rows for which an expression is true. Repeated filters combine with AND.\n\n    Vortex.filter(file, Vortex.expr(status >= 500))\n\nAfter `select/2`, `with_columns/2` or `rename/2`, a name means the column they made, and\notherwise a column of the file.\n",
+    "signatures": [
+      "filter(source, expression)"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "group_by",
+    "specs": [
+      "group_by(queryable(), key() | [key()], aggregates(), keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Groups the rows of a query by one or more keys and computes aggregates for each group.\n\n    Vortex.group_by(file, :region, orders: :count, total: {:sum, :amount})\n    Vortex.group_by(file, [:region, day: Vortex.expr(date(at))], orders: :count)\n\nA key is a name, or a `{name, expression}` pair to compute one. Aggregates are those of\n`aggregate/3`. Without any, the result holds the distinct keys.\n\nThe result is a table with the keys first, one row per group, in the order in which the\ngroups first appear. Rows with a null key form a group of their own.\n\n    Vortex.group_by(file, :customer, [total: {:sum, :amount}], order_by: [desc: :total], limit: 10)\n\n`:order_by` orders the groups by columns of the result, as `Vortex.Array.sort/2` does, and\n`:limit` keeps the first ones.\n\nOnly the groups are held in memory, not the rows. `:max_rows` limits their number (1,000,000)\nand `:max_bytes` their estimated size (64 MiB). Also takes `:timeout`.\n",
+    "signatures": [
+      "group_by(source, keys, aggregates \\\\ [], opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "group_by!",
+    "specs": [
+      "group_by!(queryable(), key() | [key()], aggregates(), keyword()) :: Vortex.Array.t()"
+    ],
+    "documentation": "Groups rows or raises a typed error. See `group_by/4`.",
+    "signatures": [
+      "group_by!(source, keys, aggregates \\\\ [], opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "layout",
+    "specs": [
+      "layout(\n  Vortex.File.t(),\n  keyword()\n) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Describes the persisted layout of a file from its footer, without reading any segment\npayload.\n\nReturns `{:ok, map}` with `:rows`, `:segment_count`, `:segment_bytes`, `:footer_bytes`,\n`:statistics` (a list of `{field_path, [{aggregate, :exact | :inexact, value}]}`),\n`:layout` (a tree of nodes with `:id`, `:name`, `:encoding`, `:dtype`, `:rows`,\n`:metadata`, `:segments` as `{id, offset, length}`, `:children` and `:truncated`),\n`:truncated` (`nil`, `:depth` or `:nodes`) and `:edition`. The pinned footer does not\nrecord the writer edition, so `:edition` is `:unavailable`.\n\nThis is the file as stored. `Vortex.Array.tree/2` describes an array after execution,\nwhich may use different encodings.\n\nOptions: `:max_depth` (default 16, at most 256) and `:max_nodes` (default 1,000, at most\n100,000). Node IDs are scoped to one call.\n",
+    "signatures": [
+      "layout(file, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "limit",
+    "specs": [
+      "limit(queryable(), non_neg_integer()) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Caps the number of returned rows.",
+    "signatures": [
+      "limit(source, count)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "max",
+    "specs": [
+      "max(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) ::\n  {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Finds the largest value of one column over the rows of a query, without collecting them.\n\n    Vortex.max(file, :duration_ms)\n\n`column` is a name, or an expression over the file. When the query has a `select/2`, a name\nmeans a selected field. Nulls and NaNs are skipped, and the result is `nil` when no value is\nleft. `min/3` and `max/3` of a whole column use the footer statistics when those are exact,\nand then read no data.\n\nOptions: `:timeout`, and `:structs` as in `Vortex.Array.to_list/2`.\n",
+    "signatures": [
+      "max(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "max!",
+    "specs": [
+      "max!(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) :: term()"
+    ],
+    "documentation": "Finds the largest value of one column or raises a typed error. See `max/3`.",
+    "signatures": [
+      "max!(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "metadata",
+    "specs": [
+      "metadata(\n  Vortex.File.t(),\n  keyword()\n) :: {:ok, %{required(String.t()) => binary()}} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads the metadata that a program attached to a file, as a map of names to binaries.\n\n    Vortex.write!(\"events.vortex\", rows, metadata: %{source: \"sensor-7\", version: \"3\"})\n    Vortex.with_file!(\"events.vortex\", &Vortex.metadata/1)\n    #=> {:ok, %{\"source\" => \"sensor-7\", \"version\" => \"3\"}}\n\nA file holds up to 16 entries. Opening it does not read them. Options: `:max_bytes`, the most\nto read (16 MiB), and `:timeout`.\n",
+    "signatures": [
+      "metadata(file, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "metadata!",
+    "specs": [
+      "metadata!(\n  Vortex.File.t(),\n  keyword()\n) :: %{required(String.t()) => binary()}"
+    ],
+    "documentation": "Reads the metadata of a file or raises a typed error. See `metadata/2`.",
+    "signatures": [
+      "metadata!(file, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "min",
+    "specs": [
+      "min(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) ::\n  {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Finds the smallest value of one column over the rows of a query, without collecting them.\n\n    Vortex.min(file, :duration_ms)\n\n`column` is a name, or an expression over the file. When the query has a `select/2`, a name\nmeans a selected field. Nulls and NaNs are skipped, and the result is `nil` when no value is\nleft. `min/3` and `max/3` of a whole column use the footer statistics when those are exact,\nand then read no data.\n\nOptions: `:timeout`, and `:structs` as in `Vortex.Array.to_list/2`.\n",
+    "signatures": [
+      "min(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "min!",
+    "specs": [
+      "min!(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) :: term()"
+    ],
+    "documentation": "Finds the smallest value of one column or raises a typed error. See `min/3`.",
+    "signatures": [
+      "min!(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "open",
+    "specs": [
+      "open(\n  source(),\n  keyword()\n) :: {:ok, Vortex.File.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Opens a local path or immutable file bytes with a `:timeout` in milliseconds.",
+    "signatures": [
+      "open(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "open!",
+    "specs": [
+      "open!(\n  source(),\n  keyword()\n) :: Vortex.File.t()"
+    ],
+    "documentation": "Opens a file or raises a typed error.",
+    "signatures": [
+      "open!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "prepare",
+    "specs": [
+      "prepare(Vortex.File.t() | Vortex.Scan.t()) :: {:ok, Vortex.Scan.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Checks and compiles a query on one file once, for running it many times.\n\nThe result is used like any other query. Changing it, for example with `filter/2`, compiles it\nagain. Compiling takes microseconds, so this pays off only for very small, frequent reads.\n",
+    "signatures": [
+      "prepare(source)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "prepare!",
+    "specs": [
+      "prepare!(Vortex.File.t() | Vortex.Scan.t()) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Compiles a query for reuse or raises a typed error.",
+    "signatures": [
+      "prepare!(source)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "read",
+    "specs": [
+      "read(\n  source() | queryable(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads a file, or the part of it that the options select, into a native array.\n\n    Vortex.read(\"events.vortex\")\n    Vortex.read(\"events.vortex\", columns: [:id, :name], where: Vortex.expr(status >= 500))\n\nOptions:\n\n  * `:columns` - the fields to read, as in `select/2`. All by default.\n  * `:where` - keeps rows for which an expression is true, as in `filter/2`.\n  * `:limit` - the most rows to return.\n  * `:max_rows` and `:max_bytes` - the largest result to allow, by default 1,000,000 rows and\n    64 MiB. A larger one returns `:resource_limit`. Use `stream!/2` for more.\n  * `:timeout` - one budget in milliseconds for opening and reading (30,000).\n  * `:session` - a `Vortex.Session`, when `source` is not open yet.\n",
+    "signatures": [
+      "read(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "read!",
+    "specs": [
+      "read!(\n  source() | queryable(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Reads a native array or raises a typed error. Accepts the options of `read/2`.",
+    "signatures": [
+      "read!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "rename",
+    "specs": [
+      "rename(\n  queryable(),\n  %{required(String.t() | atom()) => String.t() | atom()}\n  | [{String.t() | atom(), String.t() | atom()}]\n) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Renames columns of the result, given as `[old: :new]` or a map. The others keep their name\nand place.\n\n    Vortex.rename(file, ts: :at, \"Order Id\": :order_id)\n",
+    "signatures": [
+      "rename(source, names)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "row_count",
+    "specs": [
+      "row_count(Vortex.File.t()) :: non_neg_integer()"
+    ],
+    "documentation": "Returns the cached total number of rows.",
+    "signatures": [
+      "row_count(file)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "row_range",
+    "specs": [
+      "row_range(Vortex.File.t() | Vortex.Scan.t(), non_neg_integer(), non_neg_integer()) ::\n  Vortex.Scan.t()"
+    ],
+    "documentation": "Restricts a query to a number of rows from a zero-based start, before filtering.",
+    "signatures": [
+      "row_range(source, start, count)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "scan",
+    "specs": [
+      "scan(queryable()) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Starts a query on an open file or a dataset. The other query functions do this themselves, so\n`Vortex.filter(file, condition)` works too.\n",
+    "signatures": [
+      "scan(plan)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex",
+    "name": "schema",
+    "specs": [
+      "schema(Vortex.File.t() | Vortex.Dataset.t()) :: Vortex.DType.fields() | Vortex.DType.t()"
+    ],
+    "documentation": "Returns the ordered schema of a file or dataset, or the dtype when it is not a table.",
+    "signatures": [
+      "schema(arg1)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "select",
+    "specs": [
+      "select(queryable(), [String.t() | atom() | {String.t() | atom(), Vortex.Expr.t()}]) ::\n  Vortex.Scan.t()"
+    ],
+    "documentation": "Chooses the fields to return, in order. A field is a name, or a `{name, expression}` pair to\nrename or compute one.\n\n    Vortex.select(file, [:id, \"name\", seconds: Vortex.expr(duration_ms / 1000)])\n\nUse `with_columns/2` to add a column and keep the others.\n",
+    "signatures": [
+      "select(source, fields)"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "slice",
+    "specs": [
+      "slice(Vortex.File.t(), non_neg_integer(), non_neg_integer(), keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads a clamped, contiguous slice using a zero-based offset.",
+    "signatures": [
+      "slice(file, offset, count, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "slice!",
+    "specs": [
+      "slice!(Vortex.File.t(), non_neg_integer(), non_neg_integer(), keyword()) :: Vortex.Array.t()"
+    ],
+    "documentation": "Reads a slice or raises a typed error. See `slice/4`.",
+    "signatures": [
+      "slice!(file, offset, count, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "stream!",
+    "specs": [
+      "stream!(\n  queryable(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Streams the result of a query as native arrays, reading only as they are consumed.\n\nOptions:\n\n  * `:batch_size` - the most rows in one array (8,192).\n  * `:max_bytes` - the largest array in bytes (64 MiB). Larger ones are split.\n  * `:prefetch` - arrays to read ahead of the consumer, 0 to 16 (0).\n  * `:timeout` - milliseconds that each array may take (30,000).\n  * `:total_timeout` - milliseconds for the whole stream, from the first demand.\n\nOptions are checked at once; nothing is read before the stream is enumerated.\n",
+    "signatures": [
+      "stream!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "stream_rows!",
+    "specs": [
+      "stream_rows!(\n  queryable(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Streams the rows of a query as maps, reading only as they are consumed.\n\n    file\n    |> Vortex.filter(Vortex.expr(status >= 500))\n    |> Vortex.stream_rows!(keys: :atoms)\n    |> Enum.each(&notify/1)\n\nTakes the options of `stream!/2`, and `:keys` and `:structs` as in `Vortex.Array.to_rows/2`.\nWorking on whole arrays with `stream!/2` is much faster when Elixir does not need every value.\n",
+    "signatures": [
+      "stream_rows!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "sum",
+    "specs": [
+      "sum(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) ::\n  {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Adds up one column over the rows of a query, without collecting them.\n\n    Vortex.sum(file, :duration_ms)\n\n`column` is a name, or an expression over the file. When the query has a `select/2`, a name\nmeans a selected field. Nulls and NaNs are skipped, and the result is `nil` when no value is\nleft. `min/3` and `max/3` of a whole column use the footer statistics when those are exact,\nand then read no data.\n\nOptions: `:timeout`, and `:structs` as in `Vortex.Array.to_list/2`.\n",
+    "signatures": [
+      "sum(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "sum!",
+    "specs": [
+      "sum!(queryable(), String.t() | atom() | Vortex.Expr.t(), keyword()) :: term()"
+    ],
+    "documentation": "Adds up one column or raises a typed error. See `sum/3`.",
+    "signatures": [
+      "sum!(source, column, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "take",
+    "specs": [
+      "take(Vortex.File.t(), [non_neg_integer()], keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Takes zero-based positions from a file, preserving requested order and duplicates.\n\nOnly the sorted unique positions are read upstream. `:max_rows` bounds the number of\nrequested positions. `:max_bytes` bounds index working memory, the estimated physical\nsize of the gathered unique rows and the logical decoded size after multiplicity is\nrestored, so `take(file, List.duplicate(i, n))` counts row `i` `n` times. Exceeding any\nbound returns `resource_limit` without a partial value.\n",
+    "signatures": [
+      "take(file, indices, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "take!",
+    "specs": [
+      "take!(Vortex.File.t(), [non_neg_integer()], keyword()) :: Vortex.Array.t()"
+    ],
+    "documentation": "Takes positions or raises a typed error. See `take/3`.",
+    "signatures": [
+      "take!(file, indices, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "top",
+    "specs": [
+      "top(queryable(), pos_integer(), Vortex.Array.sort_key() | [Vortex.Array.sort_key()], keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns the first rows of a query in the order of some keys, best first.\n\n    Vortex.top(file, 10, desc: :amount)\n    file |> Vortex.filter(Vortex.expr(status >= 500)) |> Vortex.top(100, [:host, desc: :at])\n\nThe keys are those of `Vortex.Array.sort/2`: ascending unless written as `desc: key`, with\nnulls last. They may be columns that the query does not select. Equal rows keep their order.\n\nAll rows are read, but only `count` of them are held in memory, for each file of a dataset\nthat is being read. Takes `:max_bytes`, the largest result to allow for a file (64 MiB),\nand `:timeout`.\n",
+    "signatures": [
+      "top(source, count, keys, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex",
+    "name": "top!",
+    "specs": [
+      "top!(queryable(), pos_integer(), Vortex.Array.sort_key() | [Vortex.Array.sort_key()], keyword()) ::\n  Vortex.Array.t()"
+    ],
+    "documentation": "Returns the first rows in order or raises a typed error. See `top/4`.",
+    "signatures": [
+      "top!(source, count, keys, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex",
+    "name": "version",
+    "specs": [
+      "version() :: String.t()"
+    ],
+    "documentation": "Returns the Elixir package version.",
+    "signatures": [
+      "version()"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex",
+    "name": "with_columns",
+    "specs": [
+      "with_columns(\n  queryable(),\n  %{required(String.t() | atom()) => Vortex.Expr.t()} | [{String.t() | atom(), Vortex.Expr.t()}]\n) :: Vortex.Scan.t()"
+    ],
+    "documentation": "Adds computed columns to the result, or replaces those of the same name in their place.\n\n    file\n    |> Vortex.with_columns(total: Vortex.expr(price * quantity))\n    |> Vortex.filter(Vortex.expr(total > 100))\n\nThe expressions may use columns that an earlier step made, but not each other's.\n",
+    "signatures": [
+      "with_columns(source, columns)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "with_file!",
+    "specs": [
+      "with_file!(source(), keyword(), (Vortex.File.t() -> result)) :: result when result: var"
+    ],
+    "documentation": "Opens a file for the duration of a callback.",
+    "signatures": [
+      "with_file!(source, opts \\\\ [], fun)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "write",
+    "specs": [
+      "write(\n  Path.t() | {:object, Vortex.Storage.t(), String.t()},\n  table() | queryable() | Enumerable.t(),\n  keyword()\n) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Writes a table to a local path or to `Vortex.Storage.object/2`.\n\n    Vortex.write(\"a.vortex\", id: 1..3, name: [\"ada\", nil, \"bob\"])\n    Vortex.write(\"b.vortex\", [%{id: 1, name: \"ada\"}, %{id: 2, name: \"bob\"}])\n    Vortex.write(\"c.vortex\", Vortex.filter(file, Vortex.expr(status >= 500)))\n    Vortex.write(\"d.vortex\", Stream.map(orders, &Map.take(&1, [:id, :total])))\n    Vortex.write(\"events\", rows, partition_by: :day)\n\n`data` is one of:\n\n  * a `Vortex.Array`;\n  * columns, as a map or `{name, values}` pairs, see `Vortex.Array.from_columns/2`;\n  * rows, as a list of maps, see `Vortex.Array.from_rows/2`. With `missing: nil`, a row may\n    leave out keys;\n  * an open file, a dataset or a query, which is streamed;\n  * a stream of rows, which is written 10,000 rows at a time. Without a `:schema`, the first\n    10,000 decide the types, and every column may hold nulls;\n  * a list or stream of batches, each an array, columns or a list of rows. Only one batch is\n    held at a time. Without a `:schema`, the first batch decides the types. A map whose\n    values are all lists is a batch of columns, not a row.\n\nAn existing file is an error unless `overwrite: true` is given. A file appears complete or not\nat all.\n\n## Many files\n\nWith `partition_by: :day`, the destination is a folder, or a key prefix, and each distinct\nvalue gets a file of its own, such as `events/day=2026-12-21/part-0.vortex`. A list of columns\ngives nested folders. The columns are kept in the folder names, not in the files;\n`Vortex.Dataset.open/2` turns them back into columns and skips folders that a filter excludes.\n\n  * `:partition_by` - columns of integers, text, dates or booleans.\n  * `:file_name` - the name of the file in each folder (`\"part-0.vortex\"`). Choose another one\n    to add to an existing dataset.\n  * `:max_partitions` - the most files to write (256). They are all open at the same time.\n\nNo file appears before all data is written. Then they appear one after another, so a reader may\nbriefly see only some of them. When one fails:\n\n  * on disk, the new files of this call are removed again. Files that `overwrite: true` has\n    replaced cannot be brought back, and stay;\n  * in a storage client, the objects before it stay, because the client never deletes;\n  * `details.remaining` of the error lists the files of this call that stayed, if any.\n\nA crash of the VM at that moment can also leave some of the files. For a dataset that must never\nbe seen half written, write to a new folder and switch readers to it afterwards.\n\n## Options\n\n`:schema`, `:missing`, `:overwrite`, `:compression`, `:metadata` and the others of `Vortex.Writer.open/3`,\nor of `Vortex.Storage.write/4` for an object, and `:timeout`. Use `Vortex.Writer.write_stream/3`\nto get the size of the written file.\n",
+    "signatures": [
+      "write(destination, data, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex",
+    "name": "write!",
+    "specs": [
+      "write!(\n  Path.t() | {:object, Vortex.Storage.t(), String.t()},\n  table() | queryable() | Enumerable.t(),\n  keyword()\n) :: :ok"
+    ],
+    "documentation": "Writes a table or raises a typed error. See `write/3`.",
+    "signatures": [
+      "write!(destination, data, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "aggregate",
+    "specs": [
+      "aggregate(t(), Vortex.aggregates(), keyword()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Computes several aggregates of a table in memory, as `Vortex.aggregate/3` does for a query.\n\n    iex> table = Vortex.Array.from_columns!(ms: [10, nil, 30])\n    iex> Vortex.Array.aggregate!(table, rows: :count, average: {:mean, :ms})\n    %{rows: 3, average: 20.0}\n",
+    "signatures": [
+      "aggregate(array, aggregates, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "aggregate!",
+    "specs": [
+      "aggregate!(t(), Vortex.aggregates(), keyword()) :: map()"
+    ],
+    "documentation": "Computes several aggregates or raises a typed error. See `aggregate/3`.",
+    "signatures": [
+      "aggregate!(array, aggregates, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "at",
+    "specs": [
+      "at(t(), non_neg_integer(), keyword()) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads a single element at a zero-based position. Accepts `:structs`.",
+    "signatures": [
+      "at(array, position, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "at!",
+    "specs": [
+      "at!(t(), non_neg_integer(), keyword()) :: term()"
+    ],
+    "documentation": "Reads a single element or raises a typed error.",
+    "signatures": [
+      "at!(array, position, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "canonicalize",
+    "specs": [
+      "canonicalize(t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Converts to an upstream canonical representation.",
+    "signatures": [
+      "canonicalize(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "canonicalize!",
+    "specs": [
+      "canonicalize!(t()) :: t()"
+    ],
+    "documentation": "Converts to an upstream canonical representation or raises a typed error.",
+    "signatures": [
+      "canonicalize!(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "cast",
+    "specs": [
+      "cast(t(), Vortex.DType.t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Converts an array to another dtype, as `Vortex.Expr.cast/2` does.\n\n    iex> [1, nil] |> Vortex.Array.from_list!() |> Vortex.Array.cast!(:f64) |> Vortex.Array.to_list!()\n    [1.0, nil]\n",
+    "signatures": [
+      "cast(array, dtype)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "cast!",
+    "specs": [
+      "cast!(t(), Vortex.DType.t()) :: t()"
+    ],
+    "documentation": "Casts an array or raises a typed error.",
+    "signatures": [
+      "cast!(array, dtype)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "child",
+    "specs": [
+      "child(t(), name() | [name()]) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Accesses a logical child by its field name or path.",
+    "signatures": [
+      "child(array, path)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "child!",
+    "specs": [
+      "child!(t(), name() | [name()]) :: t()"
+    ],
+    "documentation": "Accesses a logical child or raises a typed error.",
+    "signatures": [
+      "child!(array, path)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "compact",
+    "specs": [
+      "compact(t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Canonicalizes and compacts eligible backing buffers.",
+    "signatures": [
+      "compact(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "compact!",
+    "specs": [
+      "compact!(t()) :: t()"
+    ],
+    "documentation": "Canonicalizes and compacts eligible backing buffers or raises a typed error.",
+    "signatures": [
+      "compact!(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "compress",
+    "specs": [
+      "compress(t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Applies the upstream adaptive compressor.",
+    "signatures": [
+      "compress(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "compress!",
+    "specs": [
+      "compress!(t()) :: t()"
+    ],
+    "documentation": "Applies the upstream adaptive compressor or raises a typed error.",
+    "signatures": [
+      "compress!(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "concat",
+    "specs": [
+      "concat(\n  [t(), ...],\n  keyword()\n) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Joins arrays of the same dtype, in order, without copying their buffers. The result stays\nchunked; `canonicalize/1` makes it contiguous. `:max_rows` and `:max_bytes` bound it.\n",
+    "signatures": [
+      "concat(arrays, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "concat!",
+    "specs": [
+      "concat!(\n  [t(), ...],\n  keyword()\n) :: t()"
+    ],
+    "documentation": "Joins arrays or raises a typed error.",
+    "signatures": [
+      "concat!(arrays, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "dtype",
+    "specs": [
+      "dtype(t()) :: Vortex.DType.t()"
+    ],
+    "documentation": "Returns the logical type, including field order and nullability.",
+    "signatures": [
+      "dtype(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "encoding",
+    "specs": [
+      "encoding(t()) :: String.t()"
+    ],
+    "documentation": "Returns the ID of the current in-memory representation.",
+    "signatures": [
+      "encoding(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "evaluate",
+    "specs": [
+      "evaluate(t(), Vortex.Expr.t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Evaluates an expression in the native engine.",
+    "signatures": [
+      "evaluate(array, expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "evaluate!",
+    "specs": [
+      "evaluate!(t(), Vortex.Expr.t()) :: t()"
+    ],
+    "documentation": "Evaluates an expression or raises a typed error.",
+    "signatures": [
+      "evaluate!(array, expression)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "extension_storage",
+    "specs": [
+      "extension_storage(t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns the storage array of an extension array, such as an unknown logical type opened\nfrom a file. The extension ID and metadata stay available through `dtype/1`.\n",
+    "signatures": [
+      "extension_storage(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "extension_storage!",
+    "specs": [
+      "extension_storage!(t()) :: t()"
+    ],
+    "documentation": "Returns extension storage or raises a typed error.",
+    "signatures": [
+      "extension_storage!(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "fetch",
+    "specs": [
+      "fetch(t(), name()) :: {:ok, t()} | :error"
+    ],
+    "documentation": "Returns a column of a table, so that `table[\"name\"]` and `table[:name]` work. The column is an\narray that shares the memory of the table. An unknown name gives `nil`; `child/2` says why.\n\n    iex> table = Vortex.Array.from_columns!(id: 1..3)\n    iex> Vortex.Array.sum!(table[:id])\n    6\n",
+    "signatures": [
+      "fetch(array, key)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "filter",
+    "specs": [
+      "filter(t(), t() | Vortex.Expr.t()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Keeps the rows where a predicate is true. The predicate is an expression over the array or a\nboolean array of the same length. Rows where it is null are dropped.\n\n    iex> require Vortex\n    iex> table = Vortex.Array.from_columns!(id: 1..4, status: [200, 500, nil, 503])\n    iex> table |> Vortex.Array.filter!(Vortex.expr(status >= 500)) |> Vortex.Array.to_columns!()\n    %{\"id\" => [2, 4], \"status\" => [500, 503]}\n",
+    "signatures": [
+      "filter(array, predicate)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "filter!",
+    "specs": [
+      "filter!(t(), t() | Vortex.Expr.t()) :: t()"
+    ],
+    "documentation": "Filters or raises a typed error.",
+    "signatures": [
+      "filter!(array, predicate)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "from_buffer",
+    "specs": [
+      "from_buffer(binary(), Vortex.DType.t(), keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Builds a column from a binary of native-endian values, much faster than from a list.\n\nThe dtype is a fixed-width one: an integer, a float, `:bool` (one byte per value, 0 or 1),\n`{:date, unit}`, `{:time, unit}`, `{:timestamp, unit, zone}`, `{:duration, unit}`, or a\n`{:fixed_size_list, dtype, size}` of one of these with its elements in row order. Use\n`from_columns/2` to combine columns into a table.\n\n`:validity` is a binary with one byte per value or list element, where 0 marks a null.\nIt requires a nullable dtype. For lists, the element dtype must be nullable.\n\n    iex> data = <<1.5::float-64-native, 0.0::float-64-native>>\n    iex> {:ok, array} = Vortex.Array.from_buffer(data, {:nullable, :f64}, validity: <<1, 0>>)\n    iex> Vortex.Array.to_list!(array)\n    [1.5, nil]\n",
+    "signatures": [
+      "from_buffer(data, dtype, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "from_buffer!",
+    "specs": [
+      "from_buffer!(binary(), Vortex.DType.t(), keyword()) :: t()"
+    ],
+    "documentation": "Builds a column from a binary or raises a typed error.",
+    "signatures": [
+      "from_buffer!(data, dtype, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_columns",
+    "specs": [
+      "from_columns(\n  [{name(), column()}] | %{required(name()) => column()},\n  keyword()\n) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Builds a table from a map, a keyword list or ordered `{name, values}` pairs. The columns of a\nmap are sorted by name unless an ordered `:schema` is supplied.\n\nA column is a list, a range or an existing array of the same length, for example one built\nby `from_buffer/3`. Arrays are shared, not copied. Column types are inferred from the values\nunless `:schema` states them, as in `schema: [id: :u64, name: {:nullable, :utf8}]`. Names may\nbe atoms; they are stored and returned as strings.\n\n    iex> table = Vortex.Array.from_columns!(id: 1..3, name: [\"ada\", nil, \"bob\"])\n    iex> Vortex.Array.dtype(table)\n    {:struct, [{\"id\", :i64}, {\"name\", {:nullable, :utf8}}]}\n    iex> Vortex.Array.to_columns!(table)\n    %{\"id\" => [1, 2, 3], \"name\" => [\"ada\", nil, \"bob\"]}\n",
+    "signatures": [
+      "from_columns(columns, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_columns!",
+    "specs": [
+      "from_columns!(\n  [{name(), column()}] | %{required(name()) => column()},\n  keyword()\n) :: t()"
+    ],
+    "documentation": "Builds a table or raises a typed error.",
+    "signatures": [
+      "from_columns!(columns, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_list",
+    "specs": [
+      "from_list(\n  list(),\n  keyword()\n) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Builds a vector from a proper list. Pass `:dtype` for empty or all-null\nvalues, byte strings, special floating-point values and nested data.\n\n    iex> array = Vortex.Array.from_list!([1, nil, 3])\n    iex> Vortex.Array.dtype(array)\n    {:nullable, :i64}\n    iex> Vortex.Array.sum(array)\n    {:ok, 4}\n",
+    "signatures": [
+      "from_list(values, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_list!",
+    "specs": [
+      "from_list!(\n  list(),\n  keyword()\n) :: t()"
+    ],
+    "documentation": "Builds a vector or raises a typed error.",
+    "signatures": [
+      "from_list!(values, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_rows",
+    "specs": [
+      "from_rows(\n  [map()],\n  keyword()\n) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Builds a table from a list of maps with the same string or atom keys.\n\nOptions:\n\n  * `:schema` - as in `from_columns/2`. It also allows an empty list.\n  * `:missing` - `:error` by default. With `nil`, a row may leave out keys that other rows or\n    the schema have, and gets nulls there.\n\n    iex> table = Vortex.Array.from_rows!([%{id: 1, ok: true}, %{id: 2, ok: false}])\n    iex> Vortex.Array.to_rows!(table)\n    [%{\"id\" => 1, \"ok\" => true}, %{\"id\" => 2, \"ok\" => false}]\n    iex> table = Vortex.Array.from_rows!([%{id: 1}, %{id: 2, note: \"new\"}], missing: nil)\n    iex> Vortex.Array.to_columns!(table)\n    %{\"id\" => [1, 2], \"note\" => [nil, \"new\"]}\n",
+    "signatures": [
+      "from_rows(rows, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_rows!",
+    "specs": [
+      "from_rows!(\n  [map()],\n  keyword()\n) :: t()"
+    ],
+    "documentation": "Builds a table from rows or raises a typed error.",
+    "signatures": [
+      "from_rows!(rows, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_storage",
+    "specs": [
+      "from_storage(t(), {:extension, String.t(), binary() | nil, Vortex.DType.t()}) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Wraps a storage array in an `{:extension, id, metadata, storage_dtype}` dtype. The\nstorage dtype must equal the array's dtype exactly. Registered IDs resolve to their\nupstream plugin; unknown IDs are preserved with their metadata bytes.\n",
+    "signatures": [
+      "from_storage(storage, dtype)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "from_storage!",
+    "specs": [
+      "from_storage!(t(), {:extension, String.t(), binary() | nil, Vortex.DType.t()}) :: t()"
+    ],
+    "documentation": "Wraps storage in an extension dtype or raises a typed error.",
+    "signatures": [
+      "from_storage!(storage, dtype)"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex.Array",
+    "name": "group_by",
+    "specs": [
+      "group_by(t(), Vortex.key() | [Vortex.key()], Vortex.aggregates(), keyword()) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Groups the rows of a table in memory, as `Vortex.group_by/4` does for a query.\n\n    iex> table = Vortex.Array.from_columns!(region: [\"eu\", \"us\", \"eu\"], amount: [1, 2, 3])\n    iex> groups = Vortex.Array.group_by!(table, :region, total: {:sum, :amount})\n    iex> Vortex.Array.to_rows!(groups)\n    [%{\"region\" => \"eu\", \"total\" => 4}, %{\"region\" => \"us\", \"total\" => 2}]\n",
+    "signatures": [
+      "group_by(array, keys, aggregates \\\\ [], opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex.Array",
+    "name": "group_by!",
+    "specs": [
+      "group_by!(t(), Vortex.key() | [Vortex.key()], Vortex.aggregates(), keyword()) :: t()"
+    ],
+    "documentation": "Groups rows or raises a typed error. See `group_by/4`.",
+    "signatures": [
+      "group_by!(array, keys, aggregates \\\\ [], opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "length",
+    "specs": [
+      "length(t()) :: non_neg_integer()"
+    ],
+    "documentation": "Returns the number of logical elements.",
+    "signatures": [
+      "length(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "max",
+    "specs": [
+      "max(\n  t(),\n  keyword()\n) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Computes the maximum, skipping nulls and NaNs. Accepts `:structs`.",
+    "signatures": [
+      "max(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "max!",
+    "specs": [
+      "max!(\n  t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Computes the maximum, skipping nulls and NaNs, or raises a typed error.",
+    "signatures": [
+      "max!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "min",
+    "specs": [
+      "min(\n  t(),\n  keyword()\n) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Computes the minimum, skipping nulls and NaNs. Accepts `:structs`.",
+    "signatures": [
+      "min(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "min!",
+    "specs": [
+      "min!(\n  t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Computes the minimum, skipping nulls and NaNs, or raises a typed error.",
+    "signatures": [
+      "min!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "nbytes",
+    "specs": [
+      "nbytes(t()) :: non_neg_integer()"
+    ],
+    "documentation": "Returns the upstream estimate of the size of the array buffers.",
+    "signatures": [
+      "nbytes(array)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "null_count",
+    "specs": [
+      "null_count(t()) :: {:ok, non_neg_integer()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Counts null values. `length/1` counts all of them.",
+    "signatures": [
+      "null_count(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "rename",
+    "specs": [
+      "rename(t(), %{required(name()) => name()} | [{name(), name()}]) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Renames columns, given as `[old: :new]` or a map. The others keep their name and place.\n\n    iex> table = Vortex.Array.from_columns!(id: [1], nm: [\"a\"])\n    iex> table |> Vortex.Array.rename!(nm: :name) |> Vortex.Array.to_rows!()\n    [%{\"id\" => 1, \"name\" => \"a\"}]\n",
+    "signatures": [
+      "rename(array, names)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "rename!",
+    "specs": [
+      "rename!(t(), %{required(name()) => name()} | [{name(), name()}]) :: t()"
+    ],
+    "documentation": "Renames columns or raises a typed error. See `rename/2`.",
+    "signatures": [
+      "rename!(array, names)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "slice",
+    "specs": [
+      "slice(t(), non_neg_integer(), non_neg_integer()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Takes a zero-based slice, clamping its end to the array length.",
+    "signatures": [
+      "slice(array, position, count)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "slice!",
+    "specs": [
+      "slice!(t(), non_neg_integer(), non_neg_integer()) :: t()"
+    ],
+    "documentation": "Takes a slice or raises a typed error.",
+    "signatures": [
+      "slice!(array, position, count)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "sort",
+    "specs": [
+      "sort(t(), sort_key() | [sort_key()]) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Orders the rows of a table by one or more columns. Equal rows keep their order, and nulls come\nlast.\n\nA key is a name or an expression, ascending unless written as `desc: key`. A list of keys\norders by the first and then, among equal rows, by the next. Without keys, an array that is\nnot a table is ordered by its values.\n\n    iex> table = Vortex.Array.from_columns!(name: [\"b\", \"a\", \"c\"], score: [1, 2, 2])\n    iex> table |> Vortex.Array.sort!([desc: :score, asc: :name]) |> Vortex.Array.to_columns!()\n    %{\"name\" => [\"a\", \"c\", \"b\"], \"score\" => [2, 2, 1]}\n\nSort a table before writing it by the columns that queries filter on: a filter can then skip\nmost of the file.\n",
+    "signatures": [
+      "sort(array, keys \\\\ Vortex.Expr.root())"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "sort!",
+    "specs": [
+      "sort!(t(), sort_key() | [sort_key()]) :: t()"
+    ],
+    "documentation": "Orders rows or raises a typed error. See `sort/2`.",
+    "signatures": [
+      "sort!(array, keys \\\\ Vortex.Expr.root())"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Array",
+    "name": "stats",
+    "specs": [
+      "stats(t()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns existing statistics with exactness tags without computing missing ones.",
+    "signatures": [
+      "stats(array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "sum",
+    "specs": [
+      "sum(\n  t(),\n  keyword()\n) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Computes the widened sum, skipping nulls and NaNs. Accepts `:structs`.",
+    "signatures": [
+      "sum(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "sum!",
+    "specs": [
+      "sum!(\n  t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Computes the widened sum, skipping nulls and NaNs, or raises a typed error.",
+    "signatures": [
+      "sum!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "take",
+    "specs": [
+      "take(t(), [non_neg_integer()], keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Gathers positions in request order, retaining duplicates.\n\n`:max_rows` bounds the number of requested positions. `:max_bytes` bounds the\nindex working memory (24 bytes per position), the estimated physical size of the\ngathered rows and the logical decoded size after duplicates are restored. A\nrepeated large value therefore counts once per requested position. See the\n\"Budgets\" section of the operations guide.\n",
+    "signatures": [
+      "take(array, indices, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "take!",
+    "specs": [
+      "take!(t(), [non_neg_integer()], keyword()) :: t()"
+    ],
+    "documentation": "Gathers positions or raises a typed error.",
+    "signatures": [
+      "take!(array, indices, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_binary",
+    "specs": [
+      "to_binary(\n  t(),\n  keyword()\n) :: {:ok, binary()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Serializes an array as a Vortex file in memory.",
+    "signatures": [
+      "to_binary(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_binary!",
+    "specs": [
+      "to_binary!(\n  t(),\n  keyword()\n) :: binary()"
+    ],
+    "documentation": "Serializes an array or raises a typed error.",
+    "signatures": [
+      "to_binary!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_buffer",
+    "specs": [
+      "to_buffer(\n  t(),\n  keyword()\n) :: {:ok, {binary(), binary() | nil}} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Copies a fixed-width column into `{data, validity}`, the inverse of `from_buffer/3`.\n\n`data` holds native-endian values, and zeros where a value is null. `validity` is nil when\nthere are no nulls. Otherwise it holds one byte per value or list element, 0 for a null. A\nnull list marks all of its elements. `:max_rows` and `:max_bytes` bound `data`.\n",
+    "signatures": [
+      "to_buffer(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_buffer!",
+    "specs": [
+      "to_buffer!(\n  t(),\n  keyword()\n) :: {binary(), binary() | nil}"
+    ],
+    "documentation": "Copies a fixed-width column into binaries or raises a typed error.",
+    "signatures": [
+      "to_buffer!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_columns",
+    "specs": [
+      "to_columns(\n  t(),\n  keyword()\n) :: {:ok, %{required(String.t()) => list()}} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Copies a table into a map of column lists with string keys.\n\nEach field is projected natively and encoded directly into its column list, with a\nsingle cumulative `:max_bytes` budget across all fields. No intermediate row maps are\nbuilt. Pass `:columns` with a list of field names to extract only those fields. A null\nparent row yields `nil` at that position in every column. Accepts `:structs`.\n",
+    "signatures": [
+      "to_columns(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_columns!",
+    "specs": [
+      "to_columns!(\n  t(),\n  keyword()\n) :: %{required(String.t()) => list()}"
+    ],
+    "documentation": "Copies a table into columns or raises a typed error.",
+    "signatures": [
+      "to_columns!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_list",
+    "specs": [
+      "to_list(\n  t(),\n  keyword()\n) :: {:ok, list()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Copies a native array into BEAM terms, within `:max_rows` (default 1,000,000) and\n`:max_bytes` (default 64 MiB). Dates, times and decimals become structs; pass\n`structs: false` to read their stored integers.\n",
+    "signatures": [
+      "to_list(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_list!",
+    "specs": [
+      "to_list!(\n  t(),\n  keyword()\n) :: list()"
+    ],
+    "documentation": "Copies an array into BEAM terms or raises a typed error.",
+    "signatures": [
+      "to_list!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_rows",
+    "specs": [
+      "to_rows(\n  t(),\n  keyword()\n) :: {:ok, [map()]} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Copies a table to a list of maps, one per row. Accepts the options of `to_list/2` and `:keys`:\n\n  * `:strings` - names are strings, the default;\n  * `:atoms` - names are atoms. They are created when they do not exist, and are never freed,\n    so use this only for files whose columns you know;\n  * `:atoms!` - names are atoms that exist already, and an unknown one raises.\n\n    iex> table = Vortex.Array.from_columns!(id: [1, 2])\n    iex> Vortex.Array.to_rows!(table, keys: :atoms)\n    [%{id: 1}, %{id: 2}]\n",
+    "signatures": [
+      "to_rows(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "to_rows!",
+    "specs": [
+      "to_rows!(\n  t(),\n  keyword()\n) :: [map()]"
+    ],
+    "documentation": "Copies a table to a list of rows or raises a typed error.",
+    "signatures": [
+      "to_rows!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "tree",
+    "specs": [
+      "tree(\n  t(),\n  keyword()\n) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Describes the current in-memory encoding tree with bounded depth and node count.",
+    "signatures": [
+      "tree(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "with_columns",
+    "specs": [
+      "with_columns(t(), %{required(name()) => Vortex.Expr.t() | column()} | [{name(), term()}]) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Adds columns to a table, or replaces those of the same name in their place. A column is an\nexpression over the table, or values as in `from_columns/2`.\n\n    iex> require Vortex\n    iex> table = Vortex.Array.from_columns!(price: [2, 3], quantity: [5, 1])\n    iex> table\n    ...> |> Vortex.Array.with_columns!(total: Vortex.expr(price * quantity), note: [\"a\", \"b\"])\n    ...> |> Vortex.Array.to_rows!()\n    [\n      %{\"price\" => 2, \"quantity\" => 5, \"total\" => 10, \"note\" => \"a\"},\n      %{\"price\" => 3, \"quantity\" => 1, \"total\" => 3, \"note\" => \"b\"}\n    ]\n",
+    "signatures": [
+      "with_columns(array, columns)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Array",
+    "name": "with_columns!",
+    "specs": [
+      "with_columns!(t(), %{required(name()) => Vortex.Expr.t() | column()} | [{name(), term()}]) :: t()"
+    ],
+    "documentation": "Adds columns or raises a typed error. See `with_columns/2`.",
+    "signatures": [
+      "with_columns!(array, columns)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "from_ipc_stream",
+    "specs": [
+      "from_ipc_stream(\n  binary() | Enumerable.t(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads an Arrow IPC stream into a bounded native array.",
+    "signatures": [
+      "from_ipc_stream(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "from_ipc_stream!",
+    "specs": [
+      "from_ipc_stream!(\n  binary() | Enumerable.t(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Reads a bounded IPC stream or raises a typed error.",
+    "signatures": [
+      "from_ipc_stream!(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "read_ipc_file",
+    "specs": [
+      "read_ipc_file(\n  Path.t(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads an Arrow IPC file within the configured row and byte limits.",
+    "signatures": [
+      "read_ipc_file(path, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "read_ipc_file!",
+    "specs": [
+      "read_ipc_file!(\n  Path.t(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Reads an Arrow IPC file or raises a typed error. See `read_ipc_file/2`.",
+    "signatures": [
+      "read_ipc_file!(path, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "stream_from_ipc!",
+    "specs": [
+      "stream_from_ipc!(\n  binary() | Enumerable.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Lazily decodes Arrow IPC chunks, which may be split at arbitrary byte boundaries.",
+    "signatures": [
+      "stream_from_ipc!(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Arrow",
+    "name": "to_ipc_stream!",
+    "specs": [
+      "to_ipc_stream!(\n  Vortex.Array.t() | Vortex.Scan.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Streams Arrow IPC bytes from a native struct array or scan. Output includes\na single schema and the end marker. The `:max_bytes` option caps each\nemitted chunk. For a scan, use `:batch_size` to tune each batch.\n`:compression` (`:none`, `:lz4` or `:zstd`) compresses record batch buffers.\n",
+    "signatures": [
+      "to_ipc_stream!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Arrow",
+    "name": "write_ipc_file",
+    "specs": [
+      "write_ipc_file(Path.t(), Vortex.Array.t(), keyword()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Writes an Arrow IPC file. Existing destinations require `overwrite: true`.\n`:compression` is `:none` (default), `:lz4` or `:zstd`.\n",
+    "signatures": [
+      "write_ipc_file(path, array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Arrow",
+    "name": "write_ipc_file!",
+    "specs": [
+      "write_ipc_file!(Path.t(), Vortex.Array.t(), keyword()) :: :ok"
+    ],
+    "documentation": "Writes an Arrow IPC file or raises a typed error. See `write_ipc_file/3`.",
+    "signatures": [
+      "write_ipc_file!(path, array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.ArrowView",
+    "name": "values",
+    "specs": [
+      "values(Vortex.Array.t(), pos_integer()) :: {:ok, binary()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Borrows native-endian, non-null 64-bit values up to the supplied byte limit.",
+    "signatures": [
+      "values(array, limit)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Codec",
+    "name": "decode!",
+    "specs": [
+      "decode!(module(), Vortex.Array.t()) :: term()"
+    ],
+    "documentation": "Checks the extension identity before invoking the selected decoder.",
+    "signatures": [
+      "decode!(codec, array)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Codec",
+    "name": "encode!",
+    "specs": [
+      "encode!(module(), term()) :: Vortex.Array.t()"
+    ],
+    "documentation": "Wraps a codec's native storage with its logical identifier.",
+    "signatures": [
+      "encode!(codec, values)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Cursor",
+    "name": "cancel",
+    "specs": [
+      "cancel(t()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Cancels the cursor. Delivered batch resources remain valid.",
+    "signatures": [
+      "cancel(cursor)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Cursor",
+    "name": "close",
+    "specs": [
+      "close(t()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Closes the cursor. Subsequent reads return a typed closed error.",
+    "signatures": [
+      "close(cursor)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Cursor",
+    "name": "next",
+    "specs": [
+      "next(\n  t(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | :eof | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Requests the next batch or returns `:eof`.",
+    "signatures": [
+      "next(cursor, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Cursor",
+    "name": "with_cursor!",
+    "specs": [
+      "with_cursor!(Vortex.Scan.t(), keyword(), (t() -> result)) :: result when result: var"
+    ],
+    "documentation": "Runs a callback with a cursor and closes it when the callback exits.",
+    "signatures": [
+      "with_cursor!(plan, opts \\\\ [], fun)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Dataset",
+    "name": "open",
+    "specs": [
+      "open(\n  String.t() | {:object, Vortex.Storage.t(), String.t()} | [Vortex.source()],\n  keyword()\n) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Opens many files as one table. The files are:\n\n  * a folder: every `.vortex` file below it, in path order;\n  * a glob, such as `\"events/*/part-*.vortex\"`, in path order;\n  * `Vortex.Storage.object(client, \"events/\")`: every `.vortex` object whose key starts with\n    this prefix, in key order;\n  * a list of sources, in list order. A source is anything `Vortex.open/2` accepts.\n\nOptions:\n\n  * `:partitions` - keeps only files below matching `key=value` folders. With\n    `partitions: [year: 2026]`, only paths with a `year=2026` folder remain. Values compare as\n    text.\n  * `:partition_columns` - `false` ignores `key=value` folders. A list such as\n    `[year: :i32, day: :utf8]` chooses the columns and their types. By default, a folder whose\n    names are all integers or all dates gives those, so `code=007` becomes `7`; `code: :utf8`\n    keeps the text.\n  * `:missing` - `:error` by default. With `nil`, a column that only some files have is null\n    for the others. This opens every file once to read its schema.\n  * `:concurrency` - the most files to read at a time, by default the number of schedulers and\n    at most 8. It can be 1 to 16. `Vortex.collect/2` may hold that many results while it joins them.\n  * `:session` - a `Vortex.Session` whose job limit covers every read of the dataset. Files of\n    a storage client use the session of the client unless this gives another.\n  * `:timeout` - the milliseconds that opening may take, 30,000 or the default of the session.\n    Queries take a timeout of their own.\n\nThe first file is opened to read the schema.\n",
+    "signatures": [
+      "open(files, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Dataset",
+    "name": "open!",
+    "specs": [
+      "open!(\n  String.t() | {:object, Vortex.Storage.t(), String.t()} | [Vortex.source()],\n  keyword()\n) :: t()"
+    ],
+    "documentation": "Opens a dataset or raises a typed error.",
+    "signatures": [
+      "open!(files, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Dataset",
+    "name": "sources",
+    "specs": [
+      "sources(t()) :: [Vortex.source()]"
+    ],
+    "documentation": "Returns the files of a dataset, in reading order.",
+    "signatures": [
+      "sources(dataset)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Explorer",
+    "name": "from_dataframe",
+    "specs": [
+      "from_dataframe(\n  term(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Imports an Explorer frame. Arrow nullability and logical-type normalization follow the backend.",
+    "signatures": [
+      "from_dataframe(frame, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Explorer",
+    "name": "from_dataframe!",
+    "specs": [
+      "from_dataframe!(\n  term(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Imports an Explorer frame or raises a typed error.",
+    "signatures": [
+      "from_dataframe!(frame, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Explorer",
+    "name": "stream_dataframes!",
+    "specs": [
+      "stream_dataframes!(\n  Vortex.Scan.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Lazily converts each scan batch to a separate DataFrame.",
+    "signatures": [
+      "stream_dataframes!(plan, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Explorer",
+    "name": "to_dataframe",
+    "specs": [
+      "to_dataframe(\n  Vortex.Array.t() | Vortex.Scan.t(),\n  keyword()\n) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Converts one native array or a bounded eager scan to an Explorer frame.",
+    "signatures": [
+      "to_dataframe(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Explorer",
+    "name": "to_dataframe!",
+    "specs": [
+      "to_dataframe!(\n  Vortex.Array.t() | Vortex.Scan.t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Converts to an Explorer frame or raises a typed error.",
+    "signatures": [
+      "to_dataframe!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "absolute",
+    "specs": [
+      "absolute(t()) :: t()"
+    ],
+    "documentation": "Returns the absolute value of a number. Written `abs(x)` in `Vortex.expr/1`.",
+    "signatures": [
+      "absolute(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "add",
+    "specs": [
+      "add(operand(), operand()) :: t()"
+    ],
+    "documentation": "Adds two operands, at least one of them an expression.",
+    "signatures": [
+      "add(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "alias_as",
+    "specs": [
+      "alias_as(t(), String.t() | atom()) :: {String.t(), t()}"
+    ],
+    "documentation": "Names an expression for a scan projection.",
+    "signatures": [
+      "alias_as(expr, name)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "all_of",
+    "specs": [
+      "all_of([t(), ...]) :: t()"
+    ],
+    "documentation": "Combines a nonempty list of predicates with AND.",
+    "signatures": [
+      "all_of(list)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "all_of",
+    "specs": [
+      "all_of(t(), t()) :: t()"
+    ],
+    "documentation": "Combines two predicates with three-valued AND.",
+    "signatures": [
+      "all_of(expr1, expr2)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "any_of",
+    "specs": [
+      "any_of([t(), ...]) :: t()"
+    ],
+    "documentation": "Combines a nonempty list of predicates with OR.",
+    "signatures": [
+      "any_of(list)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "any_of",
+    "specs": [
+      "any_of(t(), t()) :: t()"
+    ],
+    "documentation": "Combines two predicates with three-valued OR.",
+    "signatures": [
+      "any_of(expr1, expr2)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Expr",
+    "name": "between",
+    "specs": [
+      "between(t(), operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests that a value lies between two bounds, both included.",
+    "signatures": [
+      "between(input, lower, upper)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "byte_length",
+    "specs": [
+      "byte_length(t()) :: t()"
+    ],
+    "documentation": "Returns the byte length of a UTF-8 or binary expression as `:u64`.",
+    "signatures": [
+      "byte_length(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "cast",
+    "specs": [
+      "cast(t(), Vortex.DType.t()) :: t()"
+    ],
+    "documentation": "Converts to another dtype. Integers and floats convert to wider ones, and any integer to\n`:f64`, exactly up to 2^53 and to the nearest float beyond, as in Elixir. Casts that could\ndrop information, such as `:f64` to `:i64`, return `:invalid_cast`.\n\nNulls stay null: the result of casting a nullable expression is nullable.\n",
+    "signatures": [
+      "cast(expr, dtype)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "change_time_unit",
+    "specs": [
+      "change_time_unit(t(), :ns | :us | :ms | :seconds) :: t()"
+    ],
+    "documentation": "Stores a timestamp, time or duration in another unit: `:ns`, `:us`, `:ms` or `:seconds`. A\ncoarser unit rounds down to the past.\n",
+    "signatures": [
+      "change_time_unit(input, unit)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "coalesce",
+    "specs": [
+      "coalesce([operand(), ...]) :: t()"
+    ],
+    "documentation": "Coalesces a nonempty list of expressions from left to right.",
+    "signatures": [
+      "coalesce(list)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "coalesce",
+    "specs": [
+      "coalesce(t(), operand()) :: t()"
+    ],
+    "documentation": "Replaces nulls in the first expression with the second. Both must have the same dtype.",
+    "signatures": [
+      "coalesce(input, fallback)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "col",
+    "specs": [
+      "col(String.t() | atom()) :: t()"
+    ],
+    "documentation": "References a top-level field.",
+    "signatures": [
+      "col(name)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "concat",
+    "specs": [
+      "concat([t() | String.t(), ...]) :: t()"
+    ],
+    "documentation": "Joins text. The result is null where any part is. Written `a <> \" \" <> b` in `Vortex.expr/1`.\n\n    concat([col(:first), \" \", col(:last)])\n",
+    "signatures": [
+      "concat(parts)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "contains",
+    "specs": [
+      "contains(t(), String.t()) :: t()"
+    ],
+    "documentation": "Tests whether a UTF-8 expression contains a literal substring.",
+    "signatures": [
+      "contains(input, part)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "convert_time_zone",
+    "specs": [
+      "convert_time_zone(t(), String.t()) :: t()"
+    ],
+    "documentation": "Moves a timestamp that has a time zone to another one. The instant stays the same, so\n`date(convert_time_zone(at, \"Europe/Paris\"))` is the date in Paris.\n",
+    "signatures": [
+      "convert_time_zone(expr, zone)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "date",
+    "specs": [
+      "date(t()) :: t()"
+    ],
+    "documentation": "Returns the calendar date of a timestamp, in its own time zone when it has one.\n\n    Vortex.filter(file, Vortex.expr(date(at) == ^~D[2026-12-21]))\n",
+    "signatures": [
+      "date(expr)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "day",
+    "specs": [
+      "day(t()) :: t()"
+    ],
+    "documentation": "Returns the day of the month of a date or a timestamp, as `:i64`. A timestamp counts in its own time zone.\n",
+    "signatures": [
+      "day(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "divide",
+    "specs": [
+      "divide(operand(), operand()) :: t()"
+    ],
+    "documentation": "Divides two operands of the same dtype. Integers divide as `div/2`: they truncate toward\nzero, and a zero divisor is an error. Floats follow IEEE 754.\n",
+    "signatures": [
+      "divide(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "ends_with",
+    "specs": [
+      "ends_with(t(), String.t()) :: t()"
+    ],
+    "documentation": "Tests whether a UTF-8 expression ends with a literal suffix.",
+    "signatures": [
+      "ends_with(input, suffix)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "eq",
+    "specs": [
+      "eq(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests equality two operands, at least one of them an expression.",
+    "signatures": [
+      "eq(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "exclude",
+    "specs": [
+      "exclude(t(), [String.t() | atom()]) :: t()"
+    ],
+    "documentation": "Removes fields from a struct expression, for example `exclude(root(), [\"raw\"])`. Naming a\nfield that does not exist is an error when the expression is applied.\n",
+    "signatures": [
+      "exclude(expr, names)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "float_divide",
+    "specs": [
+      "float_divide(operand(), operand()) :: t()"
+    ],
+    "documentation": "Divides two numbers as Elixir's `/` does: integers become `:f64` first and so does the\nresult. Dividing by zero gives an infinity or NaN, as IEEE 754 defines.\n\n    iex> import Vortex.Expr\n    iex> Vortex.Array.from_list!([1500, 250])\n    ...> |> Vortex.Array.evaluate!(float_divide(root(), 1000))\n    ...> |> Vortex.Array.to_list!()\n    [1.5, 0.25]\n",
+    "signatures": [
+      "float_divide(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "from_portable",
+    "specs": [
+      "from_portable(map()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Reads a map produced by `to_portable/1`. Unknown versions, operators, dtypes and invalid\nfield paths return `:invalid_expression` with `details.reason` and `details.path`. Depth\nis capped at 32 and nodes at 1,024.\n",
+    "signatures": [
+      "from_portable(map)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "from_upstream",
+    "specs": [
+      "from_upstream(binary()) :: t()"
+    ],
+    "documentation": "Wraps upstream protobuf bytes (at most 1 MiB) as an expression. The bytes are decoded and\nvalidated when the expression is applied: every function must be registered in this\nlibrary's session, the tree shares the usual node budget and integer divisors gain the\nzero-divisor check.\n",
+    "signatures": [
+      "from_upstream(bytes)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "gt",
+    "specs": [
+      "gt(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests greater-than two operands, at least one of them an expression.",
+    "signatures": [
+      "gt(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "gte",
+    "specs": [
+      "gte(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests greater-than-or-equal two operands, at least one of them an expression.",
+    "signatures": [
+      "gte(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "hour",
+    "specs": [
+      "hour(t()) :: t()"
+    ],
+    "documentation": "Returns the hour of a time or a timestamp, as `:i64`. A timestamp counts in its own time\nzone.\n",
+    "signatures": [
+      "hour(input)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Expr",
+    "name": "if_else",
+    "specs": [
+      "if_else(t(), operand() | nil, operand() | nil) :: t()"
+    ],
+    "documentation": "Selects `then_value` where `condition` is true and `else_value` where it is false or null.\nBoth branches must have the same dtype; the result is nullable if either branch is. Either\nmay be a plain value, and `nil` gives a null.\n\n    iex> import Vortex.Expr\n    iex> Vortex.Array.from_list!([1, 5])\n    ...> |> Vortex.Array.evaluate!(if_else(gt(root(), 3), \"high\", \"low\"))\n    ...> |> Vortex.Array.to_list!()\n    [\"low\", \"high\"]\n",
+    "signatures": [
+      "if_else(expr, then_value, else_value)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "ilike",
+    "specs": [
+      "ilike(t(), String.t()) :: t()"
+    ],
+    "documentation": "Case-insensitive `like/2`.",
+    "signatures": [
+      "ilike(input, pattern)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Expr",
+    "name": "in_set",
+    "specs": [
+      "in_set(t(), [value()], Vortex.DType.t()) :: t()"
+    ],
+    "documentation": "Tests membership in a nonempty list of non-null values. They take the dtype of the\nexpression, or the given one.\n",
+    "signatures": [
+      "in_set(input, values, dtype \\\\ :infer)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "is_nan",
+    "specs": [
+      "is_nan(t()) :: t()"
+    ],
+    "documentation": "Tests a floating-point expression for NaN.",
+    "signatures": [
+      "is_nan(expr)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "is_null",
+    "specs": [
+      "is_null(t()) :: t()"
+    ],
+    "documentation": "Tests for a null value.",
+    "signatures": [
+      "is_null(expr)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "is_valid",
+    "specs": [
+      "is_valid(t()) :: t()"
+    ],
+    "documentation": "Tests for a present value.",
+    "signatures": [
+      "is_valid(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "like",
+    "specs": [
+      "like(t(), String.t()) :: t()"
+    ],
+    "documentation": "Tests a UTF-8 expression against a SQL LIKE pattern: `%` matches any run of characters,\n`_` one character and `\\` escapes the next character.\n",
+    "signatures": [
+      "like(input, pattern)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "list_contains",
+    "specs": [
+      "list_contains(t(), operand()) :: t()"
+    ],
+    "documentation": "Tests whether a list expression contains a value of its element dtype.",
+    "signatures": [
+      "list_contains(list, value)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "list_length",
+    "specs": [
+      "list_length(t()) :: t()"
+    ],
+    "documentation": "Returns the element count of a list expression.",
+    "signatures": [
+      "list_length(expr)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "list_sum",
+    "specs": [
+      "list_sum(t()) :: t()"
+    ],
+    "documentation": "Sums the elements of each list, widening the dtype and skipping nulls and NaNs. The result\nis null for a null list, for a list without values and when the sum overflows.\n",
+    "signatures": [
+      "list_sum(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "lit",
+    "specs": [
+      "lit(term(), Vortex.DType.t()) :: t()"
+    ],
+    "documentation": "Constructs a scalar literal with the declared dtype.",
+    "signatures": [
+      "lit(value, dtype)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "lower",
+    "specs": [
+      "lower(t()) :: t()"
+    ],
+    "documentation": "Lowercases a UTF-8 expression.",
+    "signatures": [
+      "lower(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "lt",
+    "specs": [
+      "lt(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests less-than two operands, at least one of them an expression.",
+    "signatures": [
+      "lt(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "lte",
+    "specs": [
+      "lte(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests less-than-or-equal two operands, at least one of them an expression.",
+    "signatures": [
+      "lte(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "matches",
+    "specs": [
+      "matches(t(), Regex.t() | String.t()) :: t()"
+    ],
+    "documentation": "Tests text against a regular expression, anywhere in the text. Written `name =~ ~r/^a/i` in\n`Vortex.expr/1`.\n\nThe pattern is a `Regex` or a string in the syntax of Rust's `regex` crate, which has no\nlook-around or back-references. An invalid pattern is an `:invalid_expression` error.\n`starts_with/2` and `contains/2` are faster for plain text.\n",
+    "signatures": [
+      "matches(input, regex)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "minute",
+    "specs": [
+      "minute(t()) :: t()"
+    ],
+    "documentation": "Returns the minute of a time or a timestamp, as `:i64`. A timestamp counts in its own time\nzone.\n",
+    "signatures": [
+      "minute(input)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "month",
+    "specs": [
+      "month(t()) :: t()"
+    ],
+    "documentation": "Returns the month of a date or a timestamp, as `:i64`. A timestamp counts in its own time zone.\n",
+    "signatures": [
+      "month(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "multiply",
+    "specs": [
+      "multiply(operand(), operand()) :: t()"
+    ],
+    "documentation": "Multiplies two operands, at least one of them an expression.",
+    "signatures": [
+      "multiply(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "negate",
+    "specs": [
+      "negate(t()) :: t()"
+    ],
+    "documentation": "Negates a predicate. Unknown remains unknown.",
+    "signatures": [
+      "negate(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "neq",
+    "specs": [
+      "neq(operand(), operand()) :: t()"
+    ],
+    "documentation": "Tests inequality two operands, at least one of them an expression.",
+    "signatures": [
+      "neq(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "pack",
+    "specs": [
+      "pack([{String.t() | atom(), t()}, ...]) :: t()"
+    ],
+    "documentation": "Builds a struct from an ordered, nonempty list of `{name, expression}` pairs.",
+    "signatures": [
+      "pack(fields)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "path",
+    "specs": [
+      "path([String.t() | atom(), ...]) :: t()"
+    ],
+    "documentation": "References a field by its path segments.",
+    "signatures": [
+      "path(fields)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "quarter",
+    "specs": [
+      "quarter(t()) :: t()"
+    ],
+    "documentation": "Returns the quarter, 1 to 4, of a date or a timestamp, as `:i64`. A timestamp counts in its own time zone.\n",
+    "signatures": [
+      "quarter(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "remainder",
+    "specs": [
+      "remainder(operand(), operand()) :: t()"
+    ],
+    "documentation": "Returns the remainder of an integer division, with the sign of the dividend as `rem/2` does.\nA zero divisor is an error. Written `rem(a, b)` in `Vortex.expr/1`.\n",
+    "signatures": [
+      "remainder(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "replace_time_zone",
+    "specs": [
+      "replace_time_zone(t(), String.t() | nil) :: t()"
+    ],
+    "documentation": "Gives a timestamp another time zone, or none with `nil`, keeping the date and time that it\nshows. Use it for timestamps that were stored without their zone. A local time that a clock\nchange skips or repeats is an error.\n",
+    "signatures": [
+      "replace_time_zone(expr, zone)"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex.Expr",
+    "name": "root",
+    "specs": [
+      "root() :: t()"
+    ],
+    "documentation": "References the entire input value.",
+    "signatures": [
+      "root()"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "round_down",
+    "specs": [
+      "round_down(t()) :: t()"
+    ],
+    "documentation": "Rounds a float down. The result stays a float. Written `floor(x)` in `Vortex.expr/1`.",
+    "signatures": [
+      "round_down(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "round_to",
+    "specs": [
+      "round_to(t(), 0..15) :: t()"
+    ],
+    "documentation": "Rounds a float to a number of decimal digits, 0 to 15, half away from zero as `Float.round/2`\ndoes. The result stays a float, and integers stay as they are. Written `round(x)` or\n`round(x, 2)` in `Vortex.expr/1`.\n",
+    "signatures": [
+      "round_to(input, digits \\\\ 0)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "round_up",
+    "specs": [
+      "round_up(t()) :: t()"
+    ],
+    "documentation": "Rounds a float up. The result stays a float. Written `ceil(x)` in `Vortex.expr/1`.",
+    "signatures": [
+      "round_up(input)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "second",
+    "specs": [
+      "second(t()) :: t()"
+    ],
+    "documentation": "Returns the second of a time or a timestamp, as `:i64`. A timestamp counts in its own time\nzone.\n",
+    "signatures": [
+      "second(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "start_of",
+    "specs": [
+      "start_of(t(), :week | :month | :quarter | :year) :: t()"
+    ],
+    "documentation": "Returns the first day of the `:week`, `:month`, `:quarter` or `:year` of a date or timestamp,\nas a date. Weeks start on Monday.\n\n    Vortex.group_by(file, [month: Vortex.expr(start_of(at, :month))], orders: :count)\n",
+    "signatures": [
+      "start_of(input, period)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "starts_with",
+    "specs": [
+      "starts_with(t(), String.t()) :: t()"
+    ],
+    "documentation": "Tests whether a UTF-8 expression starts with a literal prefix.",
+    "signatures": [
+      "starts_with(input, prefix)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "strpos",
+    "specs": [
+      "strpos(t(), String.t()) :: t()"
+    ],
+    "documentation": "Returns the one-based character position of a literal substring, or 0 when absent.",
+    "signatures": [
+      "strpos(input, search)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "subtract",
+    "specs": [
+      "subtract(operand(), operand()) :: t()"
+    ],
+    "documentation": "Subtracts two operands, at least one of them an expression.",
+    "signatures": [
+      "subtract(lhs, rhs)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "time",
+    "specs": [
+      "time(t()) :: t()"
+    ],
+    "documentation": "Returns the time of day of a timestamp, in its own time zone when it has one.",
+    "signatures": [
+      "time(expr)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Expr",
+    "name": "time_bucket",
+    "specs": [
+      "time_bucket(t(), pos_integer(), :second | :minute | :hour) :: t()"
+    ],
+    "documentation": "Rounds a timestamp down to a multiple of some `:second`s, `:minute`s or `:hour`s since the\nstart of its day, in its own time zone. The size must divide a day evenly.\n\n    Vortex.group_by(file, [slot: Vortex.expr(time_bucket(at, 15, :minute))], hits: :count)\n\nOn a day when the clocks change, a bucket of several hours can fall apart in two.\n",
+    "signatures": [
+      "time_bucket(input, size, unit)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "to_portable",
+    "specs": [
+      "to_portable(t()) :: map()"
+    ],
+    "documentation": "Returns a versioned, JSON-compatible map of the expression: `%{\"version\" => 1, \"expr\" =>\nnode}` with explicit `\"op\"` tags and typed literals. This format belongs to this library;\nit is not an upstream protocol.\n",
+    "signatures": [
+      "to_portable(expr)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Expr",
+    "name": "to_upstream",
+    "specs": [
+      "to_upstream(t(), Vortex.DType.t() | Vortex.DType.fields()) ::\n  {:ok, binary()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Serializes an expression as an upstream `vortex.expr` protobuf (the format the pinned\nRust and Python bindings read with `Expression::from_proto` and `vortex.expr.deserialize`).\nThe expression is type checked against `scope`, the dtype it will be applied to. Integer\ndivision is exported as plain upstream division, without this library's zero-divisor\ncheck.\n",
+    "signatures": [
+      "to_upstream(expression, fields)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "trim",
+    "specs": [
+      "trim(t()) :: t()"
+    ],
+    "documentation": "Removes whitespace from both ends of a UTF-8 expression.",
+    "signatures": [
+      "trim(input)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "upper",
+    "specs": [
+      "upper(t()) :: t()"
+    ],
+    "documentation": "Uppercases a UTF-8 expression.",
+    "signatures": [
+      "upper(input)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "weekday",
+    "specs": [
+      "weekday(t()) :: t()"
+    ],
+    "documentation": "Returns the day of the week, from 1 for Monday to 7 for Sunday, of a date or a timestamp, as `:i64`. A timestamp counts in its own time zone.\n",
+    "signatures": [
+      "weekday(input)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Expr",
+    "name": "year",
+    "specs": [
+      "year(t()) :: t()"
+    ],
+    "documentation": "Returns the year of a date or a timestamp, as `:i64`. A timestamp counts in its own time zone.\n",
+    "signatures": [
+      "year(input)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.IPC",
+    "name": "from_stream",
+    "specs": [
+      "from_stream(\n  binary() | Enumerable.t(),\n  keyword()\n) :: {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Decodes a complete stream into one array within `:max_rows` and `:max_bytes`. Input is a\nbinary or an enumerable of binaries.\n",
+    "signatures": [
+      "from_stream(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.IPC",
+    "name": "from_stream!",
+    "specs": [
+      "from_stream!(\n  binary() | Enumerable.t(),\n  keyword()\n) :: Vortex.Array.t()"
+    ],
+    "documentation": "Decodes a complete stream or raises a typed error.",
+    "signatures": [
+      "from_stream!(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.IPC",
+    "name": "stream_from!",
+    "specs": [
+      "stream_from!(\n  binary() | Enumerable.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Lazily decodes a stream into one array per batch. Halting the consumer early releases\nthe decoder without reading the rest of the input.\n",
+    "signatures": [
+      "stream_from!(input, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.IPC",
+    "name": "to_stream!",
+    "specs": [
+      "to_stream!(\n  Vortex.Array.t() | Vortex.Scan.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Encodes an array or a scan as a stream of binaries: the DType message first, then one\nArray message per batch. Concatenated, they form one stream. For a scan, `:batch_size`,\n`:max_bytes` and `:timeout` apply to each batch read.\n",
+    "signatures": [
+      "to_stream!(source, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Kino",
+    "name": "preview",
+    "specs": [
+      "preview(\n  Vortex.File.t() | Vortex.Scan.t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Builds a bounded explicit preview for a file or scan.",
+    "signatures": [
+      "preview(resource, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Kino",
+    "name": "render",
+    "specs": [
+      "render(Vortex.File.t() | Vortex.Scan.t() | Vortex.Array.t()) :: term()"
+    ],
+    "documentation": "Renders file metadata, a plan explanation, or an array's bounded encoding tree.",
+    "signatures": [
+      "render(resource)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Nx",
+    "name": "to_batches!",
+    "specs": [
+      "to_batches!(\n  Vortex.Scan.t(),\n  keyword()\n) :: Enumerable.t()"
+    ],
+    "documentation": "Streams tensors from a plan. Select an ordered list of homogeneous numeric\n`:columns` for a dense matrix or one column for a vector. The final batch\nis kept by default. Use `final: :drop` to skip short batches or\n`final: {:pad, value}` for a fixed leading dimension and a row mask.\n",
+    "signatures": [
+      "to_batches!(plan, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Nx",
+    "name": "to_tensor",
+    "specs": [
+      "to_tensor(\n  Vortex.Array.t(),\n  keyword()\n) :: {:ok, term()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Builds a tensor from a native vector or fixed-size list. A `:mask` policy\nreturns `{tensor, validity_tensor}` with the same shape.\n",
+    "signatures": [
+      "to_tensor(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Nx",
+    "name": "to_tensor!",
+    "specs": [
+      "to_tensor!(\n  Vortex.Array.t(),\n  keyword()\n) :: term()"
+    ],
+    "documentation": "Builds a tensor or raises a typed error. See `to_tensor/2`.",
+    "signatures": [
+      "to_tensor!(array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex.Runtime",
+    "name": "stats",
+    "specs": [
+      "stats() :: map()"
+    ],
+    "documentation": "Returns process-wide native counters. See the module documentation.",
+    "signatures": [
+      "stats()"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Scan",
+    "name": "cursor",
+    "specs": [
+      "cursor(\n  t(),\n  keyword()\n) :: {:ok, Vortex.Cursor.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Opens a pull cursor owned by the calling process.",
+    "signatures": [
+      "cursor(plan, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Scan",
+    "name": "validate",
+    "specs": [
+      "validate(t()) :: {:ok, Vortex.DType.fields() | Vortex.DType.t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Validates a plan and returns its output dtype or ordered table schema.",
+    "signatures": [
+      "validate(plan)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Session",
+    "name": "capabilities",
+    "specs": [
+      "capabilities(t()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns compiled capabilities for an open session.",
+    "signatures": [
+      "capabilities(session)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Session",
+    "name": "close",
+    "specs": [
+      "close(t()) :: :ok"
+    ],
+    "documentation": "Closes the session to new opens, writers and storage clients. Idempotent.",
+    "signatures": [
+      "close(session)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Session",
+    "name": "metrics",
+    "specs": [
+      "metrics(t()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns session and runtime counters.\n\n`:busy_rejections` counts requests that this session's limit turned away.\n\nThe top-level `:active_jobs` and `:prefetch_workers` keys are process-wide, as\nindicated by `scope: :runtime`. The `:session` map counts only requests admitted under\nthis session. The `:runtime` map is `Vortex.Runtime.stats/0` and spans all sessions.\n",
+    "signatures": [
+      "metrics(session)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Session",
+    "name": "new",
+    "specs": [
+      "new(keyword()) :: {:ok, t()}"
+    ],
+    "documentation": "Creates a session.\n\n  * `:timeout` - default request timeout in milliseconds (30,000).\n  * `:max_active_jobs` - concurrent native jobs admitted for this session, 1 to 16\n    (default 16, the runtime cap).\n  * `:max_queued` - requests that may wait for this session, 0 to 65,536 (default\n    1,024). `0` returns `:busy` at once when the session is at its limit.\n",
+    "signatures": [
+      "new(opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Storage",
+    "name": "cleanup_staging",
+    "specs": [
+      "cleanup_staging(Path.t()) ::\n  {:ok, %{removed: non_neg_integer(), bytes_reclaimed: non_neg_integer()}}\n  | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Removes orphaned Vortex staging directories inside `dir` that are not owned by\nany live upload in this VM. Unrelated files and directories in `dir` are never\ntouched.\n",
+    "signatures": [
+      "cleanup_staging(dir)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Storage",
+    "name": "close",
+    "specs": [
+      "close(t()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Closes the client to new operations. Open files retain their existing leases.",
+    "signatures": [
+      "close(storage)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Storage",
+    "name": "list",
+    "specs": [
+      "list(t(), String.t(), keyword()) ::\n  {:ok, [%{key: String.t(), bytes: non_neg_integer()}]} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Lists the objects whose keys start with a prefix, in key order, with their sizes in bytes.\n\n    Vortex.Storage.list(client, \"events/2026/\")\n    #=> {:ok, [%{key: \"events/2026/a.vortex\", bytes: 1_024}]}\n\nAn empty prefix lists the whole bucket. More than `:max_objects` (100,000) give\n`:resource_limit`, and a missing bucket gives `:not_found`. Also takes `:timeout`. Only the `:s3` backend can list. To query the files,\ngive `object(client, prefix)` to `Vortex.Dataset.open/2`.\n",
+    "signatures": [
+      "list(client, prefix \\\\ \"\", opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Storage",
+    "name": "list!",
+    "specs": [
+      "list!(t(), String.t(), keyword()) :: [%{key: String.t(), bytes: non_neg_integer()}]"
+    ],
+    "documentation": "Lists objects or raises a typed error. See `list/3`.",
+    "signatures": [
+      "list!(client, prefix \\\\ \"\", opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Storage",
+    "name": "new",
+    "specs": [
+      "new(keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Opens a client. Supply an explicit `:endpoint` and choose `:http` or\n`:s3` (which also needs `:bucket` and `:region`). S3 credentials may be\npassed as `{access_key_id, secret_access_key}` or\n`{access_key_id, secret_access_key, session_token}`. The default reads\nstandard AWS environment variables once per client. Replace credentials that expire\nwith `update_credentials/2`.\n\nThe `:http` backend sends `:headers`, a list of `{name, value}` pairs such as\n`{\"authorization\", \"Bearer ...\"}`, with every request. Names that the client controls\n(`host`, `range`, `if-*`, `accept-encoding`, `connection` and body headers) are refused.\n\nUse `:allow_http` for local test servers, `:cache_bytes` to set the\nper-client range cache capacity, and `:staging_dir` to set the directory\nused for local S3 upload staging (default: system temporary directory).\nPass `:session` to apply a `Vortex.Session` to every open, write and\nreconcile made through this client.\n",
+    "signatures": [
+      "new(opts)"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Storage",
+    "name": "new!",
+    "specs": [
+      "new!(keyword()) :: t()"
+    ],
+    "documentation": "Opens a client or raises a typed error. See `new/1`.",
+    "signatures": [
+      "new!(opts)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Storage",
+    "name": "object",
+    "specs": [
+      "object(t(), String.t()) :: {:object, t(), String.t()}"
+    ],
+    "documentation": "Builds an explicit object source or destination.",
+    "signatures": [
+      "object(client, key)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Storage",
+    "name": "r2",
+    "specs": [
+      "r2(String.t(), String.t(), keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Configures Cloudflare R2 using an explicit account ID and bucket.",
+    "signatures": [
+      "r2(account, bucket, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Storage",
+    "name": "r2!",
+    "specs": [
+      "r2!(String.t(), String.t(), keyword()) :: t()"
+    ],
+    "documentation": "Configures Cloudflare R2 or raises a typed error. See `r2/3`.",
+    "signatures": [
+      "r2!(account, bucket, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex.Storage",
+    "name": "reconcile",
+    "specs": [
+      "reconcile(t(), String.t(), String.t(), keyword()) ::\n  {:ok, {:committed, non_neg_integer()} | :unconfirmed} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Checks whether the current object bears the given write ID.\n\nReturns `{:ok, {:committed, byte_size}}` or `{:ok, :unconfirmed}`.\nAn absent object or a different write ID gives `:unconfirmed`, since\nthe attempted object may have been replaced or deleted.\n",
+    "signatures": [
+      "reconcile(client, key, write_id, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Storage",
+    "name": "stats",
+    "specs": [
+      "stats(t()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Returns request, cache and multipart cleanup counters for the client.",
+    "signatures": [
+      "stats(storage)"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Storage",
+    "name": "update_credentials",
+    "specs": [
+      "update_credentials(\n  t(),\n  :env | {String.t(), String.t()} | {String.t(), String.t(), String.t() | nil}\n) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Replaces the credentials of an S3 client, in the forms that `new/1` accepts.\n\nEvery request signed from now on uses them, including those of files that are already open\nand of uploads in progress. Call it from the process that renews temporary credentials,\nbefore the old ones expire:\n\n    def handle_info(:renew, state) do\n      {credentials, renew_in} = MyApp.STS.assume_role()\n      :ok = Vortex.Storage.update_credentials(state.client, credentials)\n      Process.send_after(self(), :renew, renew_in)\n      {:noreply, state}\n    end\n",
+    "signatures": [
+      "update_credentials(storage, credentials)"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex.Storage",
+    "name": "write",
+    "specs": [
+      "write(t(), String.t(), Vortex.Array.t(), keyword()) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Publishes a Vortex array to S3 using disk staging and bounded upload buffers.\n\nWrites are create-only unless `:overwrite` is true. The encoded object is\nuploaded in parts above `:multipart_threshold` (64 MiB by default).\n`:part_size` defaults to 8 MiB and accepts 5 to 64 MiB. Pass `:staging_dir`\nto override the client's staging directory and `:max_staging_bytes` to cap\nlocal staging disk usage.\n\nOn success, returns `%{rows, bytes, write_id, staged_bytes, upload_buffer_bytes}`\nseparating peak local disk staging from peak upload RAM buffer size.\n\nOn `:commit_unknown`, the error includes a `:write_id` in its details.\nPass that ID to `reconcile/4` before deciding whether to retry.\n",
+    "signatures": [
+      "write(client, key, array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 4,
+    "module": "Vortex.Storage",
+    "name": "write_stream",
+    "specs": [
+      "write_stream(t(), String.t(), Enumerable.t(), keyword()) ::\n  {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Publishes an enumerable of native arrays. The producer is consumed with the\nlocal writer's backpressure. Publication starts after the Vortex footer has\nbeen written to a private temporary file in `:staging_dir`. Accepts the upload\noptions from `write/4` and the schema and encoding options from\n`Vortex.Writer.write_stream/3`.\n",
+    "signatures": [
+      "write_stream(client, key, batches, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex.Telemetry",
+    "name": "events",
+    "specs": [
+      "events() :: [%{event: [atom()], measurements: %{required(atom()) => atom()}, metadata: [atom()]}]"
+    ],
+    "documentation": "Returns the catalog of telemetry events, measurement units and metadata keys.",
+    "signatures": [
+      "events()"
+    ]
+  },
+  {
+    "arity": 1,
+    "module": "Vortex.Writer",
+    "name": "abort",
+    "specs": [
+      "abort(t()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Discards staging data. Published files are retained.",
+    "signatures": [
+      "abort(writer)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Writer",
+    "name": "append",
+    "specs": [
+      "append(t(), Vortex.Array.t(), keyword()) :: :ok | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Appends one native batch. The call returns when the writer accepts the batch.",
+    "signatures": [
+      "append(writer, array, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 2,
+    "module": "Vortex.Writer",
+    "name": "finish",
+    "specs": [
+      "finish(\n  t(),\n  keyword()\n) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Finalizes and publishes the file. Returns the row and byte counts.\n\n`:timeout` covers footer encoding, file synchronization, publication and parent\ndirectory synchronization. Each `append/3` has its own `:timeout`; `write_stream/3`\napplies its `:timeout` to every append and to the final finish separately.\n\nAfter a timeout or cancellation the writer's state decides the outcome:\n\n  * not yet publishing: the staging file is discarded and the original error is\n    returned with `details.published == false` (confirmed rollback);\n  * publication completed: `{:ok, summary}` (confirmed publication);\n  * publication still in flight: `:commit_unknown` with `details.state == :publishing`.\n    Call `finish/2` again to observe the final state.\n\nA failed parent directory sync after a successful rename returns `:commit_unknown`\nwith `details: %{published: true, durable: :unknown}`. The output is never removed.\n",
+    "signatures": [
+      "finish(writer, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Writer",
+    "name": "open",
+    "specs": [
+      "open(Path.t(), Vortex.DType.t() | Vortex.DType.fields(), keyword()) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Opens a writer with a dtype or an ordered table schema.\n\nOptions: `:edition`, `:compression`, `:column_compression` (a map or keyword of\ntop-level field name to preset), `:chunk_rows` and `:chunk_bytes` (see `options/0`);\n`:allow_unknown_extensions` (default `false`) to write extension dtypes the edition does\nnot list, such as custom logical types built with `Vortex.Array.from_storage/2`;\n`:metadata` (a map or keyword of names to binaries that `Vortex.metadata/2` reads back);\n`:overwrite` (default `false`); `:durability` (`:sync` or `:none`);\n`:max_batch_bytes`; and `:session`. An unsupported edition or preset, a schema the\nedition cannot represent, or a column override naming no field is rejected before any\noutput is created.\n",
+    "signatures": [
+      "open(destination, dtype, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 0,
+    "module": "Vortex.Writer",
+    "name": "options",
+    "specs": [
+      "options() :: %{editions: [String.t()], default_edition: String.t(), compression: [atom()]}"
+    ],
+    "documentation": "Returns the writer policies supported by this build.\n\n    %{editions: [\"core2025.05.0\", ..., \"core2026.08.3\"],\n      default_edition: \"core2026.08.3\",\n      compression: [:default, :compact, :none]}\n\nThe edition is an enforced guarantee: a file never contains an encoding outside its\nedition, so readers that support that edition can decode it. Compression presets and\nblock sizes only influence layout and size within the edition's encodings:\n\n  * `:default` - the upstream BtrBlocks cascade without heavyweight codecs;\n  * `:compact` - additionally allows zstd and pco schemes where the edition permits;\n  * `:none` - canonical encodings only.\n",
+    "signatures": [
+      "options()"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Writer",
+    "name": "write_stream",
+    "specs": [
+      "write_stream(\n  Path.t() | {:object, Vortex.Storage.t(), String.t()},\n  Enumerable.t(),\n  keyword()\n) :: {:ok, map()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Publishes an enumerable of native arrays. The first batch determines the\ndtype unless a `:schema` is given. Empty enumerables require a schema.\n\nPass `{:object, storage, key}` to publish to S3 using the upload options\ndocumented in `Vortex.Storage.write_stream/4`.\n",
+    "signatures": [
+      "write_stream(destination, batches, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Writer",
+    "name": "write_stream!",
+    "specs": [
+      "write_stream!(\n  Path.t() | {:object, Vortex.Storage.t(), String.t()},\n  Enumerable.t(),\n  keyword()\n) :: map()"
+    ],
+    "documentation": "Publishes batches or raises a typed error. See `write_stream/3`.",
+    "signatures": [
+      "write_stream!(destination, batches, opts \\\\ [])"
+    ]
+  }
+]

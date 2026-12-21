@@ -1,0 +1,10 @@
+/_build/
+/deps/
+/doc/
+/native/*/target/
+/priv/native
+/erl_crash.dump
+*.ez
+/release-artifacts/
+/tmp/
+__pycache__/

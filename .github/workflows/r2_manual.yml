@@ -1,0 +1,43 @@
+name: Live R2 qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  r2:
+    if: github.ref_name == github.event.repository.default_branch
+    environment: r2-qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/_build/cargo
+      CARGO_BUILD_JOBS: '2'
+      VORTEX_NATIVE_MODE: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -r scripts/provider-requirements.txt
+      - run: mix deps.get --check-locked
+      - name: Verify and clean up dedicated R2 keys
+        env:
+          VORTEX_R2_ACCOUNT: ${{ secrets.VORTEX_R2_ACCOUNT }}
+          VORTEX_R2_BUCKET: ${{ secrets.VORTEX_R2_BUCKET }}
+          VORTEX_R2_TEST_PREFIX: ${{ secrets.VORTEX_R2_TEST_PREFIX }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: python scripts/r2_smoke.py --live --output qualification/provider-r2.json
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event.repository.private
+        with:
+          name: provider-r2
+          path: qualification/provider-r2.json
+          retention-days: 30

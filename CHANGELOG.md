@@ -1,0 +1,19 @@
+# Changelog
+
+Until 1.0, minor versions may change the API. Such changes are listed here.
+
+## 0.1.0 (unreleased)
+
+First release, built on Vortex 0.97.0 and Arrow Rust 60.2.0.
+
+- **Reading**: `Vortex.read/2` with `:columns`, `:where` and `:limit`, `Vortex.take/3` by row number, and `Vortex.stream!/2` and `Vortex.Cursor` for results larger than memory. Reads have row, byte and time limits.
+- **Queries**: `filter`, `select`, `with_columns`, `rename`, `limit` and `row_range`, with `count`, `sum`, `min` and `max`. `Vortex.top/4` returns the first rows in an order. `Vortex.group_by/4` groups rows by any columns, and `Vortex.aggregate/3` computes several results in one pass, including quantiles, distinct counts and standard deviations, each with its own condition if needed. `Vortex.expr/1` writes conditions and computations with Elixir's operators, including text, regular expressions, rounding, dates, time buckets and time zones; `Vortex.Expr` has the same as functions.
+- **Tables in memory**: `Vortex.Array` filters, sorts, groups, appends and converts tables without leaving native code.
+- **Writing**: `Vortex.write/3` accepts columns, rows, arrays, queries, datasets and streams of rows or batches. Types are inferred, also for nested, uneven and mixed values. Files appear complete or not at all, may carry metadata of your own, and can be split into folders with `:partition_by`. Compression and format edition are configurable.
+- **Datasets**: `Vortex.Dataset` queries many files as one and reads several at a time, also under a `Vortex.Session`. `key=value` folders become columns, filters on them skip files, and files may lack columns.
+- **Types**: integers, floats, strings, binaries, booleans, lists, structs, decimals, dates, times, timestamps, UUIDs and extension types. Dates, times and decimals use Elixir's structs.
+- **Remote storage**: `Vortex.Storage` reads over HTTP and reads and writes S3-compatible storage, including Cloudflare R2 endpoints, with range requests, listing, multipart uploads and replaceable credentials.
+- **Interoperability**: `Vortex.Arrow` (IPC files and streams), `Vortex.IPC`, `Vortex.Explorer`, `Vortex.Nx`, `Vortex.Kino` and `Table.Reader`.
+- **Operations**: `Vortex.Session` limits concurrent work, `Vortex.Runtime` reports resource use, and `Vortex.Telemetry` lists the events.
+- **Experimental**: `Vortex.Codec` and `Vortex.ArrowView`.
+- **Precompiled libraries** for Linux x86-64 and arm64 (glibc 2.35 or later, or Alpine) and macOS on Apple silicon.

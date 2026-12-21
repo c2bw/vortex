@@ -1,0 +1,39 @@
+[package]
+name = "vortex_nif"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustler = { version = "=0.38.0", default-features = false, features = ["nif_version_2_16"] }
+vortex = { version = "=0.97.0", default-features = false, features = ["files", "tokio", "zstd", "parquet-variant"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
+futures = "0.3"
+hashbrown = "0.17.2"
+mimalloc = { version = "=0.1.52", default-features = false, features = ["local_dynamic_tls"] }
+async-trait = "0.1"
+bytes = "=1.12.2"
+prost = "=0.14.6"
+tempfile = "3.27.0"
+arrow-ipc = { version = "=60.2.0", features = ["lz4", "zstd"] }
+arrow-schema = "=60.2.0"
+arrow-array = { version = "=60.2.0", features = ["ffi"] }
+arrow-buffer = "=60.2.0"
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
+
+percent-encoding = "=2.3.2"
+quick-xml = { version = "=0.41.0", features = ["serialize"] }
+regex = "1.13.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+# Keeps the exported symbols that the BEAM loads and drops the rest, about a quarter of the size.
+strip = "symbols"

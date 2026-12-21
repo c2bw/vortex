@@ -1,0 +1,76 @@
+name: Local qualification
+
+on:
+  schedule:
+    - cron: '37 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Known vulnerabilities in the Rust crates of the native library.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --file native/vortex_nif/Cargo.lock
+
+  qualify:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        campaign: [stress, soak, rss, performance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/_build/cargo
+      CARGO_BUILD_JOBS: '2'
+      VORTEX_NATIVE_MODE: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+      - run: mix deps.get --check-locked
+      - run: mkdir -p qualification
+      - name: Run campaign
+        shell: bash
+        env:
+          CAMPAIGN: ${{ matrix.campaign }}
+        run: |
+          case "$CAMPAIGN" in
+            stress)
+              mix test --only stress --warnings-as-errors --seed 0 | tee qualification/stress.log
+              ;;
+            soak)
+              MIX_ENV=prod mix compile --warnings-as-errors
+              MIX_ENV=prod VORTEX_SOAK_SECONDS=3600 mix run --no-compile scripts/soak.exs qualification/soak.json
+              ;;
+            rss)
+              MIX_ENV=prod mix compile --warnings-as-errors
+              MIX_ENV=prod VORTEX_RSS_WORK_DIR="$GITHUB_WORKSPACE/qualification" \
+                mix run --no-compile scripts/rss_plateau.exs qualification/rss.json
+              ;;
+            performance)
+              MIX_ENV=prod mix compile --warnings-as-errors
+              MIX_ENV=prod mix run --no-compile scripts/scheduler_diag.exs --output qualification/scheduler.json
+              for rows in 1000000 10000000; do
+                MIX_ENV=prod mix run --no-compile bench/abcd.exs --profile full --rows "$rows" \
+                  --output "qualification/abcd-$rows.json" --summary "qualification/abcd-$rows.md"
+              done
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event.repository.private
+        with:
+          name: ${{ matrix.campaign }}-evidence
+          path: qualification/
+          retention-days: 30
