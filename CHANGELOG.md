@@ -2,7 +2,7 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## Unreleased
+## 0.1.2 (2026-12-22)
 
 - **Added**: `Vortex.Storage.delete/3` deletes one object from S3-compatible storage.
 - **Fixed**: S3 keys are now used exactly as given. Before, the characters ``% ~ # * ? | \ ^ " ` < > [ ] { }`` were stored percent-encoded, so that listed keys with them could not be opened, nor could datasets partitioned by values such as `a:b`, and such objects of other programs were out of reach. An object that 0.1.0 or 0.1.1 wrote under such a key keeps its encoded name, for example `100%25.vortex` for `100%.vortex`: open it by the name that `Vortex.Storage.list/3` returns. Write affected partitioned datasets again, since their values would be read as `a%3Ab`.
