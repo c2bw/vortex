@@ -2,7 +2,15 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## 0.1.0 (unreleased)
+## 0.1.1 (unreleased)
+
+The API is the same as in 0.1.0.
+
+- **Fixed**: installing from Hex now downloads the precompiled native library on supported platforms. The package of 0.1.0 lacked the checksums, and its release the libraries, so installing it compiled Rust for minutes and failed without Rust.
+- **Changed**: a package never starts compiling Rust by itself. On other platforms, installing stops and says how to build from source with `VORTEX_BUILD_FROM_SOURCE=1`.
+- **Fixed**: `config :rustler_precompiled, :force_build, vortex: true` builds from source, as the message of a failed download says.
+
+## 0.1.0 (2026-12-21)
 
 First release, built on Vortex 0.97.0 and Arrow Rust 60.2.0.
 

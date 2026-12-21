@@ -45,15 +45,23 @@ def deps do
 end
 ```
 
-You need Elixir 1.17 or later and OTP 27 or later. The native library is downloaded precompiled, and checked against the checksums in the package, on:
+You need Elixir 1.17 or later and OTP 27 or later. On these platforms you need nothing else: compiling downloads a precompiled native library from the [GitHub release](https://github.com/c2bw/vortex/releases) and verifies it against the checksums in the package.
 
-- Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12 or newer), x86-64 and arm64;
-- Alpine Linux, x86-64 and arm64;
-- macOS on Apple silicon.
+| System | Processors |
+| --- | --- |
+| Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12 or newer) | x86-64, arm64 |
+| Alpine Linux | x86-64, arm64 |
+| macOS | Apple silicon |
 
-Elsewhere, install Rust 1.97.1 and set `VORTEX_BUILD_FROM_SOURCE=1` before compiling. Building takes several minutes and needs a C++ compiler (`apk add build-base clang-dev` on Alpine). Windows is not tested.
+Elsewhere, compiling stops and tells you to build the library yourself. Install [Rust](https://rustup.rs) 1.97.1 and a C++ compiler (`apk add build-base clang-dev` on Alpine), then:
 
-To download the library from your own server, set `VORTEX_PRECOMPILED_BASE_URL` to the folder with the release's archives.
+```sh
+VORTEX_BUILD_FROM_SOURCE=1 mix deps.compile vortex --force
+```
+
+This takes several minutes. Keep the variable set for later builds, or put `config :rustler_precompiled, :force_build, vortex: true` in your configuration. Windows is not tested. If you use Vortex from Git instead of Hex, it is always built from source.
+
+To download the library from your own server, set `VORTEX_PRECOMPILED_BASE_URL` to the folder with the release's archives. If installing fails, see [troubleshooting](guides/troubleshooting.md).
 
 This is a 0.1 release: the API may still change between minor versions, and the [changelog](CHANGELOG.md) will say how. `Vortex.Codec` and `Vortex.ArrowView` are [experimental](guides/experimental.md) and may change in any release.
 
