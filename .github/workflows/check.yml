@@ -38,6 +38,7 @@ jobs:
             ~/.cargo/registry
             _build/cargo
           key: cargo-${{ runner.os }}-${{ runner.arch }}-debug-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-debug-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: ${{ matrix.otp }}
@@ -79,6 +80,7 @@ jobs:
             ~/.cargo/registry
             _build/cargo
           key: cargo-${{ runner.os }}-${{ runner.arch }}-debug-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-debug-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '29'
@@ -104,6 +106,7 @@ jobs:
             ~/.cargo/registry
             _build/cargo
           key: cargo-${{ runner.os }}-${{ runner.arch }}-debug-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-debug-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '29'
@@ -135,13 +138,15 @@ jobs:
             ~/.cargo/registry
             _build/cargo
           key: cargo-${{ runner.os }}-${{ runner.arch }}-debug-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-debug-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '29'
           elixir-version: '1.20'
       - run: mix deps.get --check-locked
-      - run: scripts/consumers.sh
+      # In the mode of the cache. A release build would compile every crate again.
+      - run: VORTEX_NATIVE_MODE=debug scripts/consumers.sh
 
-  # Builds, installs and combines the package for every platform, as a release does.
+  # Rehearses installing the package on one platform. Releases and the weekly run do all of them.
   package:
     uses: ./.github/workflows/package.yml

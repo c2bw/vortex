@@ -1,8 +1,14 @@
 name: Package
 
-# Builds the native library on every supported platform, installs the package there with and
-# without Rust, and combines the results into the package that a release would publish.
-on: workflow_call
+# Builds the native library and installs the package with and without Rust. With `all-platforms`,
+# does so on every supported platform, and combines the results into the package that a release
+# would publish.
+on:
+  workflow_call:
+    inputs:
+      all-platforms:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,17 +22,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The oldest runners, because a library needs at least the glibc it was built with.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            extension: so
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            extension: so
-          - os: macos-15
-            target: aarch64-apple-darwin
-            extension: dylib
+        # The oldest runners, because a library needs at least the glibc it was built with.
+        include: >-
+          ${{ fromJSON(inputs.all-platforms && '[
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "extension": "so"},
+            {"os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "extension": "so"},
+            {"os": "macos-15", "target": "aarch64-apple-darwin", "extension": "dylib"}
+          ]' || '[
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "extension": "so"}
+          ]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -37,6 +41,7 @@ jobs:
             ~/.cargo/registry
             _build/cargo
           key: cargo-${{ matrix.os }}-release-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ matrix.os }}-release-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '29'
@@ -70,6 +75,7 @@ jobs:
 
   # GitHub's own steps do not run inside Alpine on ARM, so this one starts the container itself.
   packaged-alpine:
+    if: inputs.all-platforms
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +91,7 @@ jobs:
         with:
           path: _build/alpine
           key: cargo-${{ matrix.target }}-release-${{ hashFiles('native/vortex_nif/Cargo.*', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ matrix.target }}-release-
       - run: scripts/alpine.sh release-artifacts/candidate
       - uses: actions/upload-artifact@v4
         with:
@@ -94,6 +101,7 @@ jobs:
           retention-days: 14
 
   combined-package:
+    if: inputs.all-platforms
     needs: [packaged-consumer, packaged-alpine]
     runs-on: ubuntu-latest
     steps:
@@ -118,6 +126,7 @@ jobs:
           retention-days: 7
 
   verify-combined:
+    if: inputs.all-platforms
     needs: combined-package
     strategy:
       fail-fast: false

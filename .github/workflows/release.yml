@@ -29,6 +29,8 @@ jobs:
   package:
     needs: check
     uses: ./.github/workflows/package.yml
+    with:
+      all-platforms: true
 
   # Uploads exactly the archives that were tested. Fails if the release exists: archives that
   # people may have downloaded must never change.

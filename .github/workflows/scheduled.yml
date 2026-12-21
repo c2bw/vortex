@@ -21,6 +21,11 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: cargo audit --file native/vortex_nif/Cargo.lock
 
+  package:
+    uses: ./.github/workflows/package.yml
+    with:
+      all-platforms: true
+
   qualify:
     strategy:
       fail-fast: false

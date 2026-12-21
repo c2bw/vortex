@@ -73,7 +73,7 @@ After each release, and before changing the version again, nothing under `test/f
 
 ## Combined package rehearsal
 
-`package.yml` runs on every push and in every release. The packaged-consumer and packaged-alpine jobs build the library on each platform and rehearse an install there: without Rust, with a corrupted archive, without the checksum file, and from source. The combined-package job checks that their commit, diff, lockfiles, packaged inputs and archives agree, and writes the checksum file with `scripts/checksums.sh`. The verify-combined jobs install the result. Nothing is published.
+`package.yml` rehearses installing the package on x86-64 Linux for every push, and on all platforms for every release, every week, and when you start the `Local qualification` workflow by hand. Do that before a release that changes the native build. The packaged-consumer and packaged-alpine jobs build the library on each platform and rehearse an install there: without Rust, with a corrupted archive, without the checksum file, and from source. The combined-package job checks that their commit, diff, lockfiles, packaged inputs and archives agree, and writes the checksum file with `scripts/checksums.sh`. The verify-combined jobs install the result. Nothing is published.
 
 For a local rehearsal, unpack the five same-run artifacts under receipts/private-candidate-<target> and use a fresh output directory.
 
