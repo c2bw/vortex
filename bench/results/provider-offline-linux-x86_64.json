@@ -2,59 +2,82 @@
   "status": "pass",
   "provider": "moto",
   "live_r2": "unverified",
-  "source_sha": "50047422c23cef1ace3f73fbb9667f6745187b9c",
-  "tracked_diff_sha256": "6fb0f0dd6f19a85ce3725b26c75a962bf93359c8f7f2e59e764953794a940c68",
-  "library_sha256": "7fe2704d595b4a0df4b76d2c2b35b85ef5a895130714e126321f6fd5561a60fd",
+  "source_sha": "1f2cfd87b2f837e922cba4c0f00600394eaa40ad",
+  "tracked_diff_sha256": "2c184043218233866961768d6f9a507d5253c578442b3b111043b4db99d9fc09",
+  "library_sha256": "18f2d5586963d981d08475d6ab0a0e61505e1404b4ac2bfbf6b1fd9c94095d3f",
   "single_puts": {
-    "/vortex-integration/test/single-put-race.vortex": 2,
-    "/vortex-integration/e7/events.vortex": 1,
-    "/vortex-integration/test/events.vortex": 2,
-    "/vortex-integration/j1/8261-same-len.vortex": 2,
-    "/vortex-integration/j1/8261/mid-expire.vortex": 1,
-    "/vortex-integration/test/cancel-read.vortex": 1,
-    "/vortex-integration/policy/8325-none.vortex": 1,
-    "/vortex-integration/policy/8325-none.vortex.stream": 1,
-    "/vortex-integration/policy/8325-compact.vortex": 1,
-    "/vortex-integration/policy/8325-compact.vortex.stream": 1,
-    "/vortex-integration/multipart/producer.vortex": 1,
+    "/vortex-integration/delete/twice.vortex": 1,
+    "/vortex-integration/delete/access.vortex": 1,
+    "/vortex-integration/delete/denied-delete.vortex": 1,
+    "/vortex-integration/delete/runs/run_id=abc/a b+c.vortex": 1,
+    "/vortex-integration/delete/runs/run_id=abc/a b+c.vortex.old": 1,
+    "/vortex-integration/delete/runs/\u00e9&$@,;:'()!.vortex": 1,
+    "/vortex-integration/delete/runs/\u00e9&$@,;:'()!.vortex.old": 1,
+    "/vortex-integration/delete/runs/100%.vortex": 1,
+    "/vortex-integration/delete/runs/100%.vortex.old": 1,
+    "/vortex-integration/delete/runs/a~b#c?[d].vortex": 1,
+    "/vortex-integration/delete/runs/a~b#c?[d].vortex.old": 1,
+    "/vortex-integration/delete/again.vortex": 3,
+    "/vortex-integration/delete/slow-delete.vortex": 1,
+    "/vortex-integration/delete/neighbours/a.vortex": 1,
+    "/vortex-integration/delete/neighbours/a.vortex.old": 1,
+    "/vortex-integration/delete/neighbours/a.vorte": 1,
+    "/vortex-integration/delete/neighbours/a/b.vortex": 1,
+    "/vortex-integration/delete/neighbours/b.vortex": 1,
+    "/vortex-integration/delete/open.vortex": 1,
+    "/vortex-integration/delete/other.vortex": 1,
     "/vortex-integration/multipart/failed-part.vortex": 1,
-    "/vortex-integration/multipart/embedded-error.vortex": 1
+    "/vortex-integration/multipart/embedded-error.vortex": 1,
+    "/vortex-integration/multipart/producer.vortex": 1,
+    "/vortex-integration/test/single-put-race.vortex": 2,
+    "/vortex-integration/exact/50%/100%.vortex": 1,
+    "/vortex-integration/exact/50%/100%25.vortex": 1,
+    "/vortex-integration/exact/50%/a%3Ab.vortex": 1,
+    "/vortex-integration/exact/50%/x~y#z?[1]{2}|^`\"<*>\\.vortex": 1,
+    "/vortex-integration/exact/dataset/k=%C3%A9~/part-0.vortex": 1,
+    "/vortex-integration/exact/dataset/k=50%25/part-0.vortex": 1,
+    "/vortex-integration/exact/dataset/k=a%3Ab/part-0.vortex": 1,
+    "/vortex-integration/exact/dataset/k=plain/part-0.vortex": 1,
+    "/vortex-integration/exact/dataset/k=x%2Fy/part-0.vortex": 1,
+    "/vortex-integration/test/cancel-read.vortex": 1,
+    "/vortex-integration/test/events.vortex": 2,
+    "/vortex-integration/partitioned/events/day=2026-12-01/kind=k 0/part-0.vortex": 2,
+    "/vortex-integration/partitioned/events/day=2026-12-02/kind=k 1/part-0.vortex": 1,
+    "/vortex-integration/partitioned/events/day=2026-12-03/kind=k 0/part-0.vortex": 1,
+    "/vortex-integration/partitioned/events/day=2026-12-04/kind=k 1/part-0.vortex": 1,
+    "/vortex-integration/partitioned/events-other.vortex": 1,
+    "/vortex-integration/e7/events.vortex": 1,
+    "/vortex-integration/policy/6658-none.vortex": 1,
+    "/vortex-integration/policy/6658-none.vortex.stream": 1,
+    "/vortex-integration/policy/6658-compact.vortex": 1,
+    "/vortex-integration/policy/6658-compact.vortex.stream": 1,
+    "/vortex-integration/j1/6722-same-len.vortex": 2,
+    "/vortex-integration/j1/6722/mid-expire.vortex": 1
   },
   "multipart_creates": {
-    "/vortex-integration/multipart/slow-part-2.vortex": 1,
-    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
+    "/vortex-integration/j3/multipart-staged.vortex": 1,
     "/vortex-integration/multipart/race.vortex": 3,
-    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": 1,
-    "/vortex-integration/multipart/lost-completion.vortex": 1,
-    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
     "/vortex-integration/multipart/owner-exit.vortex": 1,
     "/vortex-integration/multipart/failed-part.vortex": 1,
     "/vortex-integration/multipart/embedded-error.vortex": 1,
-    "/vortex-integration/multipart/slow-part.vortex": 1,
+    "/vortex-integration/multipart/lost-completion.vortex": 1,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
     "/vortex-integration/multipart/slow-completion.vortex": 1,
-    "/vortex-integration/j3/multipart-staged.vortex": 1
+    "/vortex-integration/multipart/slow-part-2.vortex": 1,
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
+    "/vortex-integration/multipart/large space + percent% and caf\u00e9.vortex": 1,
+    "/vortex-integration/multipart/slow-part.vortex": 1,
+    "/vortex-integration/exact/50%/p-100%.vortex": 1,
+    "/vortex-integration/exact/50%/p-100%25.vortex": 1,
+    "/vortex-integration/exact/50%/p-a%3Ab.vortex": 1,
+    "/vortex-integration/exact/50%/p-x~y#z?[1]{2}|^`\"<*>\\.vortex": 1
   },
   "parts_by_path": {
-    "/vortex-integration/multipart/slow-part-2.vortex": {
+    "/vortex-integration/j3/multipart-staged.vortex": {
       "1": 5242880,
-      "2": 5242880
-    },
-    "/vortex-integration/multipart/owner-exit-part-2.vortex": {
-      "1": 5242880,
-      "2": 5242880
+      "2": 3148356
     },
     "/vortex-integration/multipart/race.vortex": {
-      "1": 1640
-    },
-    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": {
-      "1": 5242880,
-      "2": 5242880,
-      "3": 2102092
-    },
-    "/vortex-integration/multipart/lost-completion.vortex": {
-      "1": 1640
-    },
-    "/vortex-integration/multipart/lost-and-unavailable.vortex": {
       "1": 1640
     },
     "/vortex-integration/multipart/owner-exit.vortex": {
@@ -67,18 +90,62 @@
     "/vortex-integration/multipart/embedded-error.vortex": {
       "1": 1640
     },
-    "/vortex-integration/multipart/slow-part.vortex": {
+    "/vortex-integration/multipart/lost-completion.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": {
       "1": 1640
     },
     "/vortex-integration/multipart/slow-completion.vortex": {
       "1": 1640
     },
-    "/vortex-integration/j3/multipart-staged.vortex": {
+    "/vortex-integration/multipart/slow-part-2.vortex": {
       "1": 5242880,
-      "2": 3148356
+      "2": 5242880
+    },
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": {
+      "1": 5242880,
+      "2": 5242880
+    },
+    "/vortex-integration/multipart/large space + percent% and caf\u00e9.vortex": {
+      "1": 5242880,
+      "2": 5242880,
+      "3": 2102092
+    },
+    "/vortex-integration/multipart/slow-part.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/exact/50%/p-100%.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/exact/50%/p-100%25.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/exact/50%/p-a%3Ab.vortex": {
+      "1": 1640
+    },
+    "/vortex-integration/exact/50%/p-x~y#z?[1]{2}|^`\"<*>\\.vortex": {
+      "1": 1640
+    },
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex": {
+      "1": 1776
+    },
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex": {
+      "1": 1776
+    },
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/parts.vortex": {
+      "1": 5242880,
+      "2": 5242880,
+      "3": 5242880,
+      "4": 297548
     }
   },
   "completions": [
+    [
+      "/vortex-integration/j3/multipart-staged.vortex",
+      "*",
+      true
+    ],
     [
       "/vortex-integration/multipart/race.vortex",
       "*",
@@ -95,9 +162,9 @@
       false
     ],
     [
-      "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex",
-      "*",
-      true
+      "/vortex-integration/multipart/embedded-error.vortex",
+      null,
+      false
     ],
     [
       "/vortex-integration/multipart/lost-completion.vortex",
@@ -110,49 +177,264 @@
       true
     ],
     [
-      "/vortex-integration/multipart/embedded-error.vortex",
-      null,
-      false
-    ],
-    [
       "/vortex-integration/multipart/slow-completion.vortex",
       "*",
       true
     ],
     [
-      "/vortex-integration/j3/multipart-staged.vortex",
+      "/vortex-integration/multipart/large space + percent% and caf\u00e9.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/exact/50%/p-100%.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/exact/50%/p-100%25.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/exact/50%/p-a%3Ab.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-integration/exact/50%/p-x~y#z?[1]{2}|^`\"<*>\\.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex",
+      null,
+      false
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex",
+      "*",
+      true
+    ],
+    [
+      "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/parts.vortex",
       "*",
       true
     ]
   ],
   "multipart_aborts": {
-    "/vortex-integration/multipart/slow-part-2.vortex": 1,
-    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
     "/vortex-integration/multipart/race.vortex": 1,
-    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
     "/vortex-integration/multipart/owner-exit.vortex": 1,
     "/vortex-integration/multipart/failed-part.vortex": 1,
     "/vortex-integration/multipart/embedded-error.vortex": 1,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
+    "/vortex-integration/multipart/slow-completion.vortex": 1,
+    "/vortex-integration/multipart/slow-part-2.vortex": 1,
+    "/vortex-integration/multipart/owner-exit-part-2.vortex": 1,
     "/vortex-integration/multipart/slow-part.vortex": 1,
-    "/vortex-integration/multipart/slow-completion.vortex": 1
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex": 3,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/open.vortex": 1
   },
   "range_gets_by_path": {
-    "/vortex-integration/test/single-put-race.vortex": 2,
-    "/vortex-integration/e7/events.vortex": 10,
-    "/vortex-integration/test/events.vortex": 1,
-    "/vortex-integration/j1/8261-same-len.vortex": 8,
-    "/vortex-integration/test/cancel-read.vortex": 2,
-    "/vortex-integration/policy/8325-none.vortex": 2,
-    "/vortex-integration/policy/8325-none.vortex.stream": 2,
-    "/vortex-integration/policy/8325-compact.vortex": 1,
-    "/vortex-integration/policy/8325-compact.vortex.stream": 1,
+    "/vortex-integration/delete/access.vortex": 1,
+    "/vortex-integration/delete/denied-delete.vortex": 1,
+    "/vortex-integration/delete/runs/run_id=abc/a b+c.vortex.old": 1,
+    "/vortex-integration/delete/runs/\u00e9&$@,;:'()!.vortex.old": 1,
+    "/vortex-integration/delete/runs/100%.vortex.old": 1,
+    "/vortex-integration/delete/runs/a~b#c?[d].vortex.old": 1,
+    "/vortex-integration/delete/again.vortex": 1,
+    "/vortex-integration/delete/neighbours/a.vortex.old": 1,
+    "/vortex-integration/delete/other.vortex": 1,
+    "/vortex-integration/delete/open.vortex": 2,
+    "/vortex-versioned/a.vortex": 2,
     "/vortex-integration/multipart/race.vortex": 1,
-    "/vortex-integration/multipart/large space + percent%25 and caf%C3%A9.vortex": 4,
-    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
     "/vortex-integration/multipart/failed-part.vortex": 1,
-    "/vortex-integration/multipart/embedded-error.vortex": 1
+    "/vortex-integration/multipart/embedded-error.vortex": 1,
+    "/vortex-integration/multipart/lost-and-unavailable.vortex": 1,
+    "/vortex-integration/multipart/large space + percent% and caf\u00e9.vortex": 4,
+    "/vortex-integration/test/single-put-race.vortex": 2,
+    "/vortex-integration/exact/50%/p-100%.vortex": 2,
+    "/vortex-integration/exact/50%/100%.vortex": 2,
+    "/vortex-integration/exact/50%/p-100%25.vortex": 2,
+    "/vortex-integration/exact/50%/100%25.vortex": 2,
+    "/vortex-integration/exact/50%/p-a%3Ab.vortex": 2,
+    "/vortex-integration/exact/50%/a%3Ab.vortex": 2,
+    "/vortex-integration/exact/50%/p-x~y#z?[1]{2}|^`\"<*>\\.vortex": 2,
+    "/vortex-integration/exact/50%/x~y#z?[1]{2}|^`\"<*>\\.vortex": 2,
+    "/vortex-integration/exact/dataset/k=%C3%A9~/part-0.vortex": 3,
+    "/vortex-integration/exact/dataset/k=a%3Ab/part-0.vortex": 2,
+    "/vortex-integration/exact/dataset/k=plain/part-0.vortex": 2,
+    "/vortex-integration/exact/dataset/k=50%25/part-0.vortex": 2,
+    "/vortex-integration/exact/dataset/k=x%2Fy/part-0.vortex": 2,
+    "/vortex-integration/test/cancel-read.vortex": 2,
+    "/vortex-integration/test/events.vortex": 1,
+    "/vortex-integration/partitioned/events/day=2026-12-01/kind=k 0/part-0.vortex": 5,
+    "/vortex-integration/partitioned/events/day=2026-12-02/kind=k 1/part-0.vortex": 6,
+    "/vortex-integration/partitioned/events/day=2026-12-04/kind=k 1/part-0.vortex": 4,
+    "/vortex-integration/partitioned/events/day=2026-12-03/kind=k 0/part-0.vortex": 4,
+    "/vortex-integration/e7/events.vortex": 10,
+    "/vortex-integration/policy/6658-none.vortex": 2,
+    "/vortex-integration/policy/6658-none.vortex.stream": 2,
+    "/vortex-integration/policy/6658-compact.vortex": 1,
+    "/vortex-integration/policy/6658-compact.vortex.stream": 1,
+    "/vortex-integration/j1/6722-same-len.vortex": 8,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/small.vortex": 3,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/a folder/b+c=\u00e9&%~#.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-0.vortex": 2,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/existing-3.vortex": 2,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/race-3.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/parts.vortex": 88,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/dataset/k=0/part-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/dataset/k=3/part-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/dataset/k=1/part-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/dataset/k=2/part-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/dataset/k=4/part-0.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/a b.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/100%.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/100%25.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/a%2Fb.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/a+b.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/\u00e9.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/e\u0301.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/\u65e5\u672c/\ud83c\udf89 \ud83d\udc69\u200d\ud83d\udc69\u200d\ud83d\udc67.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/k=a:b/x;y,z.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/!#$&'()*?@[]{}|^`~\"<>.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/keys/deep/er/and/deep/er.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/foreign/e\u0301 \ud83c\udf89.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/foreign/k=a%3Ab/old.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/foreign/old 100%25.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/foreign/plus+and space.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00001.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00010.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00011.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00012.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00013.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00016.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00003.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00005.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00007.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00004.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00008.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00014.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00006.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00002.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00009.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00015.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00017.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00018.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00019.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00020.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00021.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00022.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00023.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00024.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00025.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00026.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00027.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00028.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00029.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00030.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00031.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00032.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00033.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00034.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00035.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00036.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00037.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00038.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00039.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00040.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00041.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00042.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00043.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00044.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00045.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00046.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00047.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00048.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00049.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00050.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00051.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00052.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00053.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00054.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00055.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00056.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00057.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00058.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00059.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00060.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00061.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00062.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00063.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00064.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00065.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00066.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00067.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00068.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00069.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00070.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00071.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00072.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00073.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00074.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00075.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00076.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00077.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00078.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00079.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00080.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00081.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00082.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00083.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00084.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00085.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00086.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00087.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00088.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00089.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00090.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00091.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00092.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00093.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00094.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00095.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00096.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00097.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00098.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/many/00099.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/delete/a.vortex": 1,
+    "/vortex-live/vortex-test-624b7169473f4c848bebcf467e5af4e6/replaced.vortex": 2
   },
-  "expired_token_rejections": 4,
+  "expired_token_rejections": 5,
   "e7": {
     "count": 10001,
     "first": 0,
@@ -168,8 +450,8 @@
     "staged_bytes": 12587852,
     "upload_buffer_bytes": 5242880,
     "payload_digest": "d5c1c750db57f1cabd4769fa61ebade24fd2e2bcec380b7df3e1f6142661344c",
-    "process_peak_rss_mib": 518.9,
-    "provider_key": "multipart/large space + percent%25 and caf%C3%A9.vortex"
+    "process_peak_rss_mib": 457.5,
+    "provider_key": "multipart/large space + percent% and caf\u00e9.vortex"
   },
   "python": {
     "smoke": {
@@ -189,13 +471,46 @@
   },
   "cleanup": {
     "verified_absent": [
+      "delete/access.vortex",
+      "delete/again.vortex",
+      "delete/denied-delete.vortex",
+      "delete/neighbours/a.vorte",
+      "delete/neighbours/a.vortex",
+      "delete/neighbours/a.vortex.old",
+      "delete/neighbours/a/b.vortex",
+      "delete/neighbours/b.vortex",
+      "delete/open.vortex",
+      "delete/other.vortex",
+      "delete/runs/100%.vortex",
+      "delete/runs/100%.vortex.old",
+      "delete/runs/a~b#c?[d].vortex",
+      "delete/runs/a~b#c?[d].vortex.old",
+      "delete/runs/run_id=abc/a b+c.vortex",
+      "delete/runs/run_id=abc/a b+c.vortex.old",
+      "delete/runs/\u00e9&$@,;:'()!.vortex",
+      "delete/runs/\u00e9&$@,;:'()!.vortex.old",
+      "delete/slow-delete.vortex",
+      "delete/twice.vortex",
       "e7/events.vortex",
-      "j1/8261-same-len.vortex",
-      "j1/8261/mid-expire.vortex",
+      "exact/50%/100%.vortex",
+      "exact/50%/100%25.vortex",
+      "exact/50%/a%3Ab.vortex",
+      "exact/50%/p-100%.vortex",
+      "exact/50%/p-100%25.vortex",
+      "exact/50%/p-a%3Ab.vortex",
+      "exact/50%/p-x~y#z?[1]{2}|^`\"<*>\\.vortex",
+      "exact/50%/x~y#z?[1]{2}|^`\"<*>\\.vortex",
+      "exact/dataset/k=%C3%A9~/part-0.vortex",
+      "exact/dataset/k=50%25/part-0.vortex",
+      "exact/dataset/k=a%3Ab/part-0.vortex",
+      "exact/dataset/k=plain/part-0.vortex",
+      "exact/dataset/k=x%2Fy/part-0.vortex",
+      "j1/6722-same-len.vortex",
+      "j1/6722/mid-expire.vortex",
       "j3/multipart-staged.vortex",
       "multipart/embedded-error.vortex",
       "multipart/failed-part.vortex",
-      "multipart/large space + percent%25 and caf%C3%A9.vortex",
+      "multipart/large space + percent% and caf\u00e9.vortex",
       "multipart/lost-and-unavailable.vortex",
       "multipart/lost-completion.vortex",
       "multipart/owner-exit-part-2.vortex",
@@ -205,10 +520,15 @@
       "multipart/slow-completion.vortex",
       "multipart/slow-part-2.vortex",
       "multipart/slow-part.vortex",
-      "policy/8325-compact.vortex",
-      "policy/8325-compact.vortex.stream",
-      "policy/8325-none.vortex",
-      "policy/8325-none.vortex.stream",
+      "partitioned/events-other.vortex",
+      "partitioned/events/day=2026-12-01/kind=k 0/part-0.vortex",
+      "partitioned/events/day=2026-12-02/kind=k 1/part-0.vortex",
+      "partitioned/events/day=2026-12-03/kind=k 0/part-0.vortex",
+      "partitioned/events/day=2026-12-04/kind=k 1/part-0.vortex",
+      "policy/6658-compact.vortex",
+      "policy/6658-compact.vortex.stream",
+      "policy/6658-none.vortex",
+      "policy/6658-none.vortex.stream",
       "test/cancel-read.vortex",
       "test/events.vortex",
       "test/single-put-race.vortex"

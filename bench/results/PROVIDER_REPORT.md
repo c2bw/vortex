@@ -11,7 +11,7 @@ Writing to and listing S3-compatible storage stays a *preview* for this reason. 
 show how a real provider throttles, orders conflicting writes or answers rare requests.
 
 Measured on 2026-12-22: SeaweedFS at `0ee4c64` with the changes committed in `1cae503`
-([raw data](provider-seaweedfs.json)), Moto at `1cae503` and again at `ef98616`.
+([raw data](provider-seaweedfs.json)), Moto at `1cae503` and again with the source of the final library, `46ed89a`.
 
 ## What the live suite checks
 

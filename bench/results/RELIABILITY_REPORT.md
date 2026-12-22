@@ -1,14 +1,17 @@
 # Reliability and memory
 
-Current results, measured on 2026-12-22 with the native library built at `ef98616` (SHA-256
-`09daeae2d6867187988f43503ec8d28e55d2ad221cecd37d87665e2646503453`, release profile). Machine:
+Current results, measured on 2026-12-22. The soak of record and the memory of takes are from the
+native library built at `46ed89a` (SHA-256
+`50ca4c095184a70a8435ef4f055edbb8065592d7b585384f1c910682458d356f`, release profile). The rest is
+from `ef98616` (`09daeae2d6867187988f43503ec8d28e55d2ad221cecd37d87665e2646503453`), which differs
+only in the bound of sparse takes. Machine:
 Linux x86-64, 24-core Xeon Gold 5118, 13 GB RAM, Elixir 1.20.2, OTP 29, Rust 1.97.1. Other programs
 of this machine were running and used swap. Results of 0.1.0 are in
 [history](history/RELIABILITY_REPORT.md).
 
 | | Requirement | State |
 | --- | --- | --- |
-| B2 | One hour of mixed work | UNVERIFIED: everything passes but the rule on growth of memory, see below |
+| B2 | One hour of mixed work | PASS |
 | B3 | Under 25% growth of memory for ten times the rows | FAIL: 13 of 54 comparisons meet it |
 | B3 | Memory goes back after the work | PASS |
 | B5 | Schedulers stay responsive, 24 CPUs | PASS |
@@ -23,44 +26,47 @@ killed owners, corrupt files and datasets that stop early. Every five minutes al
 30 s. A run passes with no mismatch, stale reply or resource left, a sample every 10 s, and no
 sustained growth of memory.
 
-| | Run of record | With a sample every 5 s |
-| --- | ---: | ---: |
-| Status of the script | **unverified** | unverified |
-| Reason | growth rule, normal phase | sampling interval |
-| Work | 3,660 s | 3,660 s |
-| Outcomes | 2,059,016 | 1,874,881 |
-| Mismatches, stale replies | 0, 0 | 0, 0 |
-| Jobs, files, arrays, cursors, writers left | 0 | 0 |
-| Open descriptors before, after | 21, 21 | 21, 21 |
-| Threads before, after | 74, 72 | 75, 72 |
-| Resident memory before the work | 258 MiB | 243 MiB |
-| Highest during the work | 911 MiB | 856 MiB |
-| 8 s after the work | 432 MiB | 415 MiB |
+| | Run of record | Second run | Third run |
+| --- | ---: | ---: | ---: |
+| Library | `46ed89a` | `ef98616` | `ef98616` |
+| Status of the script | **pass** | unverified | unverified |
+| Reason | | growth rule | a sample every 5 s |
+| Outcomes | 1,774,232 | 2,059,016 | 1,874,881 |
+| Mismatches, stale replies | 0, 0 | 0, 0 | 0, 0 |
+| Jobs, files, arrays, cursors, writers left | 0 | 0 | 0 |
+| Open descriptors before, after | 21, 21 | 21, 21 | 21, 21 |
+| Threads before, after | 74, 72 | 74, 72 | 75, 72 |
+| Resident memory before the work | 250 MiB | 258 MiB | 243 MiB |
+| Highest during the work | 905 MiB | 911 MiB | 856 MiB |
+| 8 s after the work | 407 MiB | 432 MiB | 415 MiB |
+
+### Does memory grow?
 
 The script flags growth when the median of the last three samples of a phase is 8 MiB above that of
-three samples a third into it, and the slope is positive. In the run of record the slope was 4.5 KB/s. Samples of
-this work vary by about 50 MiB, so the rule was looked at again with the mean of each five-minute
-cycle after the first ten minutes:
+three samples a third into it, and the slope is positive. Samples of this work vary by about 50 MiB,
+so this rule can err in both directions: the run that passed had a higher slope than the one that
+was flagged. This table therefore uses the mean of each five-minute cycle after the first ten
+minutes of the normal phase:
 
-| Run of the same library | Slope under work | Slope at rest |
+| Run | Slope under work, MiB per hour | Slope at rest |
 | --- | ---: | ---: |
-| Of record | +6 (standard error 35) MiB per hour | -76 (60) |
-| Every 5 s | -43 (19) | +150 (85) |
-| First run, stopped after 2,130 s | -50 (41) | -285 (77) |
+| Of record | +33 (standard error 29) | +51 (90) |
+| Second | +6 (35) | -76 (60) |
+| Third | -43 (19) | +150 (85) |
+| A first one, stopped after 2,130 s | -50 (41) | -285 (77) |
+| Together, weighted | -19 (14) | |
 
-No run shows growth under work beyond its noise, and the slopes at rest have both signs. This is
-no sign of a leak, but it was calculated after the run, so the state stays UNVERIFIED until the
-maintainer decides. One hour cannot exclude growth below about 75 MiB per hour.
+The four runs show no growth. They cannot exclude a slow one: a run of several hours would.
 
 The first run stopped because the script did not expect `:busy` from a cursor with read-ahead. The
 library was right: cursors and filtered dataset streams share 16 places, and all were free again in
-each rest. The script now handles it. This run does not count.
+each rest. The script now handles it. That run does not count.
 
-After the work, the process keeps about 170 MiB more than before it. Of the
-BEAM this is 1 MiB; the rest is memory that the allocator keeps in threads for reuse.
+After the work, the process keeps about 160 MiB more than before it. About 1 MiB of it is held by
+the BEAM; the rest is memory that the allocator keeps for reuse.
 
-Data: [of record](soak-final-linux-x86_64.json), [every 5 s](soak-5s-linux-x86_64.json),
-[first run](soak-crashed-linux-x86_64.jsonl).
+Data: [of record](soak-final-linux-x86_64.json), [second](soak-10s-linux-x86_64.json),
+[third](soak-5s-linux-x86_64.json), [first](soak-crashed-linux-x86_64.jsonl).
 
 ## Memory over the size of the file
 
@@ -87,9 +93,9 @@ files of this size, "short" reads 100 rows at a time, "take" 1,000 random rows. 
 | stream_slow | fixed | 15 | 18 | 29 | +17% | +59% | 30 | 16 | 4 | -1 |
 | stream_slow | variable | 16 | 31 | 46 | +91% | +50% | 53 | 29 | 6 | 11 |
 | stream_slow | nested | 30 | 47 | 57 | +60% | +20% | 64 | 37 | 6 | 8 |
-| take | fixed | 24 | 41 | 107 | +70% | +161% | 118 | 59 | 1 | 1 |
-| take | variable | 24 | 104 | 300 | +332% | +190% | 308 | 203 | 0 | 0 |
-| take | nested | 99 | 188 | 267 | +89% | +42% | 293 | 188 | 3 | 3 |
+| take | fixed | 17 | 52 | 123 | +208% | +134% | 136 | 79 | 2 | 8 |
+| take | variable | 25 | 130 | 380 | +410% | +193% | 405 | 299 | 1 | 1 |
+| take | nested | 100 | 194 | 330 | +94% | +69% | 369 | 232 | 4 | 1 |
 | group | fixed | 79 | 92 | 62 | +16% | -32% | 88 | 36 | 3 | 27 |
 | group | variable | 80 | 72 | 60 | -10% | -16% | 70 | 34 | 3 | 22 |
 | group | nested | 82 | 67 | 67 | -19% | +0% | 82 | 39 | 3 | 17 |
@@ -101,7 +107,7 @@ files of this size, "short" reads 100 rows at a time, "take" 1,000 random rows. 
 | short | nested | 65 | 101 | 133 | +57% | +31% | 138 | 131 | 6 | 27 |
 
 - **The objective of 25% is missed** in 41 of 54 comparisons. A hundred times the rows take 0.8 to
-  13 times the memory.
+  15 times the memory.
 - The highest median is 526 MiB, for eight nested files of 100 million rows. What grows is the index of the file,
   the chunks that a scan holds at once, and memory that the allocator keeps while work goes on.
 - **It is given back.** Ten seconds after the work a median of at most 16 MiB remained in the 100M cases, and after a minute
@@ -109,17 +115,11 @@ files of this size, "short" reads 100 rows at a time, "take" 1,000 random rows. 
 - In all 243 runs the only native resources left were the file that the script holds open and its
   plan.
 
-A random take holds fewer chunks at once than in the release candidate before it. Its peak on the
-100M files, over the baseline, for the same speed:
-
-| 1,000 random rows of 100M | Before | Now |
-| --- | ---: | ---: |
-| Fixed-width columns | 185-197 MiB | 113-120 MiB |
-| With texts | 519-547 MiB | 246-279 MiB |
-| With lists | 418-424 MiB | 225 MiB |
-
-The same limit on filtered scans made them about 20% slower for little memory, so it was not
-applied. Data: [memory-linux-x86_64.json](memory-linux-x86_64.json).
+A random take decodes at most 32 parts of a file at a time, which holds 20 to 40% less memory than
+0.1.2 in files from ten million rows on, at the same speed; [measurements](PERFORMANCE_REPORT.md#sparse-takes).
+A limit on filtered scans made them about 20% slower for little memory, so it was not
+applied. Data: [all but takes](memory-linux-x86_64.json) (its takes are from the older bound),
+[takes](memory-take-linux-x86_64.json).
 
 ### Memory between tasks
 

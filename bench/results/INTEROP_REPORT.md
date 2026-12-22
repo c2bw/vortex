@@ -1,7 +1,7 @@
 # Exchange with other programs
 
-State: **PASS** on Linux x86-64. Measured at `1cae503` and again at `ef98616` (library SHA-256
-`09daeae2d686…`), on 2026-12-22.
+State: **PASS** on Linux x86-64. Measured at `1cae503`, and again with the source of the final library, `46ed89a`,
+on 2026-12-22.
 
 Other programs: `vortex-data` 0.97.0 (Python), PyArrow 26.0.1, DuckDB 2.0.1 with its own `vortex`
 extension (`89091fc7df`), which is a separate build of Vortex.
