@@ -159,7 +159,8 @@ defmodule Vortex.S3DeleteTest do
 
   test "an empty key, a closed client and the :http backend send nothing", %{client: client} do
     for key <- ["", "/", "a/", "/a", "a//b", "..", "a/../b", "a\n"] do
-      assert {:error, %Error{code: :io}} = Storage.delete(client, key)
+      assert {:error, %Error{code: :io} = error} = Storage.delete(client, key)
+      assert error.message =~ "a key needs"
     end
 
     assert {:ok, %{requests: 0}} = Storage.stats(client)

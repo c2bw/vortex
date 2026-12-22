@@ -1,3 +1,4 @@
+duckdb==2.0.1
 protobuf==6.33.6
 pyarrow==26.0.1
 substrait==0.28.0

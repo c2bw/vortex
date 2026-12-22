@@ -21,6 +21,7 @@ defmodule VortexS3Live do
         {time, result} = :timer.tc(fn -> attempt(check, context) end)
         {status, note} = result
         IO.puts("#{status} #{name} (#{div(time, 1000)} ms) #{note}")
+        File.write!(env("RESULTS"), Enum.join([String.trim(status), name, note], "\t") <> "\n", [:append])
         status
       end
 
@@ -40,6 +41,11 @@ defmodule VortexS3Live do
       {"deadlines during an upload", &deadlines/1},
       {"killed writer", &killed/1},
       {"partitioned dataset", &dataset/1},
+      {"concurrent dataset queries", &dataset_queries/1},
+      {"keys are used exactly as given", &keys/1},
+      {"files of another program", &foreign/1},
+      {"listing more than 1,000 files", &pages/1},
+      {"replaced credentials", &credentials/1},
       {"deleting one file", &delete/1},
       {"replaced file is noticed", &replaced/1},
       {"missing file and bucket", &missing/1},
@@ -173,6 +179,130 @@ defmodule VortexS3Live do
     equal!(dataset |> Vortex.filter(Vortex.expr(k == 3)) |> Vortex.count!(), 600)
     groups = dataset |> Vortex.group_by!(:k, total: {:sum, :id}) |> Array.to_columns!()
     equal!(Enum.sum(groups["total"]), 4_501_500)
+  end
+
+  defp dataset_queries(context) do
+    dataset = Dataset.open!(object(context, "dataset/"), concurrency: 4)
+
+    1..12
+    |> Enum.map(fn n ->
+      Task.async(fn ->
+        k = rem(n, 5)
+        rows = Vortex.filter(dataset, Vortex.expr(k == ^k))
+        equal!(Vortex.count!(rows), 600)
+        best = dataset |> Vortex.top!(3, desc: :id) |> Array.to_columns!()
+        equal!(best["id"], [3_000, 2_999, 2_998])
+      end)
+    end)
+    |> Task.await_many(60_000)
+  end
+
+  # Composed and decomposed letters are different keys, although they look the same. A backslash
+  # is left to the tests with the emulator, since some servers store it as a slash.
+  @names [
+    "a b.vortex",
+    "100%.vortex",
+    "100%25.vortex",
+    "a%2Fb.vortex",
+    "a+b.vortex",
+    "é.vortex",
+    "e\u0301.vortex",
+    "日本/🎉 👩‍👩‍👧.vortex",
+    "k=a:b/x;y,z.vortex",
+    "!#$&'()*?@[]{}|^`~\"<>.vortex",
+    "deep/er/and/deep/er.vortex"
+  ]
+
+  defp keys(%{client: client} = context) do
+    folder = context.prefix <> "keys/"
+    # A key has at most 1,024 bytes. Servers that store files allow 255 in one part of it.
+    long = String.duplicate(String.duplicate("n", 199) <> "/", 5)
+    long = binary_part(long, 0, 1_024 - byte_size(folder) - 10) <> "nnn.vortex"
+    names = [long | @names]
+
+    for {name, id} <- Enum.with_index(names) do
+      key = folder <> name
+      Vortex.write!(Storage.object(client, key), id: [id])
+      equal!(for(%{key: found} <- Storage.list!(client, key), do: found), [key])
+    end
+
+    listed = for %{key: key} <- Storage.list!(client, folder), do: key
+    equal!(listed, names |> Enum.map(&(folder <> &1)) |> Enum.sort())
+
+    for {name, id} <- Enum.with_index(names) do
+      equal!(stored(context, "keys/" <> name), [id])
+      :ok = Storage.delete(client, folder <> name)
+      equal!(code(Vortex.open(object(context, "keys/" <> name))), :not_found)
+    end
+
+    equal!(Storage.list!(client, folder), [])
+  end
+
+  # `s3_live.py` wrote these with boto3. Two have an empty part, which only listing supports.
+  defp foreign(%{client: client} = context) do
+    folder = context.prefix <> "foreign/"
+    given = env("FOREIGN") |> File.read!() |> String.split("\n")
+    equal!(for(%{key: key} <- Storage.list!(client, folder), do: key), Enum.sort(given))
+
+    for key <- given do
+      case Vortex.open(Storage.object(client, key)) do
+        {:ok, file} -> equal!(Vortex.row_count(file), 4)
+        {:error, error} -> equal!({error.code, String.contains?(key, "//") or key =~ ~r"/$"}, {:io, true})
+      end
+    end
+
+    # A name that differs only in its encoding is another key.
+    equal!(code(Vortex.open(Storage.object(client, folder <> "old 100%.vortex"))), :not_found)
+    "#{length(given)} files"
+  end
+
+  @many 1_050
+
+  defp pages(%{client: client} = context) do
+    folder = context.prefix <> "many/"
+    table = Array.from_columns!(id: [1])
+
+    1..@many
+    |> Task.async_stream(
+      fn n ->
+        key = folder <> String.pad_leading("#{n}", 5, "0") <> ".vortex"
+        {:ok, _} = Storage.write(client, key, table, timeout: 60_000)
+      end,
+      max_concurrency: 24,
+      timeout: 120_000
+    )
+    |> Stream.run()
+
+    listed = Storage.list!(client, folder, timeout: 60_000)
+    equal!(length(listed), @many)
+    equal!(listed, Enum.sort_by(listed, & &1.key))
+    {:error, %Error{code: :resource_limit}} = Storage.list(client, folder, max_objects: 1_000)
+    equal!(Dataset.open!(object(context, "many/000"), concurrency: 16) |> Vortex.count!(), 99)
+
+    listed
+    |> Task.async_stream(&(:ok = Storage.delete(client, &1.key, timeout: 60_000)), max_concurrency: 24, timeout: 120_000)
+    |> Stream.run()
+
+    equal!(Storage.list!(client, folder), [])
+  end
+
+  # An open file goes on with the new credentials.
+  defp credentials(context) do
+    good = {System.fetch_env!("AWS_ACCESS_KEY_ID"), System.fetch_env!("AWS_SECRET_ACCESS_KEY")}
+    good = if token = System.get_env("AWS_SESSION_TOKEN"), do: Tuple.insert_at(good, 2, token), else: good
+    client = client(credentials: good, cache_bytes: 0)
+    file = Vortex.open!(Storage.object(client, context.prefix <> "small.vortex"))
+
+    refused =
+      if env("ANY_SECRET") != "true" do
+        :ok = Storage.update_credentials(client, {elem(good, 0), "wrong"})
+        equal!(code(Vortex.collect(file)), :permission_denied)
+      end
+
+    :ok = Storage.update_credentials(client, good)
+    equal!(Vortex.count!(file), 1_000)
+    equal!(Vortex.collect!(file) |> Array.length(), 1_000)
+    if is_nil(refused), do: "the server accepts any secret, so none was refused"
   end
 
   defp delete(%{client: client} = context) do

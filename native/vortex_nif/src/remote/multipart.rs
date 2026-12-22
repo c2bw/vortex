@@ -13,7 +13,7 @@ use object_store::{
     Attribute, Attributes, GetOptions, MultipartId, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions,
 };
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::{Reader, events::Event};
 use reqwest::{Client, StatusCode, Url};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
@@ -231,15 +231,7 @@ impl S3 {
                 reqwest::header::HeaderValue::from_static("*"),
             );
         }
-        let credentials = self
-            .client
-            .credentials()
-            .get_credential()
-            .await
-            .map_err(|_| Failure::Permission)?;
-        AwsAuthorizer::new(&credentials, "s3", &self.region)
-            .try_authorize(&mut request, None)
-            .map_err(|_| Failure::InvalidResponse)?;
+        self.authorize(&mut request).await?;
 
         publishing.store(true, Ordering::Release);
         self.requests.fetch_add(1, Ordering::Relaxed);
@@ -802,6 +794,8 @@ fn storage_delete(
 
 /// The most objects that one listing returns, about 2,000 requests.
 const MAX_LISTED: usize = 2_000_000;
+/// A page has up to 1,000 keys of up to 1 KiB, which take three times that when encoded.
+const MAX_PAGE: usize = 16 * 1024 * 1024;
 
 /// Lists the keys that start with `prefix` and their sizes, in key order.
 #[rustler::nif]
@@ -813,46 +807,138 @@ fn storage_list(
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
+    let remote = storage.get()?;
     let client = s3(&storage)?;
-    let folder = prefix.trim_end_matches('/');
-    if !folder.is_empty() {
-        check_key(folder)?;
-    }
-    // The store lists whole path segments, so the last one is matched here.
-    let parent = folder.rsplit_once('/').map(|(parent, _)| parent);
-    let within = if prefix.ends_with('/') {
-        Some(folder)
-    } else {
-        parent
-    };
-    let within = within
-        .filter(|path| !path.is_empty())
-        .map(object_path)
-        .transpose()
-        .map_err(Failure::code)?;
     let max_objects = max_objects.min(MAX_LISTED);
     request::submit(env, owner, timeout, async move {
-        client.requests.fetch_add(1, Ordering::Relaxed);
-        let mut objects = client.client.list(within.as_ref());
         let mut listed = Vec::new();
-        while let Some(object) = objects.next().await {
-            let object = object.map_err(|error| store_error(&error, false).code())?;
-            let key = object.location.to_string();
-            if key.starts_with(&prefix) {
+        let mut next = None;
+        loop {
+            let page = remote
+                .retry(|| client.list_page(&prefix, next.as_deref()))
+                .await
+                .map_err(Failure::code)?;
+            let encoded = page.encoding.as_deref() == Some("url");
+            for object in page.contents {
+                let key = if encoded {
+                    form_decoded(&object.key).ok_or(atoms::io())?
+                } else {
+                    object.key
+                };
+                // A server that ignored the prefix would make others' objects look like matches.
+                if !key.starts_with(&prefix) {
+                    return Err(atoms::io());
+                }
                 if listed.len() == max_objects {
                     return Err(atoms::resource_limit());
                 }
                 listed.push((key, object.size));
             }
+            if !page.truncated {
+                break;
+            }
+            // Without another token this would never end.
+            if page.next.is_none() || page.next == next {
+                return Err(atoms::io());
+            }
+            next = page.next;
         }
         listed.sort_unstable();
         Ok(listed)
     })
 }
 
+#[derive(Deserialize)]
+struct Page {
+    #[serde(rename = "Contents", default)]
+    contents: Vec<Listed>,
+    #[serde(rename = "EncodingType")]
+    encoding: Option<String>,
+    #[serde(rename = "IsTruncated", default)]
+    truncated: bool,
+    #[serde(rename = "NextContinuationToken")]
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "Size")]
+    size: u64,
+}
+
+/// A key as servers encode it for `encoding-type=url`, where `+` is a space.
+fn form_decoded(key: &str) -> Option<String> {
+    let key = key.replace('+', " ");
+    let decoded = percent_decode_str(&key).decode_utf8().ok()?;
+    Some(decoded.into_owned())
+}
+
+impl S3 {
+    /// One page of a listing. `object_store` could do it, but it fails when any key in the page
+    /// has an empty segment, as `a//b` does, and drops the last `/` of others. Such keys are
+    /// valid, and other programs create them.
+    async fn list_page(&self, prefix: &str, token: Option<&str>) -> Result<Page, Failure> {
+        let mut uri = format!(
+            "{}/{}?encoding-type=url&list-type=2&prefix={}",
+            self.endpoint.as_str().trim_end_matches('/'),
+            utf8_percent_encode(&self.bucket, QUERY_ENCODING),
+            utf8_percent_encode(prefix, QUERY_ENCODING),
+        );
+        if let Some(token) = token {
+            uri.push_str("&continuation-token=");
+            uri.extend(utf8_percent_encode(token, QUERY_ENCODING));
+        }
+        let mut request = HttpRequest::new(Vec::new().into());
+        *request.uri_mut() = uri.parse().map_err(|_| Failure::InvalidResponse)?;
+        self.authorize(&mut request).await?;
+
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|_| Failure::Temporary)?;
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut chunks = response.into_body().bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| Failure::Temporary)?;
+            if body.len().saturating_add(chunk.len()) > MAX_PAGE {
+                return Err(Failure::InvalidResponse);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        match status {
+            StatusCode::OK => {
+                quick_xml::de::from_reader(body.as_slice()).map_err(|_| Failure::InvalidResponse)
+            }
+            StatusCode::NOT_FOUND => Err(Failure::NotFound),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Failure::Permission),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Err(Failure::Temporary),
+            status if status.is_server_error() => Err(Failure::Temporary),
+            _ if super::is_auth_error(&String::from_utf8_lossy(&body)) => Err(Failure::Permission),
+            _ => Err(Failure::InvalidResponse),
+        }
+    }
+
+    async fn authorize(&self, request: &mut HttpRequest) -> Result<(), Failure> {
+        let credentials = self
+            .client
+            .credentials()
+            .get_credential()
+            .await
+            .map_err(|_| Failure::Permission)?;
+        AwsAuthorizer::new(&credentials, "s3", &self.region)
+            .try_authorize(request, None)
+            .map_err(|_| Failure::InvalidResponse)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Failure, completion_body, deleted};
+    use super::{Failure, Page, completion_body, deleted, form_decoded};
 
     #[test]
     fn only_a_missing_key_counts_as_deleted() {
@@ -867,6 +953,30 @@ mod tests {
         for body in ["<Error><Code>NoSuchBucket</Code></Error>", "", "not here"] {
             assert_eq!(deleted(&not_found(body)), Err(Failure::NotFound));
         }
+    }
+
+    #[test]
+    fn listed_keys_are_exact() {
+        let page: Page = quick_xml::de::from_str(
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <Contents><Key>a&amp;b//c/</Key><LastModified>x</LastModified><Size>0</Size></Contents>\
+             <Contents><Key> d </Key><Size>12</Size></Contents>\
+             <EncodingType>url</EncodingType><NextContinuationToken>t+/=</NextContinuationToken>\
+             </ListBucketResult>",
+        )
+        .unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.next.as_deref(), Some("t+/="));
+        assert_eq!(page.contents[0].key, "a&b//c/");
+        assert_eq!((page.contents.len(), page.contents[1].size), (2, 12));
+        let empty: Page = quick_xml::de::from_str("<ListBucketResult></ListBucketResult>").unwrap();
+        assert!(empty.contents.is_empty() && !empty.truncated && empty.next.is_none());
+
+        assert_eq!(
+            form_decoded("a+b%2Bc%2525/%C3%A9%0A").as_deref(),
+            Some("a b+c%25/é\n")
+        );
+        assert_eq!(form_decoded("%FF"), None);
     }
 
     #[test]

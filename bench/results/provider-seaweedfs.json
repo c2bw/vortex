@@ -1,0 +1,118 @@
+{
+  "status": "pass",
+  "provider": "SeaweedFS 4.59",
+  "generated_at": "2026-12-22T13:41:02.470896+00:00",
+  "source_sha": "0ee4c64ec1651c1d03b997d73f0ed9150b1712cb",
+  "library_sha256": "5437c8a4595b4e393af175793e00257f08f82bed7093c57e9a39965b1bf5d6b4",
+  "server": {
+    "server": "SeaweedFS 30GB 4.59",
+    "etag": "strong",
+    "versions": false,
+    "create_only_conflict": "412 PreconditionFailed",
+    "encodes_listed_keys": true,
+    "keeps_repeated_slashes": false
+  },
+  "clean": true,
+  "checks": [
+    {
+      "state": "ok",
+      "name": "small write, read and names",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "existing files are kept unless overwritten",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "existing files are kept, in parts",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "one of 8 writers wins",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "one of 4 writers wins, in parts",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "large upload in parts",
+      "note": "16 MB, 8 MB/s"
+    },
+    {
+      "state": "ok",
+      "name": "whole read",
+      "note": "16 MB, 224 MB/s"
+    },
+    {
+      "state": "ok",
+      "name": "filter, take, stream and parallel queries",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "deadlines during an upload",
+      "note": "%{timeout: 10}"
+    },
+    {
+      "state": "ok",
+      "name": "killed writer",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "partitioned dataset",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "concurrent dataset queries",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "keys are used exactly as given",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "files of another program",
+      "note": "6 files"
+    },
+    {
+      "state": "ok",
+      "name": "listing more than 1,000 files",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "replaced credentials",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "deleting one file",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "replaced file is noticed",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "missing file and bucket",
+      "note": ""
+    },
+    {
+      "state": "ok",
+      "name": "wrong secret key",
+      "note": ""
+    }
+  ]
+}

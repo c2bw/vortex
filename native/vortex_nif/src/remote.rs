@@ -428,7 +428,7 @@ fn check_key(key: &str) -> Result<(), Atom> {
         || key.chars().any(char::is_control)
         || key.split('/').any(|part| matches!(part, "" | "." | ".."))
     {
-        return Err(atoms::io());
+        return Err(atoms::invalid_key());
     }
     Ok(())
 }

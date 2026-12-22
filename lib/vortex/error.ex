@@ -146,6 +146,11 @@ defmodule Vortex.Error do
     {:error, new(:internal, operation)}
   end
 
+  def translate({:error, :invalid_key}, operation) do
+    hint = ~s(a key needs 1 to 4096 bytes, and no control character or empty, "." or ".." part)
+    {:error, new(:io, operation, %{hint: hint})}
+  end
+
   def translate({:error, code}, operation) when is_atom(code), do: {:error, new(code, operation)}
   def translate(result, _operation), do: result
 

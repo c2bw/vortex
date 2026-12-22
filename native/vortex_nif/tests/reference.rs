@@ -1,10 +1,53 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::file::WriteOptionsSessionExt;
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::io::session::RuntimeSessionExt;
+use vortex::session::VortexSession;
 use vortex_nif::engine;
+
+/// Files of the released Elixir versions, read with the crate alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elixir_to_rust() {
+    let releases = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/release");
+    let session = VortexSession::default().with_tokio();
+    let mut read = 0;
+    for release in std::fs::read_dir(releases).unwrap() {
+        for compression in ["none", "default", "compact"] {
+            let path = release
+                .as_ref()
+                .unwrap()
+                .path()
+                .join(format!("numbers-{compression}.vortex"));
+            let file = session.open_options().open_path(&path).await.unwrap();
+            let rows = file
+                .scan()
+                .unwrap()
+                .into_array_stream()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 300);
+            let mut ctx = session.create_execution_ctx();
+            for (field, row, value) in [(0, 0, 1), (0, 299, 300), (1, 250, 51)] {
+                let row = rows.execute_scalar(row, &mut ctx).unwrap();
+                let cell = row.as_struct().field_by_idx(field).unwrap();
+                let cell = cell.as_primitive();
+                let found = match field {
+                    0 => cell.typed_value::<i64>().unwrap(),
+                    _ => i64::from(cell.typed_value::<u8>().unwrap()),
+                };
+                assert_eq!(found, value, "{}", path.display());
+            }
+            read += 1;
+        }
+    }
+    assert!(read >= 9);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_to_rust_and_back() {

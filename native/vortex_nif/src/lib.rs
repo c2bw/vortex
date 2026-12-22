@@ -52,7 +52,7 @@ mod atoms {
         add, subtract, multiply, divide, float_divide, invalid_expression, arithmetic,
         compress, canonicalize, compact, min, max, sum, count, null_count, mean, first, last, count_distinct, key, aggregate, quantile, variance, stddev, exact, inexact, unknown,
         id, encoding, dtype, length, estimated_bytes, children, truncated, shared,
-        commit_unknown, source_changed, not_owner, closed, not_found, permission_denied, unsupported_operation, already_exists,
+        invalid_key, commit_unknown, source_changed, not_owner, closed, not_found, permission_denied, unsupported_operation, already_exists,
         vortex_reply, vortex_read_started, vortex_barrier, first_poll, delivery, teardown, publication,
         open, working, publishing, durability_unknown, aborted, committed,
         append, footer, close, file_sync, publish, dir_sync, stage_full, task_panic, executor_unavailable, slow_batch, slow_merge, slow_finish, slow_sort, default, none,

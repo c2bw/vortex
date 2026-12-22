@@ -34,10 +34,14 @@ jobs:
           VORTEX_R2_TEST_PREFIX: ${{ secrets.VORTEX_R2_TEST_PREFIX }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        run: python scripts/r2_smoke.py --live --output qualification/provider-r2.json
+        run: |
+          python scripts/r2_smoke.py --live --output qualification/provider-r2.json
+          export VORTEX_S3_ENDPOINT="https://$VORTEX_R2_ACCOUNT.r2.cloudflarestorage.com"
+          export VORTEX_S3_BUCKET="$VORTEX_R2_BUCKET" VORTEX_S3_REGION=auto
+          MIX_ENV=test python scripts/s3_live.py --provider r2 --output qualification/provider-r2-live.json
       - uses: actions/upload-artifact@v4
         if: always() && github.event.repository.private
         with:
           name: provider-r2
-          path: qualification/provider-r2.json
+          path: qualification/provider-r2*.json
           retention-days: 30

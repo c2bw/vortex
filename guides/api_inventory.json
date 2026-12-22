@@ -2766,7 +2766,7 @@
     "specs": [
       "list(t(), String.t(), keyword()) ::\n  {:ok, [%{key: String.t(), bytes: non_neg_integer()}]} | {:error, Vortex.Error.t()}"
     ],
-    "documentation": "Lists the objects whose keys start with a prefix, in key order, with their sizes in bytes.\n\n    Vortex.Storage.list(client, \"events/2026/\")\n    #=> {:ok, [%{key: \"events/2026/a.vortex\", bytes: 1_024}]}\n\nAn empty prefix lists the whole bucket. More than `:max_objects` (100,000) give\n`:resource_limit`, and a missing bucket gives `:not_found`. Also takes `:timeout`. Only the `:s3` backend can list. To query the files,\ngive `object(client, prefix)` to `Vortex.Dataset.open/2`.\n",
+    "documentation": "Lists the objects whose keys start with a prefix, in key order, with their sizes in bytes.\n\n    Vortex.Storage.list(client, \"events/2026/\")\n    #=> {:ok, [%{key: \"events/2026/a.vortex\", bytes: 1_024}]}\n\nAn empty prefix lists the whole bucket. More than `:max_objects` (100,000) give\n`:resource_limit`, and a missing bucket gives `:not_found`. Also takes `:timeout`. Only the\n`:s3` backend can list. To query the files, give `object(client, prefix)` to\n`Vortex.Dataset.open/2`.\n\nKeys are returned exactly as the server has them. Some keys that other programs create can be\nlisted but not used here, since they have an empty, `.` or `..` part between slashes, such as\n`a//b.vortex`, or a control character. Opening, writing or deleting those gives `:io`, with\nthe reason in the message.\n",
     "signatures": [
       "list(client, prefix \\\\ \"\", opts \\\\ [])"
     ]

@@ -153,8 +153,14 @@ defmodule Vortex.Storage do
       #=> {:ok, [%{key: "events/2026/a.vortex", bytes: 1_024}]}
 
   An empty prefix lists the whole bucket. More than `:max_objects` (100,000) give
-  `:resource_limit`, and a missing bucket gives `:not_found`. Also takes `:timeout`. Only the `:s3` backend can list. To query the files,
-  give `object(client, prefix)` to `Vortex.Dataset.open/2`.
+  `:resource_limit`, and a missing bucket gives `:not_found`. Also takes `:timeout`. Only the
+  `:s3` backend can list. To query the files, give `object(client, prefix)` to
+  `Vortex.Dataset.open/2`.
+
+  Keys are returned exactly as the server has them. Some keys that other programs create can be
+  listed but not used here, since they have an empty, `.` or `..` part between slashes, such as
+  `a//b.vortex`, or a control character. Opening, writing or deleting those gives `:io`, with
+  the reason in the message.
   """
   @spec list(t(), String.t(), keyword()) ::
           {:ok, [%{key: String.t(), bytes: non_neg_integer()}]} | {:error, Error.t()}

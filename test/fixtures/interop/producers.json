@@ -1,0 +1,14 @@
+{
+  "python.vortex": {
+    "producer": "vortex-data 0.97.0, edition core2026.08.3",
+    "sha256": "e247b71c27b5a2ab532df7a9b58d582f8feffb6df292d5f1e68b8cc194e62241"
+  },
+  "pyarrow.arrows": {
+    "producer": "pyarrow 26.0.1, Arrow IPC stream with zstd",
+    "sha256": "a33b1266cad2d200a16d14fd7560d96dbc921e1bfabd1aa915f21a3cc584c032"
+  },
+  "duckdb.vortex": {
+    "producer": "duckdb 2.0.1, vortex extension 89091fc7df",
+    "sha256": "29efa61f1f2cfd959a6e022e1d30f90f25797bf78582b2bdc56ef0d7477e11f3"
+  }
+}
