@@ -22,15 +22,20 @@ most 64 KiB that no reader has asked for. One client sends up to 32 range reques
 
 The native library uses its own allocator, mimalloc, for the buffers it reads and decodes. The
 BEAM's allocators and settings do not affect them, and `:erlang.memory/0` does not count them.
-Freed buffers are kept for about a second so that the next request can reuse them, and mostly
-return to the OS within some seconds after the last release. Threads that did a lot of small
-work keep part of their free memory for later, which can add up to a few hundred megabytes on
-a machine with many cores. It is reused, and in soak tests it did not follow the number of
-requests. A 40-minute run left open a slow rise of at most about 35 MB per hour.
+What to expect of freed memory:
 
-Two environment variables, set before the VM starts, trade speed for less memory. In a mixed
-load, `MIMALLOC_PURGE_DELAY=10` (milliseconds) and `MIMALLOC_ALLOW_THP=0` each left about a
-quarter less, while sorting took about 20% longer.
+- It is kept for about a second, so that the next request can reuse it.
+- Free blocks go back to the OS within about two seconds after the last release, and at least as
+  often while work goes on. Memory that the threads of the library keep for later follows after
+  about five seconds without work.
+- A call that works for more than a millisecond on a dirty scheduler leaves nothing behind there.
+  Shorter calls can leave some small pages on each scheduler that ran one.
+- Memory in use elsewhere is not moved. A page goes back when its last block is free, so a few
+  small results that live long can hold some of the pages they were made in.
+
+Two environment variables, set before the VM starts, trade speed for less memory:
+`MIMALLOC_PURGE_DELAY=10` keeps free memory for 10 ms only, and `MIMALLOC_ALLOW_THP=0` turns off
+huge pages, for the whole VM. Measure both with your own load.
 
 A native result stays in memory until the process that holds it is garbage-collected. A
 process that keeps only small handles rarely collects by itself, so call

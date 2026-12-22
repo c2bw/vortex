@@ -1,7 +1,8 @@
 # MIX_ENV=prod VORTEX_SOAK_SECONDS=1800 mix run scripts/soak.exs [output_json]
 #
-# A run passes from 30 minutes on, with samples every 10 s, all operations, no failure and no
-# sustained growth of memory.
+# A run passes from an hour on, with samples every 10 s, all operations, no failure and no
+# sustained growth of memory. Every five minutes all workers rest for 30 s, which shows what the
+# process keeps when it has nothing to do.
 Code.require_file("qualification.exs", __DIR__)
 
 defmodule VortexSoak do
@@ -14,13 +15,16 @@ defmodule VortexSoak do
   @rows 50_000
   @timeout 5_000
   @all ~w(read halt take write corrupt abort retained killed)a ++
-         ~w(top group dataset dataset_halt dataset_killed rows deadline)a
+         ~w(top group dataset dataset_halt dataset_killed rows deadline)a ++
+         ~w(prepared arrow buffer compress sort partitions cancelled)a
   # VORTEX_SOAK_OPERATIONS=top,group runs only those, to find the cause of a finding.
   @operations (case System.get_env("VORTEX_SOAK_OPERATIONS") do
                  nil -> @all
                  names -> Enum.filter(@all, &(Atom.to_string(&1) in String.split(names, ",")))
                end)
   @outcomes @operations ++ [:busy, :mismatch, :stale_reply]
+  @cycle_ms 300_000
+  @rest_ms 30_000
   @resources ~w(active_jobs files arrays plans cursors writers jobs stages pending_cleanup prefetch_workers)a
 
   def run(dir, seconds, interval, seed, output) do
@@ -34,6 +38,8 @@ defmodule VortexSoak do
     File.write!(journal, Jason.encode!(%{provenance: provenance, seed: seed}) <> "\n")
 
     :erlang.garbage_collect()
+    heartbeat = start_heartbeat()
+    :persistent_term.put({__MODULE__, :heartbeat}, heartbeat)
     baseline = take_sample(0)
     started = Qualification.monotonic_ms()
     normal_ms = div(seconds * 3_000, 4)
@@ -72,9 +78,10 @@ defmodule VortexSoak do
     # Persistent tail growth is a signal for review rather than evidence of a leak.
     # Require at least 12 samples per phase for this comparison.
     trends = Enum.filter([normal, constrained], & &1.sustained_rss_growth)
+    rests = Enum.filter(normal.samples ++ constrained.samples, &(&1.resting_ms >= 15_000))
 
     qualified =
-      @operations == @all and seconds >= 1_800 and interval == 10_000 and failures == [] and
+      @operations == @all and seconds >= 3_600 and interval == 10_000 and failures == [] and
         trends == []
 
     report = %{
@@ -96,6 +103,7 @@ defmodule VortexSoak do
       constrained_session: tight_metrics.session,
       baseline: baseline,
       phases: [normal, constrained],
+      resting_rss_bytes: Enum.map(rests, & &1.rss_bytes),
       after_drain: after_drain,
       settled: settled,
       failures: failures
@@ -166,7 +174,8 @@ defmodule VortexSoak do
   defp phase(name, duration, interval, seed, fixture, corrupt, dir, session, journal) do
     IO.puts("Starting #{name} phase for #{duration / 1_000}s")
     opts = [timeout: @timeout, session: session]
-    stop = :atomics.new(1, [])
+    # The first is set to stop, and the second while the workers rest.
+    stop = :atomics.new(2, [])
     counters = :atomics.new(length(@outcomes), [])
     indices = @outcomes |> Enum.with_index(1) |> Map.new()
     start = Qualification.monotonic_ms()
@@ -192,6 +201,7 @@ defmodule VortexSoak do
                 e in Error -> if e.code == :busy, do: :busy, else: :mismatch
               end
 
+            if outcome == :mismatch, do: IO.puts("mismatch in #{operation}")
             :atomics.add(counters, indices[outcome], 1)
             if outcome == :busy, do: Process.sleep(1)
 
@@ -204,13 +214,14 @@ defmodule VortexSoak do
         end)
       end
 
-    samples = collect_samples(name, start, start + duration, interval, start, journal, [])
+    samples = collect_samples(name, start, start + duration, interval, start, {journal, stop}, [])
     sampled_elapsed_ms = Qualification.monotonic_ms() - start
     :atomics.put(stop, 1, 1)
     Task.await_many(tasks, 30_000)
     outcomes = Map.new(indices, fn {operation, i} -> {operation, :atomics.get(counters, i)} end)
 
-    tail = Enum.drop(samples, div(length(samples), 3))
+    busy = Enum.filter(samples, &(&1.resting_ms == 0))
+    tail = Enum.drop(busy, div(length(busy), 3))
     slope = Qualification.rss_slope(tail)
     head_rss = tail |> Enum.take(3) |> Enum.map(& &1.rss_bytes) |> Qualification.median()
     tail_rss = tail |> Enum.take(-3) |> Enum.map(& &1.rss_bytes) |> Qualification.median()
@@ -222,28 +233,31 @@ defmodule VortexSoak do
       outcomes: outcomes,
       rss_slope_bytes_per_second: slope,
       sustained_rss_growth:
-        length(samples) >= 12 and slope > 0 and tail_rss - head_rss > 8 * 1_048_576,
+        length(busy) >= 12 and slope > 0 and tail_rss - head_rss > 8 * 1_048_576,
       samples: samples
     }
   end
 
   defp while_running(stop, operation) do
     if :atomics.get(stop, 1) == 0 do
-      operation.()
+      if :atomics.get(stop, 2) == 0, do: operation.(), else: Process.sleep(20)
       while_running(stop, operation)
     end
   end
 
-  defp collect_samples(phase, start, deadline, interval, next, journal, samples) do
+  defp collect_samples(phase, start, deadline, interval, next, {journal, stop} = to, samples) do
     Process.sleep(max(0, min(next, deadline) - Qualification.monotonic_ms()))
     now = Qualification.monotonic_ms()
-    sample = take_sample(now - start)
+    # How long the workers have rested when the sample is taken.
+    into = rem(now - start, @cycle_ms) - (@cycle_ms - @rest_ms)
+    sample = take_sample(now - start) |> Map.put(:resting_ms, max(into, 0))
+    :atomics.put(stop, 2, if(into >= 0, do: 1, else: 0))
     File.write!(journal, Jason.encode!(Map.put(sample, :phase, phase)) <> "\n", [:append])
 
     if now >= deadline and samples != [] do
       Enum.reverse([sample | samples])
     else
-      collect_samples(phase, start, deadline, interval, next + interval, journal, [
+      collect_samples(phase, start, deadline, interval, next + interval, to, [
         sample | samples
       ])
     end
@@ -257,8 +271,50 @@ defmodule VortexSoak do
 
     Map.merge(Qualification.memory(), %{
       elapsed_ms: elapsed_ms,
+      processes: length(lengths),
+      threads: threads(),
+      scheduler_lateness: lateness(),
       max_mailbox_len: Enum.max(lengths, fn -> 0 end)
     })
+  end
+
+  defp threads do
+    [_, count] = Regex.run(~r/^Threads:\s+(\d+)$/m, File.read!("/proc/self/status"))
+    String.to_integer(count)
+  end
+
+  # A process that wants to wake every 10 ms and notes by how much it was late.
+  defp start_heartbeat do
+    spawn_link(fn ->
+      Process.flag(:priority, :normal)
+      heartbeat(System.monotonic_time(:microsecond), [])
+    end)
+  end
+
+  defp heartbeat(last, late) do
+    receive do
+      {:take, from} ->
+        send(from, {:late, Enum.sort(late)})
+        heartbeat(System.monotonic_time(:microsecond), [])
+    after
+      10 ->
+        now = System.monotonic_time(:microsecond)
+        heartbeat(now, [max(now - last - 10_000, 0) | late])
+    end
+  end
+
+  # In milliseconds, since the last sample.
+  defp lateness do
+    send(:persistent_term.get({__MODULE__, :heartbeat}), {:take, self()})
+
+    receive do
+      {:late, []} ->
+        nil
+
+      {:late, late} ->
+        at = fn share -> Enum.at(late, floor((length(late) - 1) * share)) / 1_000 end
+        %{p50: at.(0.5), p95: at.(0.95), p99: at.(0.99), max: at.(1.0)}
+    end
   end
 
   defp drain(baseline, start), do: drain(baseline, start, Qualification.monotonic_ms() + 10_000)
@@ -463,6 +519,128 @@ defmodule VortexSoak do
     end)
   end
 
+  # One plan, compiled once, that three processes read.
+  defp perform(:prepared, fixture, _, _, _, opts) do
+    Vortex.with_file!(fixture, opts, fn file ->
+      plan =
+        file
+        |> Vortex.filter(Vortex.expr(status >= 500))
+        |> Vortex.select(["id"])
+        |> Vortex.prepare!()
+
+      sums =
+        1..3
+        |> Enum.map(fn _ -> Task.async(fn -> Vortex.sum(plan, :id, timeout: @timeout) end) end)
+        |> Task.await_many(30_000)
+
+      cond do
+        Enum.all?(sums, &(&1 == {:ok, 12_475_000})) -> :prepared
+        Enum.any?(sums, &match?({:error, %Error{code: :busy}}, &1)) -> :busy
+        true -> :mismatch
+      end
+    end)
+  end
+
+  defp perform(:arrow, fixture, _, _, _, opts) do
+    Vortex.with_file!(fixture, opts, fn file ->
+      range = Vortex.row_range(file, :rand.uniform(40_000) - 1, 5_000)
+      table = Vortex.collect!(range, timeout: @timeout)
+
+      copy =
+        range
+        |> Vortex.Arrow.to_ipc_stream!(
+          batch_size: 1_024,
+          compression: Enum.random([:none, :zstd])
+        )
+        |> Vortex.Arrow.from_ipc_stream!()
+
+      if Array.to_columns!(copy) == Array.to_columns!(table), do: :arrow, else: :mismatch
+    end)
+  end
+
+  # Binaries that share native memory, some of which outlive their arrays.
+  defp perform(:buffer, _, _, _, _, _) do
+    count = :rand.uniform(50_000)
+    data = :rand.bytes(count * 8)
+    array = Array.from_buffer!(data, :u64)
+    {:ok, shared} = Vortex.ArrowView.values(array, count * 8)
+    {copy, nil} = Array.to_buffer!(array)
+    part = binary_part(shared, div(count, 2) * 8, 8)
+    Process.put(:kept, part)
+    if shared == data and copy == data, do: :buffer, else: :mismatch
+  end
+
+  defp perform(:compress, _, _, _, _, opts) do
+    ids = Enum.to_list(1..20_000)
+    texts = Enum.map(ids, &"text #{rem(&1 * 7, 1_000)}")
+    table = Array.from_columns!(id: ids, text: texts)
+    preset = Enum.random([:default, :compact, :none])
+
+    case Array.to_binary(table, compression: preset, timeout: @timeout) do
+      {:ok, bytes} ->
+        columns =
+          Vortex.with_file!({:binary, bytes}, opts, &Array.to_columns!(Vortex.collect!(&1)))
+
+        if columns == %{"id" => ids, "text" => texts}, do: :compress, else: :mismatch
+
+      {:error, %Error{code: :busy}} ->
+        :busy
+    end
+  end
+
+  defp perform(:sort, fixture, _, _, _, opts) do
+    Vortex.with_file!(fixture, opts, fn file ->
+      sorted = file |> Vortex.collect!(timeout: @timeout) |> Array.sort!([:status, desc: :id])
+      ids = Array.child!(sorted, "id")
+
+      if Array.at!(ids, 0) == 49_999 and Array.at!(ids, 49_999) == 0, do: :sort, else: :mismatch
+    end)
+  end
+
+  # Writes a folder for each value, finds the files again and reads some of them.
+  defp perform(:partitions, _, _, path, _, opts) do
+    folder = path <> ".parts"
+    ids = Enum.to_list(1..3_000)
+
+    try do
+      table = Array.from_columns!(id: ids, part: Enum.map(ids, &rem(&1, 5)))
+
+      :ok =
+        Vortex.write!(folder, table,
+          partition_by: :part,
+          durability: :none,
+          session: opts[:session]
+        )
+
+      dataset = Dataset.open!(folder, opts)
+      count = dataset |> Vortex.filter(Vortex.expr(part >= 3)) |> Vortex.count!(timeout: @timeout)
+
+      if length(Dataset.sources(dataset)) == 5 and count == 1_200,
+        do: :partitions,
+        else: :mismatch
+    after
+      File.rm_rf!(folder)
+    end
+  end
+
+  # Cancels a cursor while its read-ahead is at work.
+  defp perform(:cancelled, fixture, _, _, _, opts) do
+    Vortex.with_file!(fixture, opts, fn file ->
+      {:ok, cursor} = Vortex.Scan.cursor(Vortex.scan(file), batch_size: 1_000, prefetch: 2)
+
+      for _ <- 1..:rand.uniform(3),
+          do: {:ok, _} = Vortex.Cursor.next(cursor, timeout: @timeout) |> busy_or()
+
+      :ok = Vortex.Cursor.cancel(cursor)
+
+      case Vortex.Cursor.next(cursor, timeout: @timeout) do
+        {:error, %Error{code: :cancelled}} -> :cancelled
+        {:error, %Error{code: :busy}} -> :busy
+        _ -> :mismatch
+      end
+    end)
+  end
+
   defp perform(:killed, fixture, _, _, _, opts) do
     kill(:killed, fn stop ->
       Vortex.with_file!(fixture, opts, fn file ->
@@ -473,6 +651,9 @@ defmodule VortexSoak do
       end)
     end)
   end
+
+  defp busy_or({:error, %Error{code: :busy} = error}), do: raise(error)
+  defp busy_or(result), do: result
 
   defp failed_rows(fixture, opts) do
     dataset_folder(fixture)

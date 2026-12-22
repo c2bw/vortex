@@ -19,7 +19,11 @@ const FINISHED: u8 = 2;
 /// Runs a computation on data that may be damaged. A panic in a decoder becomes an error, as it
 /// does for jobs.
 pub fn caught<T>(work: impl FnOnce() -> Result<T, Atom>) -> Result<T, Atom> {
-    std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(atoms::internal()))
+    let started = Instant::now();
+    let result =
+        std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(atoms::internal()));
+    crate::allocator::leave_thread(started);
+    result
 }
 
 /// `caught` for functions whose result or error needs an encoder of its own.
@@ -32,8 +36,11 @@ pub fn guarded<'a, T: Encoder, E: Encoder>(
 
 /// `caught` for functions that build their own reply.
 pub fn guarded_term<'a>(env: Env<'a>, work: impl FnOnce() -> Term<'a>) -> Term<'a> {
-    std::panic::catch_unwind(AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err::<Atom, Atom>(atoms::internal()).encode(env))
+    let started = Instant::now();
+    let term = std::panic::catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err::<Atom, Atom>(atoms::internal()).encode(env));
+    crate::allocator::leave_thread(started);
+    term
 }
 
 /// Where recent panics happened, until Elixir reports them as telemetry.
@@ -280,7 +287,7 @@ pub fn load(_env: Env, info: rustler::Term) -> bool {
         let _entered = runtime.enter();
         engine::session()
     };
-    runtime.spawn(crate::allocator::release_when_idle());
+    runtime.spawn(crate::allocator::release_when_idle(workers));
 
     EXECUTOR
         .set(Executor {

@@ -11,6 +11,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Fixed**: the sum of an integer or decimal column that fits its type no longer gives `:overflow` because a part of it does not, as in `[max, 1, -5]`.
 - **Fixed**: the sum of a decimal column over a dataset could exceed 76 digits, which gives `:overflow` in one file. It now does so for both.
 - **Fixed**: `:count_distinct`, and `:min`, `:max`, `:first` and `:last` of text, counted values that they no longer held, and could give `:resource_limit` far below the limit.
+- **Fixed**: native memory goes back to the OS when there is no work. Before, the release did nothing in most cases, and the threads of the BEAM and of the library kept free memory for good. After sorting on 12 processes, 482 MB stayed; now 22 MB do. `Vortex.Array.to_columns/2` takes about 5% longer for it.
 - **Improved**: sums and means of floats in `Vortex.aggregate/3` and `Vortex.group_by/4` are corrected for rounding, so how files divide the rows hardly changes them.
 
 ## 0.1.2 (2026-12-22)
