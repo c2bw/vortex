@@ -117,14 +117,14 @@ Medians from one Linux machine; measure your own workload.
 
 | Operation | Plain Rust | This library |
 | --- | --- | --- |
-| Read 10M rows | 23.2 ms | 23.0 ms |
-| Read the 1% of 10M rows that match a filter | 6.9 ms | 9.2 ms |
-| Write 1M rows of six columns | 82 ms | 87 ms |
-| Count 1M rows by a column with 1,000 values | | 9 ms |
+| Read 10M rows | 28-33 ms | 28-29 ms |
+| Read the 1% of 10M rows that match a filter | 7-8 ms | 10 ms |
+| Write 1M rows of six columns | 81 ms | 86 ms |
+| Count 1M rows by a column with 1,000 values | | 8 ms |
 
-These work on native tables. Converting to and from Elixir terms costs extra: the filtered read took 17.6 ms with its result as Elixir lists, and writing the million rows from Elixir lists 0.6 s. Filter and select before converting, and use `Vortex.Array.from_buffer/3` or Arrow for bulk input.
+These work on native tables. Converting to and from Elixir terms costs extra: the filtered read took 17 ms with its result as Elixir lists, and writing the million rows from Elixir lists 0.6 s. Filter and select before converting, and use `Vortex.Array.from_buffer/3` or Arrow for bulk input.
 
-Streaming memory is not strictly constant: it grew with file size in our [memory study](https://github.com/c2bw/vortex/blob/main/bench/results/RELIABILITY_REPORT.md), so try representative files when planning capacity.
+Memory is not constant over the size of the file. Streaming 100M rows took 29 to 80 MiB more than an idle VM, and 1M rows 10 to 44 MiB; other work took up to 0.5 GB. It goes back to the system within seconds. See the [memory study](https://github.com/c2bw/vortex/blob/main/bench/results/RELIABILITY_REPORT.md), and try your own files when planning capacity.
 
 ## Documentation
 
