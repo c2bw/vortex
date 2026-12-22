@@ -19,6 +19,8 @@ pub struct File {
     dtype: vortex::dtype::DType,
     rows: u64,
     split_bytes: OnceLock<u64>,
+    /// See `engine::LOCAL_TAKE_SPLITS`. Remote files need more requests at a time to hide latency.
+    pub take_splits: Option<usize>,
     _tracked: stats::Tracked,
 }
 
@@ -26,11 +28,16 @@ pub struct File {
 impl Resource for File {}
 
 impl File {
-    pub fn new(inner: VortexFile, reader: Arc<dyn VortexReadAt>) -> ResourceArc<Self> {
+    pub fn new(
+        inner: VortexFile,
+        reader: Arc<dyn VortexReadAt>,
+        take_splits: Option<usize>,
+    ) -> ResourceArc<Self> {
         ResourceArc::new(Self {
             dtype: inner.dtype().clone(),
             rows: inner.row_count(),
             split_bytes: OnceLock::new(),
+            take_splits,
             _tracked: stats::Tracked::new(stats::Kind::File),
             inner: Mutex::new(Some(Arc::new(inner))),
             reader: Mutex::new(Some(reader)),
@@ -114,7 +121,7 @@ fn file_open_path(
             .open(reader.clone())
             .await
             .map_err(read_error)?;
-        Ok(File::new(file, reader))
+        Ok(File::new(file, reader, Some(engine::LOCAL_TAKE_SPLITS)))
     })
 }
 
@@ -133,7 +140,11 @@ fn file_open_buffer(
         async move {
             let session = &request::executor()?.session;
             let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
-            Ok(File::new(file, Arc::new(bytes)))
+            Ok(File::new(
+                file,
+                Arc::new(bytes),
+                Some(engine::LOCAL_TAKE_SPLITS),
+            ))
         }
     })
 }

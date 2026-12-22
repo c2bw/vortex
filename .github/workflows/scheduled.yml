@@ -61,8 +61,8 @@ jobs:
               ;;
             rss)
               MIX_ENV=prod mix compile --warnings-as-errors
-              MIX_ENV=prod VORTEX_RSS_WORK_DIR="$GITHUB_WORKSPACE/qualification" \
-                mix run --no-compile scripts/rss_plateau.exs qualification/rss.json
+              MIX_ENV=prod VORTEX_STUDY_PARALLEL=1 VORTEX_STUDY_SIZES=1000000,10000000 \
+                mix run --no-compile scripts/memory_study.exs "$RUNNER_TEMP/study" qualification/rss.json
               ;;
             performance)
               MIX_ENV=prod mix compile --warnings-as-errors

@@ -418,7 +418,7 @@ fn file_open_object(
         });
         drop(opened);
         let file = VortexFile::new(footer, source, session.clone());
-        Ok(local::File::new(file, reader))
+        Ok(local::File::new(file, reader, None))
     })
 }
 

@@ -16,9 +16,10 @@ cargo clippy --manifest-path native/vortex_nif/Cargo.toml --locked --all-targets
 cargo test --manifest-path native/vortex_nif/Cargo.toml --locked
 scripts/interop.sh
 "$VORTEX_PYTHON" scripts/r2_smoke.py --offline
+mix test --only interop
 ```
 
-To check a real S3-compatible server, with a bucket and access key made for testing, build the release library and run `scripts/s3_live.py`. It takes under a minute, writes about 200 MB in a new `vortex-test-<random>/` folder and deletes only what it wrote.
+To check a real S3-compatible server, with a bucket and access key made for testing, build the release library and run `scripts/s3_live.py`. It takes a few minutes, writes up to 300 MB in about 1,200 files in a new `vortex-test-<random>/` folder and deletes only what it wrote.
 
 ```sh
 MIX_ENV=prod mix compile --force
@@ -51,8 +52,8 @@ MIX_ENV=prod mix run --no-compile bench/public.exs
 The mismatch command should exit with a parity error. Use `--rows 10000000` for the larger timing profile and retain the complete raw JSON. Run the following campaigns individually, with adequate local disk for the large RSS fixtures.
 
 ```sh
-MIX_ENV=prod mix run --no-compile scripts/rss_plateau.exs
-MIX_ENV=prod VORTEX_SOAK_SECONDS=1800 mix run --no-compile scripts/soak.exs
+MIX_ENV=prod mix run --no-compile scripts/memory_study.exs ~/.cache/vortex-study /tmp/vortex-memory.json
+MIX_ENV=prod VORTEX_SOAK_SECONDS=3600 mix run --no-compile scripts/soak.exs
 VORTEX_NATIVE_MODE=release mix test --only stress --warnings-as-errors --seed 0
 ```
 

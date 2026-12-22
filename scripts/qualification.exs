@@ -32,6 +32,11 @@ defmodule VortexQualification do
       elixir: System.version(),
       otp: System.otp_release(),
       rust: String.trim(rust),
+      crates: crates(~w(vortex arrow-ipc rustler object_store libmimalloc-sys)),
+      os: os(),
+      cpu: linux_field("/proc/cpuinfo", "model name\t"),
+      memory_total: linux_field("/proc/meminfo", "MemTotal"),
+      memory_available: linux_field("/proc/meminfo", "MemAvailable"),
       architecture: to_string(:erlang.system_info(:system_architecture)),
       mix_env: Mix.env(),
       erl_flags: System.get_env("ERL_FLAGS"),
@@ -43,6 +48,21 @@ defmodule VortexQualification do
       cpu_max: read_optional("/sys/fs/cgroup/cpu.max"),
       memory_max: read_optional("/sys/fs/cgroup/memory.max")
     }
+  end
+
+  defp crates(names) do
+    lock = File.read!("native/vortex_nif/Cargo.lock")
+
+    for name <- names, into: %{} do
+      [_, version] = Regex.run(~r/^name = "#{name}"\nversion = "([^"]+)"/m, lock)
+      {name, version}
+    end
+  end
+
+  defp os do
+    {kernel, 0} = System.cmd("uname", ["-srm"])
+    name = linux_field("/etc/os-release", "PRETTY_NAME", "=")
+    Enum.join([String.trim(kernel) | List.wrap(name)], ", ")
   end
 
   defp executable_input?(path) do
@@ -72,8 +92,10 @@ defmodule VortexQualification do
     end
   end
 
-  defp linux_field(path, key) do
-    case Regex.run(~r/^#{Regex.escape(key)}:\s+([^\n]+)$/m, read_optional(path) || "") do
+  defp linux_field(path, key, separator \\ ":") do
+    pattern = ~r/^#{Regex.escape(key)}#{separator}\s*([^\n]+)$/m
+
+    case Regex.run(pattern, read_optional(path) || "") do
       [_, value] -> value
       nil -> nil
     end

@@ -204,14 +204,21 @@ fn file_take_prepared(
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
+    let splits = file.take_splits;
     let file = file.lease()?;
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
         let t0 = request::trace_spans().then(std::time::Instant::now);
         let session = &request::executor()?.session;
-        let array =
-            engine::file_take_with_cancel(session, &file, &selection.0, limits, Some(&cancelled))
-                .await
-                .map_err(engine_error)?;
+        let array = engine::file_take_with_cancel(
+            session,
+            &file,
+            &selection.0,
+            limits,
+            splits,
+            Some(&cancelled),
+        )
+        .await
+        .map_err(engine_error)?;
         let t1 = t0.map(|t| t.elapsed().as_micros());
         let wrapped = ResourceArc::new(Array::new(array));
         if let (Some(t0), Some(take_us)) = (t0, t1) {
@@ -282,15 +289,22 @@ fn file_take(
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
+    let splits = file.take_splits;
     let file = file.lease()?;
     let indices = decode_indices_fast(indices, limits)?;
     let selection = Selection::new(indices, file.row_count(), limits).map_err(engine_error)?;
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
         let session = &request::executor()?.session;
-        let array =
-            engine::file_take_with_cancel(session, &file, &selection, limits, Some(&cancelled))
-                .await
-                .map_err(engine_error)?;
+        let array = engine::file_take_with_cancel(
+            session,
+            &file,
+            &selection,
+            limits,
+            splits,
+            Some(&cancelled),
+        )
+        .await
+        .map_err(engine_error)?;
         Ok(ResourceArc::new(Array::new(array)))
     })
 }

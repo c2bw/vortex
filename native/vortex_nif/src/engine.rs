@@ -269,14 +269,20 @@ pub async fn file_take(
     selection: &Selection,
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
-    file_take_with_cancel(session, file, selection, limits, None).await
+    file_take_with_cancel(session, file, selection, limits, None, None).await
 }
+
+/// The splits that a take from a local file decodes at a time. Rows far apart each need a whole
+/// chunk decoded, and by default dozens of those are in progress at once. With this bound, takes
+/// from 100 million rows held half as much memory and were as fast. Filtered scans were slower.
+pub const LOCAL_TAKE_SPLITS: usize = 16;
 
 pub async fn file_take_with_cancel(
     session: &VortexSession,
     file: &VortexFile,
     selection: &Selection,
     limits: (u64, u64),
+    max_splits_in_flight: Option<usize>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ArrayRef, EngineError> {
     if selection.sorted.is_empty() {
@@ -291,7 +297,8 @@ pub async fn file_take_with_cancel(
     let builder = file
         .scan()
         .map_err(EngineError::Vortex)?
-        .with_row_indices(sorted_buffer);
+        .with_row_indices(sorted_buffer)
+        .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new));
     let stream = ArrayStreamExt::boxed(builder.into_array_stream().map_err(EngineError::Vortex)?);
     let unique = collect_bounded(stream, limits.0, limits.1, Some(session)).await?;
     selection.restore_with_cancel(session, unique, limits.1, cancelled)

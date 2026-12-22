@@ -6,6 +6,11 @@
 #
 # Usage:
 #   mix run scripts/scheduler_diag.exs [--output path.json] [--min-samples 1000] [--trace-gc]
+#     [--phases sort,group]
+#
+# `cpu_control` leaves the VM idle while other OS processes, one per CPU, use all of them. Lateness
+# up to that of the control comes from waiting for a CPU, and not from a blocked scheduler. The
+# report gives each phase its p99 above idle, which should stay below 10 ms.
 
 Code.require_file("qualification.exs", __DIR__)
 
@@ -16,7 +21,13 @@ defmodule M0Diag do
   def parse_args(argv) do
     {opts, args, invalid} =
       OptionParser.parse(argv,
-        strict: [output: :string, min_samples: :integer, quick: :boolean, trace_gc: :boolean]
+        strict: [
+          output: :string,
+          min_samples: :integer,
+          quick: :boolean,
+          trace_gc: :boolean,
+          phases: :string
+        ]
       )
 
     min_samples = opts[:min_samples] || if(opts[:quick], do: 200, else: 1_000)
@@ -28,7 +39,8 @@ defmodule M0Diag do
     %{
       output: opts[:output],
       min_samples: min_samples,
-      trace_gc: opts[:trace_gc] || false
+      trace_gc: opts[:trace_gc] || false,
+      phases: opts[:phases] && String.split(opts[:phases], ",")
     }
   end
 
@@ -71,6 +83,13 @@ defmodule M0Diag do
        end, opts.min_samples}
     ]
 
+    dir = Path.join(System.tmp_dir!(), "vortex-diag-#{System.pid()}")
+    File.mkdir_p!(dir)
+    phases = phases ++ native_phases(dir, table, opts.min_samples)
+
+    phases =
+      for {name, _, _} = phase <- phases, name in ["idle" | opts.phases || [name]], do: phase
+
     results =
       for {name, fun, min_samples} <- phases do
         :erlang.garbage_collect()
@@ -88,6 +107,20 @@ defmodule M0Diag do
 
         res
       end
+
+    File.rm_rf!(dir)
+    idle = Enum.find(results, &(&1.phase == "idle"))
+
+    results =
+      for r <- results, do: Map.put(r, :p99_above_idle_ms, Float.round(r.p99_ms - idle.p99_ms, 2))
+
+    slow = for r <- results, r.p99_above_idle_ms >= 10, do: r.phase
+
+    IO.puts(
+      if slow == [],
+        do: "Every phase stays below 10 ms above idle at p99",
+        else: "Over 10 ms above idle: #{inspect(slow)}"
+    )
 
     report = %{
       generated_at: DateTime.utc_now() |> DateTime.to_iso8601(),
@@ -111,6 +144,60 @@ defmodule M0Diag do
       Qualification.write_json(opts.output, report)
       IO.puts("Wrote #{opts.output}")
     end
+  end
+
+  # Work that runs in the engine, on tables, files and a dataset.
+  defp native_phases(dir, table, min) do
+    paths = for n <- 1..8, do: Path.join(dir, "#{n}.vortex")
+    for path <- paths, do: Vortex.write!(path, table, durability: :none)
+    file = Vortex.open!(hd(paths))
+    dataset = Vortex.Dataset.open!(paths, concurrency: 4)
+    compressed = Array.compress!(table)
+
+    group =
+      &Vortex.group_by!(&1, :s, [n: :count, total: {:sum, :id}],
+        max_rows: 1_000_000,
+        max_bytes: 1_000_000_000
+      )
+
+    [
+      {"full_scan", fn -> file |> Vortex.stream!(batch_size: 65_536) |> Stream.run() end, min},
+      {"read", fn -> Vortex.read!(file) end, min},
+      {"compress", fn -> Array.compress!(table) end, min},
+      {"decompress", fn -> Array.canonicalize!(compressed) end, min},
+      {"sort", fn -> Array.sort!(table, desc: :s) end, min},
+      {"group", fn -> group.(file) end, min},
+      {"multi_file",
+       fn ->
+         Vortex.aggregate!(dataset, total: {:sum, :id}, last: {:max, :s})
+         Vortex.top!(dataset, 100, desc: :s)
+       end, min},
+      {"concurrent",
+       fn ->
+         work = [
+           fn -> Array.sort!(table, :s) end,
+           fn -> group.(file) end,
+           fn -> Array.to_binary!(table) end,
+           fn -> Vortex.top!(dataset, 100, desc: :s) end
+         ]
+
+         for(_ <- 1..4, fun <- work, do: Task.async(fun)) |> Task.await_many(600_000)
+       end, min},
+      # A burst of memory, and then the time in which it goes back to the system.
+      {"reclamation",
+       fn ->
+         for(_ <- 1..8, do: Task.async(fn -> Array.sort!(table, :s) && :ok end))
+         |> Task.await_many(600_000)
+
+         Process.sleep(6_500)
+       end, min},
+      {"cpu_control",
+       fn ->
+         cpus = :erlang.system_info(:logical_processors_available)
+         burn = "for i in $(seq #{cpus}); do timeout 3 sh -c 'while :; do :; done' & done; wait"
+         System.cmd("sh", ["-c", burn])
+       end, min}
+    ]
   end
 
   defp measure_phase(name, fun, min_samples, trace_gc) do
