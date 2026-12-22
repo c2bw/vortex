@@ -20,8 +20,8 @@ differs. Everything here was done on one Linux x86-64 machine on 2026-12-22.
 
 1. **Real object storage.** Run the live suite with a disposable bucket on Amazon S3 and Cloudflare
    R2, or release 1.0 with writing and listing on S3 as a preview, as they are marked now.
-2. **ARM64 Linux and macOS.** The changes since 0.1.2 ran only on x86-64. Pushing `main` starts CI
-   for them.
+2. **ARM64 Linux and macOS.** The changes since 0.1.2 ran only on x86-64. CI covers all
+   five platforms weekly and for a release, before anything is published.
 3. **Memory over the size of a file** misses its objective of 25%. The maintainer decides whether
    that is an accepted limitation. It is documented, stays below 0.6 GB in the study, and goes back.
 4. **Late schedulers with 2 CPUs** and 16 tasks at once, 61 ms at p99. The same decision.
