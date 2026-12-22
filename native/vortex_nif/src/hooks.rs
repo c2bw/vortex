@@ -137,7 +137,8 @@ fn test_barrier_reset() -> Result<Atom, Atom> {
     Ok(atoms::ok())
 }
 
-/// Writer stages at which a test can inject one I/O failure.
+/// Where a test can inject one failure: an I/O error of a writer, or a step that takes all the
+/// time it has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Append,
@@ -149,6 +150,10 @@ pub enum Fault {
     StageFull,
     TaskPanic,
     ExecutorUnavailable,
+    SlowBatch,
+    SlowMerge,
+    SlowFinish,
+    SlowSort,
 }
 
 impl Fault {
@@ -163,6 +168,10 @@ impl Fault {
             (atoms::stage_full(), Self::StageFull),
             (atoms::task_panic(), Self::TaskPanic),
             (atoms::executor_unavailable(), Self::ExecutorUnavailable),
+            (atoms::slow_batch(), Self::SlowBatch),
+            (atoms::slow_merge(), Self::SlowMerge),
+            (atoms::slow_finish(), Self::SlowFinish),
+            (atoms::slow_sort(), Self::SlowSort),
         ]
         .into_iter()
         .find_map(|(name, fault)| (name == atom).then_some(fault))

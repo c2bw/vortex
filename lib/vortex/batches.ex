@@ -5,7 +5,9 @@ defmodule Vortex.Batches do
 
   alias Vortex.{Array, Cursor, Dataset, Error, Request, Scan}
 
-  defstruct [:plan, :pending, :open, :left, :timeout, :deadline, :opts, ahead: 0, queue: []]
+  # `due` is when the next batch must be there, from the demand for it until its delivery.
+  defstruct [:plan, :pending, :open, :left, :timeout, :deadline, :due, :opts] ++
+              [ahead: 0, queue: []]
 
   def stream(%Scan{} = plan, opts, timeout, total) do
     Stream.resource(
@@ -22,10 +24,14 @@ defmodule Vortex.Batches do
             %{state | pending: [], open: {nil, cursor(plan, opts)}}
         end
       end,
-      &next/1,
+      &next(demand(&1)),
       &close/1
     )
   end
+
+  # A demand may go through several files before it finds a batch.
+  defp demand(%{due: nil} = state), do: %{state | due: Request.deadline(state.timeout)}
+  defp demand(state), do: state
 
   defp next(%{open: nil, queue: [], pending: []} = state), do: {:halt, state}
   defp next(%{open: nil, left: 0} = state), do: {:halt, state}
@@ -36,13 +42,18 @@ defmodule Vortex.Batches do
     do: {[], read_ahead(%{state | open: open, queue: queue})}
 
   defp next(%{open: nil, pending: [source | pending]} = state),
-    do: {[], read_ahead(%{state | open: open!(state, source), pending: pending})}
+    do: {[], read_ahead(%{state | open: open!(state, source, demand!(state)), pending: pending})}
 
   defp next(%{open: {_file, cursor}} = state) do
     case Cursor.next(cursor, timeout: demand!(state)) do
-      {:ok, batch} -> {[batch], %{state | left: state.left && state.left - Array.length(batch)}}
-      :eof -> {[], close_open(state)}
-      {:error, error} -> raise error
+      {:ok, batch} ->
+        {[batch], %{state | left: state.left && state.left - Array.length(batch), due: nil}}
+
+      :eof ->
+        {[], close_open(state)}
+
+      {:error, error} ->
+        raise error
     end
   end
 
@@ -57,22 +68,28 @@ defmodule Vortex.Batches do
   # The files that start early are in the state, which enumeration cleans up.
   defp read_ahead(%{pending: [source | pending], queue: queue, ahead: ahead} = state)
        when length(queue) < ahead do
-    # A failure is for when the stream gets to this file.
+    # It leaves half of the time to the current file. A failure is for when the stream gets to
+    # this file, except running out of time, after which it is opened again then.
     opened =
       try do
-        open!(state, source)
+        open!(state, source, max(div(demand!(state), 2), 1))
       rescue
         error in Error -> error
       end
 
-    state = %{state | pending: pending, queue: queue ++ [opened]}
-    if is_struct(opened, Error), do: state, else: read_ahead(state)
+    ahead = %{state | pending: pending, queue: queue ++ [opened]}
+
+    case opened do
+      %Error{code: code} when code in [:timeout, :busy] -> state
+      %Error{} -> ahead
+      _ -> read_ahead(ahead)
+    end
   end
 
   defp read_ahead(state), do: state
 
-  defp open!(%{plan: plan} = state, source) do
-    plan = plan |> Dataset.open_file(source, demand!(state)) |> Error.unwrap!()
+  defp open!(%{plan: plan} = state, source, timeout) do
+    plan = plan |> Dataset.open_file(source, timeout) |> Error.unwrap!()
 
     # Enumeration only cleans up what is in the state, so a failure here closes the file.
     try do
@@ -95,16 +112,14 @@ defmodule Vortex.Batches do
   end
 
   # The time that this demand may take.
-  defp demand!(%{deadline: nil, timeout: timeout}), do: timeout
-
-  defp demand!(%{deadline: deadline, timeout: timeout, open: open}) do
-    case Request.remaining(deadline) do
+  defp demand!(%{deadline: deadline, due: due, open: open}) do
+    case Request.remaining(min(deadline || due, due)) do
       :expired ->
         with {_file, cursor} <- open, do: Cursor.cancel(cursor)
         raise Error.new(:timeout, :next)
 
       left ->
-        min(left, timeout)
+        left
     end
   end
 

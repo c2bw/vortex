@@ -1,10 +1,11 @@
-//! Grouping, combined aggregates and sorting.
+//! Grouping and combined aggregates.
 //!
 //! Every value that is grouped, compared or added becomes a cell: a `u64` for numbers and
 //! times, bytes for text, and 32 bytes for decimals. Cells of one column order as their values
 //! do, so keys, extremes and sorting share them.
 
-use crate::request::{caught, guarded};
+use crate::order::row_indices;
+use crate::request::{Watch, caught, guarded};
 use std::cmp::Ordering;
 use std::sync::{Mutex, PoisonError};
 
@@ -33,6 +34,7 @@ use vortex::mask::Mask;
 use vortex::scalar::{DecimalValue, PValue, Scalar, ScalarValue};
 
 use crate::compact::compact;
+use crate::hooks::Fault;
 use crate::local::read_error;
 use crate::scan::Plan;
 use crate::{Array, atoms, convert, request, stats};
@@ -78,19 +80,19 @@ fn to_decimal(mut bytes: [u8; WIDE]) -> i256 {
     i256::from_be_bytes(bytes)
 }
 
-enum Cells {
+pub enum Cells {
     Fixed(Vec<u64>),
     Wide(Vec<[u8; WIDE]>),
     Bytes(Strings),
 }
 
-struct Strings {
+pub struct Strings {
     array: VarBinViewArray,
     buffers: Vec<ByteBuffer>,
 }
 
 impl Strings {
-    fn get(&self, row: usize) -> &[u8] {
+    pub fn get(&self, row: usize) -> &[u8] {
         let view = &self.array.views()[row];
         if view.is_inlined() {
             view.as_inlined().value()
@@ -101,13 +103,13 @@ impl Strings {
     }
 }
 
-struct Column {
-    cells: Cells,
-    valid: Mask,
+pub struct Column {
+    pub cells: Cells,
+    pub valid: Mask,
 }
 
 impl Column {
-    fn read(array: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Self, Atom> {
+    pub fn read(array: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Self, Atom> {
         let valid = array
             .validity()
             .and_then(|validity| validity.execute_mask(array.len(), ctx))
@@ -216,16 +218,20 @@ fn floats<T: Copy>(values: &[T], widen: impl Fn(T) -> f64) -> Vec<u64> {
 }
 
 /// The fields of a batch, which is a struct without nulls of its own.
-fn fields(batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Vec<ArrayRef>, Atom> {
+pub fn fields(batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Vec<ArrayRef>, Atom> {
     match batch.execute::<Canonical>(ctx).map_err(read_error)? {
         Canonical::Struct(array) => Ok(array.iter_unmasked_fields().cloned().collect()),
         _ => Err(atoms::internal()),
     }
 }
 
-fn row_indices(rows: Vec<u64>) -> ArrayRef {
-    PrimitiveArray::new(Buffer::from(rows), Validity::NonNullable).into_array()
-}
+/// Estimated bytes that a hash set takes for one entry, whose free places it includes. An entry
+/// with bytes of its own also takes those.
+const DISTINCT_FIXED: i64 = 28;
+const DISTINCT_BYTES: i64 = 48;
+/// The same for the group of a key.
+const GROUP_FIXED: usize = 28;
+const GROUP_BYTES: usize = 56;
 
 /// Finds the group of a key.
 enum Index {
@@ -242,7 +248,7 @@ enum Index {
 enum State {
     Count(Vec<u64>),
     Integers(Vec<i128>, Vec<u64>),
-    Floats(Vec<f64>, Vec<u64>),
+    Floats(Vec<Total>, Vec<u64>),
     Decimals(Vec<i256>, Vec<u64>),
     Fixed(Vec<Option<u64>>),
     Wide(Vec<Option<[u8; WIDE]>>),
@@ -254,6 +260,38 @@ enum State {
     /// Every number, which exact quantiles need.
     Samples(Vec<Vec<f64>>),
     Moments(Vec<Moments>),
+}
+
+/// A sum of floats with what rounding has lost from it, by Knuth's exact addition. The order of the
+/// values, and how files divide them, then hardly matters.
+#[derive(Clone, Copy, Default)]
+struct Total {
+    sum: f64,
+    lost: f64,
+}
+
+impl Total {
+    fn add(&mut self, value: f64) {
+        // Without a branch on which is larger, which would be mispredicted half of the time.
+        let sum = self.sum + value;
+        let added = sum - self.sum;
+        self.lost += (self.sum - (sum - added)) + (value - added);
+        self.sum = sum;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.add(other.sum);
+        self.lost += other.lost;
+    }
+
+    fn value(self) -> f64 {
+        // Nothing can be said about what an infinite sum has lost.
+        if self.sum.is_finite() && self.lost.is_finite() {
+            self.sum + self.lost
+        } else {
+            self.sum
+        }
+    }
 }
 
 /// Count, mean and sum of squared distances from the mean, by Welford's method.
@@ -397,6 +435,23 @@ impl State {
         }
     }
 
+    /// Bytes that every group takes, whatever its values.
+    fn width(&self) -> usize {
+        match self {
+            Self::Count(_) => size_of::<u64>(),
+            Self::Integers(..) => size_of::<(i128, u64)>(),
+            Self::Floats(..) => size_of::<(Total, u64)>(),
+            Self::Decimals(..) => size_of::<(i256, u64)>(),
+            Self::Fixed(_) => size_of::<Option<u64>>(),
+            Self::Wide(_) => size_of::<Option<[u8; WIDE]>>(),
+            Self::Bytes(_) => size_of::<Option<Box<[u8]>>>(),
+            Self::Values(_) => size_of::<Option<Scalar>>(),
+            Self::DistinctFixed(..) | Self::DistinctBytes(..) => size_of::<u64>(),
+            Self::Samples(_) => size_of::<Vec<f64>>(),
+            Self::Moments(_) => size_of::<Moments>(),
+        }
+    }
+
     fn resize(&mut self, groups: usize) {
         match self {
             Self::Count(counts) => counts.resize(groups, 0),
@@ -405,7 +460,7 @@ impl State {
                 counts.resize(groups, 0);
             }
             Self::Floats(sums, counts) => {
-                sums.resize(groups, 0.0);
+                sums.resize(groups, Total::default());
                 counts.resize(groups, 0);
             }
             Self::Decimals(sums, counts) => {
@@ -502,7 +557,8 @@ fn each_valid(valid: &Mask, groups: &[u32], mut visit: impl FnMut(usize, usize))
 }
 
 impl Aggregate {
-    /// Adds a batch whose rows belong to `groups`. Returns the bytes it newly holds.
+    /// Adds a batch whose rows belong to `groups`. Returns by how many bytes the state grew, not
+    /// counting the fixed part that every group has.
     fn update(
         &mut self,
         columns: &[Option<Column>],
@@ -510,7 +566,7 @@ impl Aggregate {
         masks: &[Option<Mask>],
         groups: &[u32],
         ctx: &mut ExecutionCtx,
-    ) -> Result<u64, Atom> {
+    ) -> Result<i64, Atom> {
         let chosen = match self.filter {
             Some(filter) => masks[filter].clone().ok_or_else(atoms::internal)?,
             None => Mask::new_true(groups.len()),
@@ -557,7 +613,7 @@ impl Aggregate {
             (State::Floats(sums, counts), Cells::Fixed(cells)) => {
                 each_valid(valid, groups, |row, group| {
                     if cells[row] != nan {
-                        sums[group] += to_float(cells[row]);
+                        sums[group].add(to_float(cells[row]));
                         counts[group] += 1;
                     }
                 });
@@ -599,7 +655,8 @@ impl Aggregate {
                         .as_deref()
                         .is_none_or(|known| better(maximum, cell.cmp(known)))
                     {
-                        held += cell.len() as u64;
+                        held += cell.len() as i64;
+                        held -= best[group].as_ref().map_or(0, |known| known.len() as i64);
                         best[group] = Some(cell.into());
                     }
                 });
@@ -608,7 +665,7 @@ impl Aggregate {
                 each_valid(valid, groups, |row, group| {
                     if seen.insert((group as u32, cells[row])) {
                         counts[group] += 1;
-                        held += 24;
+                        held += DISTINCT_FIXED;
                     }
                 });
             }
@@ -625,7 +682,7 @@ impl Aggregate {
                     if !seen.contains(key.as_slice()) {
                         seen.insert(key.as_slice().into());
                         counts[group] += 1;
-                        held += key.len() as u64 + 24;
+                        held += key.len() as i64 + DISTINCT_BYTES;
                     }
                 });
             }
@@ -651,8 +708,10 @@ impl Aggregate {
         Ok(held)
     }
 
-    /// Adds the state of a later part, whose groups are numbered by `groups` here.
-    fn merge(&mut self, other: Self, groups: &[u32]) -> Result<(), Atom> {
+    /// Adds the state of a later part, whose groups are numbered by `groups` here. Returns by how
+    /// many bytes the state grew, as `update` does.
+    fn merge(&mut self, other: Self, groups: &[u32]) -> Result<i64, Atom> {
+        let mut held = 0;
         let maximum = self.operation == atoms::max();
         let last = self.operation == atoms::last();
         let pairs = groups.iter().map(|group| *group as usize);
@@ -670,7 +729,7 @@ impl Aggregate {
             }
             (State::Floats(sums, counts), State::Floats(more, seen)) => {
                 for ((group, sum), count) in pairs.zip(more).zip(seen) {
-                    sums[group] += sum;
+                    sums[group].merge(sum);
                     counts[group] += count;
                 }
             }
@@ -682,10 +741,19 @@ impl Aggregate {
             }
             (State::Fixed(best), State::Fixed(more)) => keep_best(best, pairs.zip(more), maximum),
             (State::Wide(best), State::Wide(more)) => keep_best(best, pairs.zip(more), maximum),
-            (State::Bytes(best), State::Bytes(more)) => keep_best(best, pairs.zip(more), maximum),
+            (State::Bytes(best), State::Bytes(more)) => {
+                let size = |best: &[Option<Box<[u8]>>]| {
+                    let sizes = best.iter().flatten().map(|value| value.len() as i64);
+                    sizes.sum::<i64>()
+                };
+                let before = size(best);
+                keep_best(best, pairs.zip(more), maximum);
+                held += size(best) - before;
+            }
             (State::Values(values), State::Values(more)) => {
                 for (group, value) in pairs.zip(more) {
                     if value.is_some() && (last || values[group].is_none()) {
+                        held += scalar_bytes(&value) - scalar_bytes(&values[group]);
                         values[group] = value;
                     }
                 }
@@ -695,6 +763,7 @@ impl Aggregate {
                     let group = groups[group as usize];
                     if seen.insert((group, cell)) {
                         counts[group as usize] += 1;
+                        held += DISTINCT_FIXED;
                     }
                 }
             }
@@ -705,14 +774,22 @@ impl Aggregate {
                         .ok_or_else(atoms::internal)?;
                     let group = groups[u32::from_le_bytes(*number) as usize];
                     *number = group.to_le_bytes();
+                    let len = key.len() as i64;
                     if seen.insert(key) {
                         counts[group as usize] += 1;
+                        held += len + DISTINCT_BYTES;
                     }
                 }
             }
             (State::Samples(samples), State::Samples(more)) => {
                 for (group, more) in pairs.zip(more) {
-                    samples[group].extend(more);
+                    held += 8 * more.len() as i64;
+                    // Taking over the first samples of a group saves a copy.
+                    if samples[group].is_empty() {
+                        samples[group] = more;
+                    } else {
+                        samples[group].extend(more);
+                    }
                 }
             }
             (State::Moments(moments), State::Moments(more)) => {
@@ -722,7 +799,7 @@ impl Aggregate {
             }
             _ => return Err(atoms::internal()),
         }
-        Ok(())
+        Ok(held)
     }
 
     fn finish(self) -> Result<ArrayRef, Atom> {
@@ -766,9 +843,9 @@ impl Aggregate {
                 build(&float, sums.into_iter().zip(counts), |(sum, count)| {
                     Ok((count > 0).then(|| {
                         if mean {
-                            average(sum, count)
+                            average(sum.value(), count)
                         } else {
-                            Scalar::primitive(sum, nullable)
+                            Scalar::primitive(sum.value(), nullable)
                         }
                     }))
                 })
@@ -882,6 +959,12 @@ fn keep_best<T: Ord>(
     }
 }
 
+fn scalar_bytes(value: &Option<Scalar>) -> i64 {
+    value
+        .as_ref()
+        .map_or(0, |value| value.approx_nbytes() as i64)
+}
+
 /// Keeps the first or last value of each group that is not null.
 fn pick(
     values: &mut [Option<Scalar>],
@@ -890,7 +973,7 @@ fn pick(
     groups: &[u32],
     last: bool,
     ctx: &mut ExecutionCtx,
-) -> Result<u64, Atom> {
+) -> Result<i64, Atom> {
     let valid = array
         .validity()
         .and_then(|validity| validity.execute_mask(array.len(), ctx))
@@ -907,8 +990,9 @@ fn pick(
     let mut probe = array.repeated_probe();
     for (group, row) in rows {
         let value = probe.execute_scalar(row, ctx).map_err(read_error)?;
-        held += value.approx_nbytes() as u64;
-        values[group as usize] = Some(value);
+        let value = Some(value);
+        held += scalar_bytes(&value) - scalar_bytes(&values[group as usize]);
+        values[group as usize] = value;
     }
     Ok(held)
 }
@@ -967,8 +1051,6 @@ struct Groups {
     aggregates: Vec<Aggregate>,
     /// Estimated bytes held, and the limits on groups and bytes.
     held: u64,
-    /// The share of `held` that the aggregates hold.
-    values: u64,
     limits: (u64, u64),
 }
 
@@ -1049,7 +1131,6 @@ impl Groups {
             key_dtypes,
             aggregates,
             held: 0,
-            values: 0,
             limits,
         };
         groups.resize();
@@ -1090,7 +1171,7 @@ impl Groups {
                 let all = column.valid.all_true();
                 for (row, cell) in cells.iter().enumerate() {
                     numbers.push(if all || column.valid.value(row) {
-                        *groups.entry(*cell).or_insert_with(|| add(row, 24))
+                        *groups.entry(*cell).or_insert_with(|| add(row, GROUP_FIXED))
                     } else {
                         *null.get_or_insert_with(|| add(row, 0))
                     });
@@ -1124,7 +1205,7 @@ impl Groups {
                         Some(group) => *group,
                         None => {
                             // The key is held twice: here and in the result.
-                            let group = add(row, 48 + 2 * key.len());
+                            let group = add(row, GROUP_BYTES + 2 * key.len());
                             groups.insert(key.as_slice().into(), group);
                             group
                         }
@@ -1133,8 +1214,8 @@ impl Groups {
             }
         }
         if len > known {
-            let states = self.aggregates.len() as u64 * 24;
-            self.held += held + states * (len - known) as u64;
+            let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
+            self.held += held + (states * (len - known)) as u64;
             self.len = len;
             self.check()?;
             self.resize();
@@ -1184,39 +1265,51 @@ impl Groups {
         }
         for aggregate in &mut self.aggregates {
             let held = aggregate.update(&columns, &arrays, &masks, &numbers, ctx)?;
-            self.held += held;
-            self.values += held;
+            self.held = self.held.saturating_add_signed(held);
         }
         self.check()
     }
 
     /// Adds the groups of a later part of the data.
-    fn merge(&mut self, mut other: Self, ctx: &mut ExecutionCtx) -> Result<(), Atom> {
+    fn merge(
+        &mut self,
+        mut other: Self,
+        watch: &Watch,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
         let mut numbers = Vec::with_capacity(other.len);
         if self.keys == 0 {
             numbers.push(0);
         }
+        // Each batch of keys and each aggregate goes away once it is added.
         for keys in std::mem::take(&mut other.key_rows) {
+            watch.check()?;
             numbers.extend(self.assign(&keys, keys[0].len(), ctx)?);
         }
         for (aggregate, more) in self.aggregates.iter_mut().zip(other.aggregates) {
-            aggregate.merge(more, &numbers)?;
+            watch.check()?;
+            let held = aggregate.merge(more, &numbers)?;
+            self.held = self.held.saturating_add_signed(held);
         }
-        // An upper bound: distinct values that both parts have are counted twice.
-        self.held += other.values;
-        self.values += other.values;
         self.check()
     }
 
-    fn finish(self, names: Vec<String>, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
+    fn finish(
+        self,
+        names: Vec<String>,
+        watch: &Watch,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<ArrayRef, Atom> {
         let len = self.len;
         let mut columns = Vec::with_capacity(names.len());
         for (key, dtype) in self.key_dtypes.into_iter().enumerate() {
+            watch.check()?;
             let parts: Vec<_> = self.key_rows.iter().map(|keys| keys[key].clone()).collect();
             let column = ChunkedArray::try_new(parts, dtype).map_err(read_error)?;
             columns.push(compact(column.into_array(), ctx).map_err(read_error)?);
         }
         for aggregate in self.aggregates {
+            watch.check()?;
             columns.push(aggregate.finish()?);
         }
         let names = FieldNames::from_iter(names.iter().map(String::as_str));
@@ -1226,24 +1319,48 @@ impl Groups {
     }
 }
 
+/// Something that a later step uses up, with its share of the runtime counters.
+pub struct Slot<T>(Mutex<Option<(T, stats::Tracked)>>);
+
+impl<T> Slot<T> {
+    pub fn new(value: T, bytes: u64) -> Self {
+        Self(Mutex::new(Some((value, stats::Tracked::array(bytes)))))
+    }
+
+    pub fn take(&self) -> Result<T, Atom> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(|(value, _)| value)
+            .ok_or_else(atoms::closed)
+    }
+
+    /// Changes the value in place, or drops it when that fails half way.
+    pub fn update(
+        &self,
+        size: impl Fn(&T) -> u64,
+        change: impl FnOnce(&mut T) -> Result<(), Atom>,
+    ) -> Result<(), Atom> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut value, _tracked) = slot.take().ok_or_else(atoms::closed)?;
+        change(&mut value)?;
+        let bytes = size(&value);
+        *slot = Some((value, stats::Tracked::array(bytes)));
+        Ok(())
+    }
+}
+
 /// The groups of one file, until they are merged with those of the others.
-struct Partial(Mutex<Option<Groups>>, #[allow(dead_code)] stats::Tracked);
+struct Partial(Slot<Groups>);
 
 #[rustler::resource_impl]
 impl Resource for Partial {}
 
 impl Partial {
     fn new(groups: Groups) -> ResourceArc<Self> {
-        let tracked = stats::Tracked::array(groups.held);
-        ResourceArc::new(Self(Mutex::new(Some(groups)), tracked))
-    }
-
-    fn take(&self) -> Result<Groups, Atom> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .ok_or_else(atoms::closed)
+        let held = groups.held;
+        ResourceArc::new(Self(Slot::new(groups, held)))
     }
 }
 
@@ -1260,10 +1377,11 @@ fn scan_group(
 ) -> Result<ResourceArc<request::Job>, Refusal> {
     let lease = plan.lease()?;
     let mut groups = Groups::new(plan.dtype(), keys, aggregates, limits)?;
-    request::submit(env, owner, timeout, async move {
+    request::submit_watched(env, owner, timeout, |watch| async move {
         let mut ctx = lease.session().create_execution_ctx();
         let mut stream = plan.stream(&lease, false, None)?;
         while let Some(batch) = stream.next().await {
+            watch.begin(Fault::SlowBatch)?;
             groups.update(batch.map_err(read_error)?, &mut ctx)?;
         }
         Ok(Partial::new(groups))
@@ -1297,30 +1415,41 @@ fn group(
 
 /// Builds the table of groups.
 #[rustler::nif(schedule = "DirtyCpu")]
-fn groups_finish(env: Env<'_>, part: ResourceArc<Partial>, names: Vec<String>) -> Term<'_> {
-    guarded(env, || finish(&part, names))
+fn groups_finish(
+    env: Env<'_>,
+    part: ResourceArc<Partial>,
+    names: Vec<String>,
+    left: Option<u64>,
+) -> Term<'_> {
+    guarded(env, || finish(&part, names, &Watch::new(left)))
 }
 
-fn finish(part: &Partial, names: Vec<String>) -> Result<ResourceArc<Array>, Atom> {
+fn finish(part: &Partial, names: Vec<String>, watch: &Watch) -> Result<ResourceArc<Array>, Atom> {
+    watch.begin(Fault::SlowFinish)?;
     let session = &request::executor()?.session;
     let array = part
+        .0
         .take()?
-        .finish(names, &mut session.create_execution_ctx())?;
+        .finish(names, watch, &mut session.create_execution_ctx())?;
     Ok(ResourceArc::new(Array::new(array)))
 }
 
 /// Adds the groups of a later part of the data to `into`. The later part is used up.
 #[rustler::nif(schedule = "DirtyCpu")]
-fn groups_merge(into: ResourceArc<Partial>, part: ResourceArc<Partial>) -> Result<Atom, Atom> {
+fn groups_merge(
+    into: ResourceArc<Partial>,
+    part: ResourceArc<Partial>,
+    left: Option<u64>,
+) -> Result<Atom, Atom> {
     caught(|| {
-        let session = &request::executor()?.session;
-        let later = part.take()?;
-        into.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-            .ok_or_else(atoms::closed)?
-            .merge(later, &mut session.create_execution_ctx())?;
+        let watch = Watch::new(left);
+        watch.begin(Fault::SlowMerge)?;
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        let later = part.0.take()?;
+        into.0.update(
+            |groups| groups.held,
+            |groups| groups.merge(later, &watch, &mut ctx),
+        )?;
         Ok(atoms::ok())
     })
 }
@@ -1374,257 +1503,6 @@ fn split(keys: &ArrayRef, rows: &ArrayRef, max_groups: u64) -> Result<Split, Ato
         })
         .collect::<Result<_, _>>()
         .map_err(read_error)?;
-    let keys = groups.finish(names, &mut ctx)?;
+    let keys = groups.finish(names, &Watch::new(None), &mut ctx)?;
     Ok((ResourceArc::new(Array::new(keys)), parts))
-}
-
-/// Orders the rows of `array` by the columns of `keys`, each ascending or descending. Equal rows
-/// keep their order.
-#[rustler::nif(schedule = "DirtyCpu")]
-fn array_sort<'a>(
-    env: Env<'a>,
-    array: ResourceArc<Array>,
-    keys: ResourceArc<Array>,
-    descending: Vec<bool>,
-) -> Term<'a> {
-    guarded(env, || {
-        sort(&array.0, keys.0.clone(), &descending)
-            .map(|sorted| ResourceArc::new(Array::new(sorted)))
-    })
-}
-
-fn sort(array: &ArrayRef, keys: ArrayRef, descending: &[bool]) -> Result<ArrayRef, Atom> {
-    let session = &request::executor()?.session;
-    let mut ctx = session.create_execution_ctx();
-    if keys.len() != array.len() {
-        return Err(atoms::internal());
-    }
-    let rows = order(keys, descending, array.len(), &mut ctx)?;
-    pick_rows(array, rows, &mut ctx)
-}
-
-fn pick_rows(array: &ArrayRef, rows: Vec<u64>, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
-    array
-        .take(row_indices(rows))
-        .and_then(|picked| compact(picked, ctx))
-        .map_err(read_error)
-}
-
-/// A key that orders like the value it stands for, with nulls last in both directions.
-type Rank = (bool, u64);
-
-/// The first `count` rows in the order of the key columns. Equal rows keep their order.
-fn order(
-    keys: ArrayRef,
-    descending: &[bool],
-    count: usize,
-    ctx: &mut ExecutionCtx,
-) -> Result<Vec<u64>, Atom> {
-    let mut ranks = fields(keys, ctx)?
-        .into_iter()
-        .zip(descending)
-        .map(|(key, down)| Ok(rank(&Column::read(key, ctx)?, *down)))
-        .collect::<Result<Vec<_>, Atom>>()?;
-    // The keys travel with their rows, so that sorting never jumps through memory. More than
-    // two are folded into one from the end.
-    while ranks.len() > 2 {
-        if let (Some(second), Some(first)) = (ranks.pop(), ranks.pop()) {
-            ranks.push(fold(&first, &second));
-        }
-    }
-    Ok(match ranks.as_slice() {
-        [only] => first_rows(only.iter().copied(), count),
-        [first, second] => first_rows(first.iter().copied().zip(second.iter().copied()), count),
-        _ => return Err(atoms::internal()),
-    })
-}
-
-fn first_rows<K: Ord + Copy>(keys: impl Iterator<Item = K>, count: usize) -> Vec<u64> {
-    let mut rows: Vec<(K, u64)> = keys.zip(0..).collect();
-    if count < rows.len() {
-        if count > 0 {
-            rows.select_nth_unstable(count - 1);
-        }
-        rows.truncate(count);
-    }
-    rows.sort_unstable();
-    rows.into_iter().map(|(_, row)| row).collect()
-}
-
-fn rank(column: &Column, descending: bool) -> Vec<Rank> {
-    let flip = if descending { u64::MAX } else { 0 };
-    let dictionary;
-    let cells = match &column.cells {
-        Cells::Fixed(cells) => cells,
-        Cells::Wide(cells) => {
-            dictionary = positions(cells.len(), &column.valid, |row| cells[row].as_slice());
-            &dictionary
-        }
-        Cells::Bytes(cells) => {
-            dictionary = positions(column.valid.len(), &column.valid, |row| cells.get(row));
-            &dictionary
-        }
-    };
-    let all = column.valid.all_true();
-    cells
-        .iter()
-        .enumerate()
-        .map(|(row, cell)| {
-            if all || column.valid.value(row) {
-                (false, cell ^ flip)
-            } else {
-                (true, 0)
-            }
-        })
-        .collect()
-}
-
-/// Replaces each value by the position of its text among the distinct ones.
-fn positions<'a>(rows: usize, valid: &Mask, get: impl Fn(usize) -> &'a [u8]) -> Vec<u64> {
-    let mut known: HashMap<&[u8], u32> = HashMap::new();
-    let mut distinct: Vec<(u64, &[u8], u32)> = Vec::new();
-    let mut numbers = vec![0u64; rows];
-    for (row, number) in numbers.iter_mut().enumerate() {
-        if valid.value(row) {
-            let value = get(row);
-            *number = u64::from(*known.entry(value).or_insert_with(|| {
-                let id = distinct.len() as u32;
-                // Most comparisons end at the first eight bytes.
-                let mut prefix = [0; 8];
-                let len = value.len().min(8);
-                prefix[..len].copy_from_slice(&value[..len]);
-                distinct.push((u64::from_be_bytes(prefix), value, id));
-                id
-            }));
-        }
-    }
-    distinct.sort_unstable();
-    let mut position = vec![0u64; distinct.len()];
-    for (index, (_, _, id)) in distinct.iter().enumerate() {
-        position[*id as usize] = index as u64;
-    }
-    if !position.is_empty() {
-        for number in &mut numbers {
-            *number = position[*number as usize];
-        }
-    }
-    numbers
-}
-
-/// One key that orders like two.
-fn fold(first: &[Rank], second: &[Rank]) -> Vec<Rank> {
-    let mut rows: Vec<(Rank, Rank, u64)> = first
-        .iter()
-        .zip(second)
-        .zip(0..)
-        .map(|((first, second), row)| (*first, *second, row))
-        .collect();
-    rows.sort_unstable();
-    let mut folded = vec![(false, 0); rows.len()];
-    let mut position = 0;
-    let mut previous = None;
-    for (first, second, row) in rows {
-        if previous.is_some_and(|previous| previous != (first, second)) {
-            position += 1;
-        }
-        previous = Some((first, second));
-        folded[row as usize] = (false, position);
-    }
-    folded
-}
-
-/// The best rows seen so far, in order, beside their keys.
-struct Best {
-    count: usize,
-    descending: Vec<bool>,
-    max_bytes: u64,
-    held: Option<(ArrayRef, ArrayRef)>,
-}
-
-impl Best {
-    fn update(&mut self, batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<(), Atom> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let parts = fields(batch, ctx)?;
-        let [keys, rows] = parts.as_slice() else {
-            return Err(atoms::internal());
-        };
-        let first = order(keys.clone(), &self.descending, self.count, ctx)?;
-        let new_keys = pick_rows(keys, first.clone(), ctx)?;
-        let (keys, rows) = match self.held.take() {
-            None => (new_keys, pick_rows(rows, first, ctx)?),
-            Some((held_keys, held_rows)) => {
-                let known = held_keys.len() as u64;
-                let keys = join(held_keys.clone(), new_keys)?;
-                let chosen = order(keys.clone(), &self.descending, self.count, ctx)?;
-                if chosen.iter().all(|row| *row < known) {
-                    (held_keys, held_rows)
-                } else {
-                    let new_rows = pick_rows(rows, first, ctx)?;
-                    let rows = join(held_rows, new_rows)?;
-                    (
-                        pick_rows(&keys, chosen.clone(), ctx)?,
-                        pick_rows(&rows, chosen, ctx)?,
-                    )
-                }
-            }
-        };
-        if keys.nbytes() + rows.nbytes() > self.max_bytes {
-            return Err(atoms::resource_limit());
-        }
-        self.held = Some((keys, rows));
-        Ok(())
-    }
-}
-
-fn join(first: ArrayRef, second: ArrayRef) -> Result<ArrayRef, Atom> {
-    let dtype = first.dtype().clone();
-    ChunkedArray::try_new(vec![first, second], dtype)
-        .map(IntoArray::into_array)
-        .map_err(read_error)
-}
-
-/// The first `count` rows of a plan in the order of its keys. The projection holds a struct of
-/// keys and the rows; so does the result, or it is nil without any row.
-#[rustler::nif]
-fn scan_top(
-    env: Env,
-    plan: ResourceArc<Plan>,
-    count: usize,
-    descending: Vec<bool>,
-    max_bytes: u64,
-    owner: LocalPid,
-    timeout: u64,
-) -> Result<ResourceArc<request::Job>, Atom> {
-    let lease = plan.lease()?;
-    request::submit(env, owner, timeout, async move {
-        let mut ctx = lease.session().create_execution_ctx();
-        let mut stream = plan.stream(&lease, false, None)?;
-        let mut best = Best {
-            count,
-            descending,
-            max_bytes,
-            held: None,
-        };
-        while let Some(batch) = stream.next().await {
-            best.update(batch.map_err(read_error)?, &mut ctx)?;
-        }
-        let dtype = plan.dtype().clone();
-        let result = match best.held {
-            None => Canonical::empty(&dtype).into_array(),
-            Some((keys, rows)) => {
-                let names = dtype
-                    .as_struct_fields_opt()
-                    .ok_or_else(atoms::internal)?
-                    .names()
-                    .clone();
-                let len = rows.len();
-                StructArray::try_new(names, vec![keys, rows], len, Validity::NonNullable)
-                    .map(IntoArray::into_array)
-                    .map_err(read_error)?
-            }
-        };
-        Ok(ResourceArc::new(Array::new(result)))
-    })
 }

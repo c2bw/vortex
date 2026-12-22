@@ -101,7 +101,7 @@ defmodule Vortex.IPC do
 
         %Scan{} = plan ->
           dtype = fn ->
-            with {:ok, compiled} <- Scan.compile(plan),
+            with {:ok, compiled} <- Scan.compile(plan, opts[:timeout]),
                  do: Native.vortex_ipc_encode_dtype(nil, compiled)
           end
 

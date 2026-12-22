@@ -125,7 +125,8 @@ defmodule Vortex.Scan do
   end
 
   @doc false
-  # Returns the first `count` rows and their keys, for a plan that selects both.
+  # Finds the first `count` rows, for a plan that selects their keys and the rows. The result is
+  # for `Vortex.Native.top_merge/3` and `top_finish/2`.
   def top(%__MODULE__{file: file} = plan, count, descending, max_bytes, timeout) do
     Vortex.Telemetry.span(:scan, file.source, fn ->
       Vortex.Telemetry.with_storage(file.storage, :top, fn ->
@@ -133,7 +134,6 @@ defmodule Vortex.Scan do
           submit = &Native.scan_top(compiled, count, descending, max_bytes, &1, &2)
 
           Request.call(:top, timeout, submit, :timeout, file.session)
-          |> Array.from_native(:top)
         end
       end)
     end)
@@ -222,23 +222,26 @@ defmodule Vortex.Scan do
   end
 
   @doc false
-  def compile(%__MODULE__{prepared: {original, resource}} = plan) do
+  # The timeout is for opening a file of a dataset; nothing else here waits.
+  def compile(plan, timeout \\ 30_000)
+
+  def compile(%__MODULE__{prepared: {original, resource}} = plan, timeout) do
     current = %{plan | prepared: nil}
-    if current === original, do: {:ok, resource}, else: compile(current)
+    if current === original, do: {:ok, resource}, else: compile(current, timeout)
   end
 
   # The files of a dataset share one schema, so the first one answers for all.
-  def compile(%__MODULE__{file: %Dataset{}} = plan) do
+  def compile(%__MODULE__{file: %Dataset{}} = plan, timeout) do
     {[first | _], plan} = Dataset.prune(plan)
 
-    with {:ok, plan} <- Dataset.open_file(plan, first, 30_000) do
+    with {:ok, plan} <- Dataset.open_file(plan, first, timeout) do
       result = compile(plan)
       Vortex.close(plan.file)
       result
     end
   end
 
-  def compile(%__MODULE__{} = plan) do
+  def compile(%__MODULE__{} = plan, _timeout) do
     predicate = if plan.predicate, do: plan.predicate.ast
 
     Error.translate(

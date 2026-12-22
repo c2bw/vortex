@@ -8,7 +8,10 @@ defmodule Vortex.Request do
   # one terminal reply. The caller waits for that reply until the operation deadline plus a
   # bounded grace. Only if no reply arrives does it cancel the job, then waits one more grace
   # period for the terminal reply. Whatever terminal reply arrives is the single public
-  # outcome, so a result that raced the deadline is never dropped. The reply is received by
+  # outcome, so a result that raced the deadline is never dropped. An operation with several
+  # steps has one deadline for all of them and gives each step what is left, see `within/3`.
+  # Steps that run outside of a job, such as merging and sorting, get it as `left` and check it
+  # between their own steps. The reply is received by
   # an isolated task, so a late reply can never land in the caller's mailbox. Durations are
   # computed from BEAM monotonic time only and passed to native code as relative
   # milliseconds; the two clocks are never compared.
@@ -28,6 +31,17 @@ defmodule Vortex.Request do
     case deadline - System.monotonic_time(:millisecond) do
       left when left > 0 -> left
       _ -> :expired
+    end
+  end
+
+  @doc """
+  Runs one step of an operation that has several, with the milliseconds that are left for it.
+  Without time left, the step does not start.
+  """
+  def within(deadline, operation, step) do
+    case remaining(deadline) do
+      :expired -> {:error, Error.new(:timeout, operation)}
+      left -> step.(left)
     end
   end
 

@@ -119,7 +119,7 @@ defmodule Vortex.Arrow do
 
           {batches,
            fn ->
-             with {:ok, compiled} <- Scan.compile(plan) do
+             with {:ok, compiled} <- Scan.compile(plan, opts[:timeout]) do
                Native.ipc_encoder_open(nil, compiled, max_bytes, compression)
              end
            end}

@@ -38,7 +38,8 @@ defmodule Vortex.Dataset do
   the file is read. Files must not change while the dataset is in use.
   """
 
-  alias Vortex.{Array, DType, Error, Expr, Groups, Options, Request, Scan, Session, Storage}
+  alias Vortex.{Array, DType, Error, Expr, Groups, Options, Request, Scan}
+  alias Vortex.{Session, Storage, Window}
 
   # `files` pairs each source with its partition values. `fields` are the columns that files
   # hold, or nil when they are not tables.
@@ -311,7 +312,7 @@ defmodule Vortex.Dataset do
 
   defp file_fields(sources, nil, concurrency, schema_of) do
     sources
-    |> parallel(concurrency, schema_of)
+    |> Window.stream(concurrency, schema_of)
     |> Stream.zip(sources)
     |> Enum.reduce_while({nil, 0}, fn
       {{:ok, fields}, source}, {merged, count} when is_list(fields) ->
@@ -364,8 +365,9 @@ defmodule Vortex.Dataset do
   end
 
   defp schema_of(source, session, deadline) do
-    with {:ok, timeout} <- remaining(deadline, :open),
-         {:ok, file} <- Vortex.open(source, timeout: timeout, session: session) do
+    open = &Vortex.open(source, timeout: &1, session: session)
+
+    with {:ok, file} <- Request.within(deadline, :open, open) do
       schema = Vortex.schema(file)
       Vortex.close(file)
       {:ok, schema}
@@ -568,17 +570,19 @@ defmodule Vortex.Dataset do
   ## Running a query over the files
 
   # Runs `work` on the plan of each file and hands the results to `join` in order. `work`
-  # returns its result; `join` returns the rows used and the new accumulator. Files run at the
-  # same time unless a limit makes each depend on the ones before.
-  defp run(plan, timeout, acc, work, join) do
+  # returns its result; `join` returns the rows used and the new accumulator. Both get the
+  # deadline, which covers all files and joining them. Files run at the same time unless a limit
+  # makes each depend on the ones before.
+  defp run(plan, timeout, operation, acc, work, join) do
     deadline = Request.deadline(timeout)
     {files, plan} = prune(plan)
 
     one = fn file, left ->
-      with {:ok, timeout} <- remaining(deadline),
-           {:ok, plan} <- open_file(%{plan | limit: left}, file, timeout) do
+      open = &open_file(%{plan | limit: left}, file, &1)
+
+      with {:ok, plan} <- Request.within(deadline, operation, open) do
         try do
-          with {:ok, timeout} <- remaining(deadline), do: work.(plan, timeout)
+          work.(plan, deadline)
         after
           Vortex.close(plan.file)
         end
@@ -588,13 +592,13 @@ defmodule Vortex.Dataset do
     results =
       if plan.limit || match?([_], files),
         do: files,
-        else: parallel(files, plan.file.concurrency, &one.(&1, nil))
+        else: Window.stream(files, plan.file.concurrency, &one.(&1, nil))
 
     Enum.reduce_while(results, {:ok, plan.limit, acc}, fn item, {:ok, left, acc} ->
       result = if is_list(results), do: one.(item, left), else: item
 
       with {:ok, result} <- result,
-           {:ok, rows, acc} <- join.(result, acc) do
+           {:ok, rows, acc} <- join.(result, acc, deadline) do
         left = left && left - rows
         {if(left && left <= 0, do: :halt, else: :cont), {:ok, left, acc}}
       else
@@ -607,42 +611,21 @@ defmodule Vortex.Dataset do
     end
   end
 
-  # Results in order, from linked tasks that stop with the caller. An exception in a task is
-  # raised here.
-  defp parallel(items, concurrency, fun) do
-    items
-    |> Task.async_stream(
-      fn item ->
-        try do
-          {:done, fun.(item)}
-        rescue
-          exception -> {:raised, exception, __STACKTRACE__}
-        end
-      end,
-      max_concurrency: concurrency,
-      timeout: :infinity
-    )
-    |> Stream.map(fn
-      {:ok, {:done, result}} -> result
-      {:ok, {:raised, exception, stacktrace}} -> reraise(exception, stacktrace)
-    end)
-  end
-
-  defp remaining(deadline, operation \\ :dataset) do
-    case Request.remaining(deadline) do
-      :expired -> {:error, Error.new(:timeout, operation)}
-      left -> {:ok, left}
-    end
-  end
+  # A step of `work` that one native job does.
+  defp job(operation, submit),
+    do: fn plan, deadline -> Request.within(deadline, operation, &submit.(plan, &1)) end
 
   @doc false
-  def count(plan, timeout),
-    do: run(plan, timeout, 0, &Scan.count_rows/2, &{:ok, &1, &1 + &2})
+  def count(plan, timeout) do
+    work = job(:count, &Scan.count_rows/2)
+    run(plan, timeout, :count, 0, work, fn rows, total, _ -> {:ok, rows, total + rows} end)
+  end
 
   @doc false
   def collect(plan, {max_rows, max_bytes} = limits, timeout) do
-    run(plan, timeout, {[], 0, 0}, &Scan.collect(&1, limits, &2), fn array,
-                                                                     {arrays, rows, bytes} ->
+    work = job(:collect, &Scan.collect(&1, limits, &2))
+
+    run(plan, timeout, :collect, {[], 0, 0}, work, fn array, {arrays, rows, bytes}, _deadline ->
       length = Array.length(array)
       {rows, bytes} = {rows + length, bytes + Array.nbytes(array)}
 
@@ -654,6 +637,7 @@ defmodule Vortex.Dataset do
       {:ok, {[array], _, _}} ->
         {:ok, array}
 
+      # Joining only lists the arrays, without copying them.
       {:ok, {arrays, _, _}} ->
         Array.concat(Enum.reverse(arrays), max_rows: max_rows, max_bytes: max_bytes)
 
@@ -665,70 +649,84 @@ defmodule Vortex.Dataset do
   @doc false
   # Returns the stored value and its dtype, as `Vortex.Scan.reduce/3` does.
   def reduce(plan, operation, timeout) do
-    work = counted(&Scan.reduce(&1, operation, &2))
+    work = counted(operation, &Scan.reduce(&1, operation, &2))
 
-    run(plan, timeout, {nil, nil}, work, fn {{value, dtype}, rows}, {total, _dtype} ->
+    run(plan, timeout, operation, {nil, nil}, work, fn {{value, dtype}, rows}, {total, _}, _ ->
       {:ok, rows, {merge(operation, total, value), dtype}}
     end)
     |> in_range(operation)
   end
 
-  # Each file checks its own sum, and this the sum of them.
+  # Each file checks its own sum, and this the sum of them. Decimals are integers here, without
+  # their point.
   defp in_range({:ok, {total, dtype}} = result, :sum) when is_integer(total) do
-    {_, high} = range = if signed?(bare(dtype)), do: @ranges.i64, else: @ranges.u64
-    {low, _} = range
+    {low, high} =
+      case bare(dtype) do
+        {:decimal, precision, _scale} ->
+          most = Integer.pow(10, min(precision + 10, 76)) - 1
+          {-most, most}
 
-    if integer?(bare(dtype)) and (total < low or total > high),
-      do: {:error, Error.new(:overflow, :sum)},
-      else: result
+        dtype when dtype in [:i8, :i16, :i32, :i64] ->
+          @ranges.i64
+
+        _ ->
+          @ranges.u64
+      end
+
+    if total < low or total > high, do: {:error, Error.new(:overflow, :sum)}, else: result
   end
 
   defp in_range(result, _operation), do: result
 
-  defp integer?(dtype), do: is_map_key(@ranges, dtype) or dtype == :bool
-  defp signed?(dtype), do: dtype in [:i8, :i16, :i32, :i64]
-
-  @any_size 0x7FFFFFFFFFFFFFFF
-
   @doc false
-  # The first rows of each file in the order of the keys, and then those of all files.
+  # Finds the first rows of each file in the order of the keys, and keeps the first of those seen
+  # so far. Parts come in the order of the files, so equal rows keep theirs.
   def top(plan, count, descending, max_bytes, timeout) do
-    work = &Scan.top(&1, count, descending, max_bytes, &2)
+    work = job(:top, &Scan.top(&1, count, descending, max_bytes, &2))
 
-    with {:ok, [_ | _] = parts} <-
-           run(plan, timeout, [], work, fn part, parts -> {:ok, 0, [part | parts]} end),
-         # Each part has kept to the limits.
-         {:ok, all} <-
-           Array.concat(Enum.reverse(parts), max_rows: @any_size, max_bytes: @any_size),
-         {:ok, keys} <- Array.child(all, "keys"),
-         {:ok, sorted} <-
-           Vortex.Native.array_sort(all.reference, keys.reference, descending)
-           |> Array.from_native(:top),
-         do: Array.slice(sorted, 0, count)
+    run(plan, timeout, :top, nil, work, fn
+      part, nil, _deadline ->
+        {:ok, 0, part}
+
+      part, best, deadline ->
+        with {:ok, :ok} <-
+               Request.within(deadline, :top, fn left ->
+                 best |> Vortex.Native.top_merge(part, left) |> Error.translate(:top)
+               end),
+             do: {:ok, 0, best}
+    end)
   end
 
   @doc false
   def group(plan, %Groups{} = groups, operation, timeout) do
-    run(plan, timeout, nil, counted(&Scan.group(&1, groups, operation, &2)), fn
-      {part, rows}, into ->
-        with {:ok, into} <- Groups.merge(into, part, groups, operation), do: {:ok, rows, into}
+    work = counted(operation, &Scan.group(&1, groups, operation, &2))
+
+    run(plan, timeout, operation, nil, work, fn {part, rows}, into, deadline ->
+      with {:ok, into} <-
+             Request.within(deadline, operation, fn left ->
+               Groups.merge(into, part, groups, operation, left)
+             end),
+           do: {:ok, rows, into}
     end)
   end
 
   # Adds the number of rows that were used, which only a limit needs.
-  defp counted(work) do
-    fn plan, timeout ->
-      with {:ok, result} <- work.(plan, timeout),
-           {:ok, rows} <- if(plan.limit, do: Scan.count_rows(plan, timeout), else: {:ok, 0}),
+  defp counted(operation, submit) do
+    work = job(operation, submit)
+    count = job(operation, &Scan.count_rows/2)
+
+    fn plan, deadline ->
+      with {:ok, result} <- work.(plan, deadline),
+           {:ok, rows} <- if(plan.limit, do: count.(plan, deadline), else: {:ok, 0}),
            do: {:ok, {result, rows}}
     end
   end
 
+  # Values as they are stored, so decimals and times are integers.
   defp merge(_operation, nil, value), do: value
   defp merge(_operation, total, nil), do: total
   defp merge(:min, a, b), do: if(compare(a, b) == :gt, do: b, else: a)
   defp merge(:max, a, b), do: if(compare(a, b) == :lt, do: b, else: a)
-  defp merge(:sum, %Decimal{} = a, b), do: Decimal.add(a, b)
   defp merge(:sum, a, b) when is_integer(a) and is_integer(b), do: a + b
 
   defp merge(:sum, a, b) when is_float(a) and is_float(b) do
@@ -741,8 +739,6 @@ defmodule Vortex.Dataset do
   defp merge(:sum, a, b) when is_float(b), do: a
   defp merge(:sum, same, same), do: same
   defp merge(:sum, _, _), do: :nan
-
-  defp compare(%Decimal{} = a, b), do: Decimal.compare(a, b)
 
   defp compare(a, b) do
     case {rank(a), rank(b)} do

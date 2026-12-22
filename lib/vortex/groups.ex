@@ -3,7 +3,7 @@ defmodule Vortex.Groups do
   # What `group_by` and `aggregate` ask the native engine to compute: one projection with the
   # keys first and then the columns that the aggregates read, each only once.
 
-  alias Vortex.{Array, Error, Expr, Native, Options, Scan}
+  alias Vortex.{Array, Error, Expr, Native, Options, Request, Scan}
 
   @operations [:count, :null_count, :count_distinct, :sum, :mean, :median, :stddev, :variance] ++
                 [:min, :max, :first, :last]
@@ -134,21 +134,21 @@ defmodule Vortex.Groups do
            Native.array_group(input.reference, groups.keys, groups.aggregates, groups.limits)
            |> Error.translate(operation)
            |> explain(groups),
-         do: finish(part, groups, operation)
+         do: finish(part, groups, operation, nil)
   end
 
-  @doc "Adds the groups of a later part to an earlier one."
-  def merge(nil, part, _groups, _operation), do: {:ok, part}
+  @doc "Adds the groups of a later part to an earlier one, in `left` milliseconds."
+  def merge(nil, part, _groups, _operation, _left), do: {:ok, part}
 
-  def merge(into, part, groups, operation) do
+  def merge(into, part, groups, operation, left) do
     with {:ok, :ok} <-
-           Native.groups_merge(into, part) |> Error.translate(operation) |> explain(groups),
+           Native.groups_merge(into, part, left) |> Error.translate(operation) |> explain(groups),
          do: {:ok, into}
   end
 
-  @doc "Builds the table of groups."
-  def finish(part, groups, operation) do
-    Native.groups_finish(part, groups.names)
+  @doc "Builds the table of groups, in `left` milliseconds or without a limit."
+  def finish(part, groups, operation, left) do
+    Native.groups_finish(part, groups.names, left)
     |> Array.from_native(operation)
     |> explain(groups)
   end
@@ -209,13 +209,21 @@ defmodule Vortex.Groups do
     end
   end
 
-  @doc "Orders and shortens the table of groups."
-  def arrange({:ok, table}, order_by, limit) do
-    with {:ok, table} <- if(order_by, do: Array.sort(table, order_by), else: {:ok, table}),
+  @doc "Orders and shortens the table of groups before the deadline, if there is one."
+  def arrange(table, order_by, limit, deadline \\ nil)
+
+  def arrange({:ok, table}, order_by, limit, deadline) do
+    with {:ok, table} <- order(table, order_by, deadline),
          do: if(limit, do: Array.slice(table, 0, limit), else: {:ok, table})
   end
 
-  def arrange(error, _order_by, _limit), do: error
+  def arrange(error, _order_by, _limit, _deadline), do: error
+
+  defp order(table, nil, _deadline), do: {:ok, table}
+  defp order(table, order_by, nil), do: Array.sort(table, order_by)
+
+  defp order(table, order_by, deadline),
+    do: Request.within(deadline, :group_by, &Array.sort_within(table, order_by, &1))
 
   @doc "Turns the single row of a result without keys into a map with the names as given."
   def to_map({:ok, table}, aggregates, opts) do

@@ -111,28 +111,70 @@ estimate stays small; the logical bound prevents later expansion from exceeding 
 caller's budget. Native working memory for upstream decoding and BEAM materialization
 are bounded independently by these stages, not by a single global figure.
 
+Queries that combine rows hold state instead of a result:
+
+| Query | What `:max_bytes` limits | What memory grows with |
+| --- | --- | --- |
+| `Vortex.top/4` | The best rows and their keys, 64 MiB | `count`, not the number of rows or files |
+| `Vortex.group_by/4` | The keys and all aggregates, 64 MiB; `:max_rows` limits the number of groups | The number of groups |
+| `:count_distinct` | The same | The number of different values, per group |
+| `:median`, `{:quantile, ...}` | The same | The number of values, 8 bytes each |
+| `Vortex.aggregate/3` | The same, 256 MiB | Only what its distinct counts and quantiles hold |
+
+The limit is on an estimate of what the state holds at the end of each step. Tables double in
+size when they are full, and the result is built beside the state, so the memory of the process
+rose in our measurements by up to three times the estimate for a moment. Nothing is written to
+disk: a query that needs more than its limit ends with `:resource_limit` and frees everything.
+
+Each file of a dataset is limited in the same way, and so is the merged state. A dataset reads
+`:concurrency` files at a time and holds the results of at most twice as many, so its memory
+stays below `(2 * concurrency + 1) * max_bytes`, usually by far. Lower the concurrency for
+queries with large states. `Vortex.collect/2` holds the whole result in any case.
+
 ## Deadlines and outcomes
 
-Every request-style call accepts `:timeout` in milliseconds (1 to 3,600,000). The
-native job starts its timer on submission and always sends exactly one terminal reply.
-The caller waits until the deadline plus a 250 ms grace, then cancels and waits at most
-one more grace period. A job cancelled that way returns `:timeout`. Whatever other terminal reply arrives is the single public outcome, so
-a result that completed just before the deadline is returned rather than dropped. Only
-BEAM monotonic time is used; native timers receive relative durations.
+Every request-style call accepts `:timeout` in milliseconds (1 to 3,600,000). It sets one
+deadline for the whole call. Each step gets the time that is left: waiting for a slot, opening
+files, reading, merging the results of files, sorting, and building the result. No step starts
+after the deadline.
 
 | Operation | Budget |
 | --- | --- |
-| `Vortex.read/2` on a path, bytes or object | One budget shared by open and collect |
-| `Vortex.collect/2`, `Vortex.take/3`, `Vortex.count/2` | One budget per call |
-| `Vortex.stream!/2` | `:timeout` per demand; optional `:total_timeout` bounds the whole enumeration from the first demand |
+| `Vortex.read/2` on a path, bytes or object | Opening and collecting |
+| `Vortex.collect/2`, `Vortex.take/3`, `Vortex.count/2`, `sum`, `min`, `max` | The call, for a dataset with all its files |
+| `Vortex.aggregate/3`, `Vortex.group_by/4`, `Vortex.top/4` | The call, with merging, `:order_by` and building the result |
+| `Vortex.Dataset.open/2` | Listing, and reading the schemas of all files |
+| `Vortex.stream!/2` | `:timeout` for each batch, from the demand to its delivery, however many files it goes through. The time the consumer takes does not count. Optional `:total_timeout` bounds the whole enumeration from the first demand |
 | `Writer.append/3` | Per call: accepted into the writer |
 | `Writer.finish/2` | Footer, file sync, publication and directory sync |
-| `Writer.write_stream/3` | `:timeout` applies to each append and to finish separately |
+| `Vortex.write/3`, `Writer.write_stream/3` | `:timeout` applies to each append, to finishing and to an upload separately, since a producer may take any time |
+| `Vortex.Storage` calls | The call, with its retries and the pauses between them |
+| `Vortex.Array` functions, conversions | None. They work on data in memory and run to their end |
+
+Three moments are worth telling apart:
+
+- **The deadline of the caller.** The native job starts its timer on submission and always sends
+  exactly one terminal reply. The caller waits until the deadline plus a 250 ms grace, then
+  cancels and waits at most one more grace period. Only BEAM monotonic time is used; native
+  timers receive relative durations.
+- **The end of the work.** Native code cannot be interrupted. It checks for the deadline and for
+  cancellation at every read and between batches, and merges and sorts check between their
+  steps. A single sort or batch runs to its end, so a query over large batches can end a little
+  after its deadline.
+- **The release of memory.** Buffers go when the last step that uses them ends, which can be just
+  after the call has returned `:timeout`. `Vortex.Runtime.stats/0` shows what is still there.
+
+When a deadline, a cancellation and a result meet, the first of these applies: a cancellation
+that arrives before the reply is delivered gives `:cancelled`; a passed deadline gives
+`:timeout`; otherwise the result is returned, also when it completed just before the deadline
+and arrives after it. Cancelling after delivery does nothing. A job that the caller had to
+cancel because of its deadline returns `:timeout`. A request that never got a slot returns
+`:busy` with `details.queued`, and has done nothing. A write that may have been published returns
+`:commit_unknown`, never `:timeout`.
 
 Options are validated before a cursor is allocated or an input enumerable is pulled.
 A cursor whose `next/2` times out is cancelled, so the following call returns
-`:cancelled` instead of silently skipping a row. Cancellation that arrives after a
-result is computed but before delivery wins; cancellation after delivery is a no-op.
+`:cancelled` instead of silently skipping a row.
 Owner death cancels the job and releases its admission permit.
 
 After a writer timeout, `finish/2` reports a confirmed rollback

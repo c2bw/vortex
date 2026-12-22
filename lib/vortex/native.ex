@@ -89,14 +89,14 @@ defmodule Vortex.Native do
   def scan_group(_plan, _keys, _aggregates, _limits, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  def groups_merge(_into, _part), do: :erlang.nif_error(:nif_not_loaded)
-  def groups_finish(_part, _names), do: :erlang.nif_error(:nif_not_loaded)
+  def groups_merge(_into, _part, _left), do: :erlang.nif_error(:nif_not_loaded)
+  def groups_finish(_part, _names, _left), do: :erlang.nif_error(:nif_not_loaded)
 
   def array_group(_array, _keys, _aggregates, _limits),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def array_split(_keys, _rows, _max_groups), do: :erlang.nif_error(:nif_not_loaded)
-  def array_sort(_array, _keys, _descending), do: :erlang.nif_error(:nif_not_loaded)
+  def array_sort(_array, _keys, _descending, _left), do: :erlang.nif_error(:nif_not_loaded)
   def scan_count(_plan, _owner, _timeout), do: :erlang.nif_error(:nif_not_loaded)
 
   def selection_prepare(_file, _indices, _limits),
@@ -138,6 +138,8 @@ defmodule Vortex.Native do
   def scan_top(_plan, _count, _descending, _max_bytes, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def top_merge(_into, _part, _left), do: :erlang.nif_error(:nif_not_loaded)
+  def top_finish(_part, _left), do: :erlang.nif_error(:nif_not_loaded)
   def take_panics(), do: :erlang.nif_error(:nif_not_loaded)
   def array_reduce(_array, _operation), do: :erlang.nif_error(:nif_not_loaded)
   def array_stats(_array), do: :erlang.nif_error(:nif_not_loaded)

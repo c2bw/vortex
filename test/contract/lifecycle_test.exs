@@ -227,7 +227,7 @@ defmodule Vortex.LifecycleTest do
           :ok =
             Writer.append(writer, Array.from_columns!([{"id", [7, 8]}], schema: [{"id", :u64}]))
 
-          send(parent, {:finish, Writer.finish(writer, timeout: 30)})
+          send(parent, {:finish, Writer.finish(writer, timeout: 300)})
 
           receive do
             :again -> send(parent, {:again, finish_when_published(writer)})

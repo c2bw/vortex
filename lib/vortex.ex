@@ -287,10 +287,9 @@ defmodule Vortex do
 
       with {:ok, file} <- open(source, timeout: timeout, session: opts[:session]) do
         try do
-          case Request.remaining(deadline) do
-            :expired -> {:error, Error.new(:timeout, :collect)}
-            left -> file |> query(opts) |> collect_plan(limits, left)
-          end
+          Request.within(deadline, :collect, fn left ->
+            file |> query(opts) |> collect_plan(limits, left)
+          end)
         after
           close(file)
         end
@@ -570,10 +569,18 @@ defmodule Vortex do
   @spec count!(queryable(), keyword()) :: non_neg_integer()
   def count!(source, opts \\ []), do: Error.unwrap!(count(source, opts))
 
-  for {function, description} <- [
-        sum: "Adds up",
-        min: "Finds the smallest value of",
-        max: "Finds the largest value of"
+  exact_sums = """
+
+  A sum of integers is an integer of 64 bits, and one of decimals has up to ten digits more
+  than the column, 76 at most. Both are exact, and a total that does not fit gives `:overflow`.
+  Sums of floats are rounded, so another order of the rows or division over files can change
+  the last digits; `aggregate/3` corrects for that.
+  """
+
+  for {function, description, extra} <- [
+        {:sum, "Adds up", exact_sums},
+        {:min, "Finds the smallest value of", ""},
+        {:max, "Finds the largest value of", ""}
       ] do
     @doc """
     #{description} one column over the rows of a query, without collecting them.
@@ -584,7 +591,7 @@ defmodule Vortex do
     means a selected field. Nulls and NaNs are skipped, and the result is `nil` when no value is
     left. `min/3` and `max/3` of a whole column use the footer statistics when those are exact,
     and then read no data.
-
+    #{extra}
     Options: `:timeout`, and `:structs` as in `Vortex.Array.to_list/2`.
     """
     @spec unquote(function)(queryable(), String.t() | atom() | Expr.t(), keyword()) ::
@@ -601,15 +608,35 @@ defmodule Vortex do
 
   defp reduce(plan, operation, column, opts) do
     opts = Options.request!(opts, structs: true)
+    deadline = Request.deadline(opts[:timeout])
 
-    with {:ok, ast} <- Scan.column(plan, column, operation),
-         plan = %{plan | projection: ast},
-         {:ok, {value, dtype}} <-
-           (case plan.file do
-              %Dataset{} -> Dataset.reduce(plan, operation, opts[:timeout])
-              _file -> Scan.reduce(plan, operation, opts[:timeout])
-            end),
-         do: Array.structs({:ok, value}, dtype, opts, operation)
+    with {:ok, ast} <- Scan.column(plan, column, operation) do
+      plan = %{plan | projection: ast}
+
+      case plan.file do
+        %Dataset{} -> Dataset.reduce(plan, operation, opts[:timeout])
+        _file -> Scan.reduce(plan, operation, opts[:timeout])
+      end
+      |> case do
+        {:ok, {value, dtype}} -> Array.structs({:ok, value}, dtype, opts, operation)
+        {:error, %Error{code: :overflow}} -> wide_sum(plan, ast, opts, deadline)
+        error -> error
+      end
+    end
+  end
+
+  # A sum may leave the range of its type on the way to a total inside it, depending on the order
+  # of the rows and on how files divide them. Aggregates add in a wider type and check the total,
+  # so they settle whether it is a real overflow.
+  defp wide_sum(plan, ast, opts, deadline) do
+    aggregates = [total: {:sum, %Expr{ast: ast}}]
+    plan = %{plan | projection: nil}
+
+    with {:ok, %{total: total}} <-
+           plan
+           |> group([], aggregates, {1, @any_size}, deadline, :sum)
+           |> Vortex.Groups.to_map(aggregates, opts),
+         do: {:ok, total}
   end
 
   @doc """
@@ -630,8 +657,8 @@ defmodule Vortex do
     * `:first` and `:last` - the first or last value that is not null, in file order.
 
   A column is a name or an expression, as in `{:sum, Vortex.expr(price * quantity)}`. Nulls are
-  skipped, as are NaNs by sums, means and extremes, and the result is `nil` when no value is left. The keys of the result are
-  the names as given.
+  skipped, as are NaNs by sums, means, quantiles and extremes, and the result is `nil` when no
+  value is left. The keys of the result are the names as given.
 
   A last element `where: condition` counts only some rows for that aggregate:
 
@@ -641,8 +668,12 @@ defmodule Vortex do
         slow: {:quantile, :ms, 0.99, where: Vortex.expr(method == "GET")}
       )
 
+  Counts, extremes, and sums of integers and decimals are exact. Sums and means of floats are
+  corrected for rounding, so that the order of the rows and their division over files hardly
+  change them. Variances may differ in the last few digits.
+
   Takes `:timeout` and `:structs`, as `sum/3` does, and `:max_bytes`, the most memory that
-  distinct values and quantiles may take (256 MiB).
+  distinct values and quantiles may take (256 MiB). See the operations guide for what it counts.
   """
   @spec aggregate(queryable(), aggregates(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def aggregate(source, aggregates, opts \\ []) do
@@ -651,7 +682,7 @@ defmodule Vortex do
     limits = {1, Options.uint!(opts[:max_bytes], :max_bytes)}
 
     plan
-    |> group([], aggregates, limits, opts[:timeout], :aggregate)
+    |> group([], aggregates, limits, Request.deadline(opts[:timeout]), :aggregate)
     |> Vortex.Groups.to_map(aggregates, opts)
   end
 
@@ -688,10 +719,11 @@ defmodule Vortex do
     timeout = Options.request!(Keyword.take(opts, [:timeout]))[:timeout]
     limit = opts[:limit] && Options.uint!(opts[:limit], :limit)
     if keys == [], do: raise(ArgumentError, "expected a key; use aggregate/3 for all rows")
+    deadline = Request.deadline(timeout)
 
     plan
-    |> group(keys, aggregates, limits, timeout, :group_by, opts[:order_by])
-    |> Vortex.Groups.arrange(opts[:order_by], limit)
+    |> group(keys, aggregates, limits, deadline, :group_by, opts[:order_by])
+    |> Vortex.Groups.arrange(opts[:order_by], limit, deadline)
   end
 
   @doc "Groups rows or raises a typed error. See `group_by/4`."
@@ -699,17 +731,24 @@ defmodule Vortex do
   def group_by!(source, keys, aggregates \\ [], opts \\ []),
     do: Error.unwrap!(group_by(source, keys, aggregates, opts))
 
-  defp group(plan, keys, aggregates, limits, timeout, operation, order_by \\ nil) do
+  defp group(plan, keys, aggregates, limits, deadline, operation, order_by \\ nil) do
     with {:ok, groups} <-
            Vortex.Groups.new(keys, aggregates, plan, limits, operation),
          :ok <- Vortex.Groups.check_order(groups, order_by, operation),
          plan = %{plan | projection: groups.fields},
          {:ok, part} <-
-           (case plan.file do
-              %Dataset{} -> Dataset.group(plan, groups, operation, timeout)
-              _file -> Scan.group(plan, groups, operation, timeout)
-            end),
-         do: Vortex.Groups.finish(part, groups, operation)
+           Request.within(deadline, operation, fn left ->
+             case plan.file do
+               %Dataset{} -> Dataset.group(plan, groups, operation, left)
+               _file -> Scan.group(plan, groups, operation, left)
+             end
+           end),
+         do:
+           Request.within(
+             deadline,
+             operation,
+             &Vortex.Groups.finish(part, groups, operation, &1)
+           )
   end
 
   @doc """
@@ -721,9 +760,9 @@ defmodule Vortex do
   The keys are those of `Vortex.Array.sort/2`: ascending unless written as `desc: key`, with
   nulls last. They may be columns that the query does not select. Equal rows keep their order.
 
-  All rows are read, but only `count` of them are held in memory, for each file of a dataset
-  that is being read. Takes `:max_bytes`, the largest result to allow for a file (64 MiB),
-  and `:timeout`.
+  All rows are read, but only the best `count` are held in memory, however many files a dataset
+  has. Takes `:max_bytes`, the most memory that the result and its keys may take (64 MiB), and
+  `:timeout`, which covers all files and putting their rows in order.
   """
   @spec top(queryable(), pos_integer(), Array.sort_key() | [Array.sort_key()], keyword()) ::
           {:ok, Array.t()} | {:error, Error.t()}
@@ -740,15 +779,19 @@ defmodule Vortex do
 
     {fields, descending} = Array.sort_fields(plan, keys)
     plan = %{plan | projection: [{"keys", {:pack, fields}}, {"rows", rows}]}
+    deadline = Request.deadline(opts[:timeout])
 
     with {:ok, best} <-
            (case plan.file do
               %Dataset{} -> Dataset.top(plan, count, descending, max_bytes, opts[:timeout])
               _file -> Scan.top(plan, count, descending, max_bytes, opts[:timeout])
-            end)
-           |> Error.limited({count, max_bytes}, 0, "raise the limit or select less")
-           |> Array.explain_order(),
-         do: Array.child(best, "rows")
+            end) do
+      Request.within(deadline, :top, fn left ->
+        best |> Native.top_finish(left) |> Array.from_native(:top)
+      end)
+    end
+    |> Error.limited({count, max_bytes}, 0, "raise the limit or select less")
+    |> Array.explain_order()
   end
 
   @doc "Returns the first rows in order or raises a typed error. See `top/4`."

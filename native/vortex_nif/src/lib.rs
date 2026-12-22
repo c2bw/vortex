@@ -17,6 +17,7 @@ mod hooks;
 mod layout;
 mod local;
 mod native_ipc;
+mod order;
 mod output;
 mod policy;
 mod remote;
@@ -54,7 +55,7 @@ mod atoms {
         commit_unknown, source_changed, not_owner, closed, not_found, permission_denied, unsupported_operation, already_exists,
         vortex_reply, vortex_read_started, vortex_barrier, first_poll, delivery, teardown, publication,
         open, working, publishing, durability_unknown, aborted, committed,
-        append, footer, close, file_sync, publish, dir_sync, stage_full, task_panic, executor_unavailable, default, none,
+        append, footer, close, file_sync, publish, dir_sync, stage_full, task_panic, executor_unavailable, slow_batch, slow_merge, slow_finish, slow_sort, default, none,
         division_by_zero, depth, nodes, if_else, coalesce, like, ilike, strpos, lower,
         timestamp_to_date, timestamp_to_time, convert_time_zone, replace_time_zone, byte_length, list_length, is_nan, list_contains, type_mismatch, invalid_cast, upstream,
         lz4, zstd, field, operator, left, right, unknown_field, literal_mismatch, infer, pack, exclude, list_sum,

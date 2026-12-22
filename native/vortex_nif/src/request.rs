@@ -2,7 +2,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use rustler::{Atom, Encoder, Env, LocalPid, Monitor, OwnedEnv, Resource, ResourceArc, Term};
@@ -76,6 +76,47 @@ fn take_panics() -> Vec<String> {
         .lock()
         .map(|mut panics| std::mem::take(&mut *panics))
         .unwrap_or_default()
+}
+
+/// Tells work that nothing can interrupt from outside when to give up. It asks between steps, so
+/// it overruns by one step at most.
+pub struct Watch {
+    until: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Watch {
+    /// Gives up `left` milliseconds from now, or never.
+    pub fn new(left: Option<u64>) -> Self {
+        Self {
+            until: left.map(|left| Instant::now() + Duration::from_millis(left)),
+            cancelled: None,
+        }
+    }
+
+    /// `check` at the start of a step, which a test can make last until the deadline.
+    pub fn begin(&self, step: Fault) -> Result<(), Atom> {
+        if hooks::fault(step) {
+            while self.until.is_some() && self.check().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.check()
+    }
+
+    pub fn check(&self) -> Result<(), Atom> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+        {
+            return Err(atoms::cancelled());
+        }
+        if self.until.is_some_and(|until| Instant::now() >= until) {
+            return Err(atoms::timeout());
+        }
+        Ok(())
+    }
 }
 
 const CAPACITY: usize = 16;
@@ -321,6 +362,25 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     submit_operation_with_cancel(env, owner, timeout_ms, None, cancelled.clone(), || {
         operation(cancelled)
+    })
+}
+
+/// Submits work that has long steps between its awaits, and checks its deadline itself.
+pub fn submit_watched<T, F>(
+    env: Env,
+    owner: LocalPid,
+    timeout_ms: u64,
+    operation: impl FnOnce(Watch) -> F,
+) -> Result<ResourceArc<Job>, Atom>
+where
+    T: Encoder + Send + 'static,
+    F: Future<Output = Result<T, Atom>> + Send + 'static,
+{
+    submit_cancellable(env, owner, timeout_ms, |cancelled| {
+        operation(Watch {
+            cancelled: Some(cancelled),
+            ..Watch::new(Some(timeout_ms))
+        })
     })
 }
 

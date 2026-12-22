@@ -2,15 +2,17 @@
 
 use futures::StreamExt;
 use rustler::{Atom, Encoder, Env, LocalPid, ResourceArc, Term};
-use vortex::aggregates::{min_max::MinMax, sum_v2::SumV2};
-use vortex::array::VortexSessionExecute;
+use vortex::aggregates::{min_max::MinMax, nan_count::nan_count, sum_v2::SumV2};
 use vortex::array::aggregate_fn::{Accumulator, DynAccumulator, NumericalAggregateOpts};
 use vortex::array::stats::Precision;
+use vortex::array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex::dtype::{DType, FieldPath};
 use vortex::file::VortexFile;
 use vortex::scalar::Scalar;
 
+use crate::hooks::Fault;
 use crate::local::read_error;
+use crate::request::Watch;
 use crate::scan::Plan;
 use crate::{atoms, convert, request};
 
@@ -31,6 +33,15 @@ pub fn has_extrema(dtype: &DType) -> bool {
 /// Whether the native engine adds values of a dtype.
 pub fn has_sum(dtype: &DType) -> bool {
     Accumulator::try_new(SumV2, NumericalAggregateOpts::skip_nans(), dtype.clone()).is_ok()
+}
+
+/// Whether an array holds any value that a sum adds: neither null nor NaN.
+pub fn has_number(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<bool, Atom> {
+    let valid = array.valid_count(ctx).map_err(read_error)?;
+    if valid == 0 || !array.dtype().is_float() {
+        return Ok(valid > 0);
+    }
+    Ok(nan_count(array, ctx).map_err(read_error)? < valid)
 }
 
 struct Value(Option<Scalar>);
@@ -64,7 +75,12 @@ fn stored(file: &VortexFile, column: &str, operation: Atom) -> Option<Scalar> {
         })
 }
 
-async fn reduce(plan: &Plan, file: &VortexFile, operation: Atom) -> Result<Option<Scalar>, Atom> {
+async fn reduce(
+    plan: &Plan,
+    file: &VortexFile,
+    operation: Atom,
+    watch: &Watch,
+) -> Result<Option<Scalar>, Atom> {
     let dtype = plan.dtype().clone();
     let sum = operation == atoms::sum();
     if matches!(dtype, DType::Null) {
@@ -94,23 +110,27 @@ async fn reduce(plan: &Plan, file: &VortexFile, operation: Atom) -> Result<Optio
     };
     let mut ctx = file.session().create_execution_ctx();
     let mut stream = plan.stream(file, false, None)?;
-    // A null sum means either an overflow or no values at all.
+    // A null sum of some values means an overflow.
     let mut empty = true;
     while let Some(batch) = stream.next().await {
+        watch.begin(Fault::SlowBatch)?;
         let batch = batch.map_err(read_error)?;
         if sum && empty {
-            empty = batch.valid_count(&mut ctx).map_err(read_error)? == 0;
+            empty = !has_number(&batch, &mut ctx)?;
         }
         accumulator
             .accumulate(&batch, &mut ctx)
             .map_err(read_error)?;
     }
     let result = accumulator.finish().map_err(read_error)?;
+    if sum && empty {
+        return Ok(None);
+    }
     if result.is_null() {
-        return if empty || !sum {
-            Ok(None)
-        } else {
+        return if sum {
             Err(atoms::overflow())
+        } else {
+            Ok(None)
         };
     }
     if sum {
@@ -136,7 +156,7 @@ fn scan_reduce(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let lease = plan.lease()?;
-    request::submit(env, owner, timeout, async move {
-        reduce(&plan, &lease, operation).await.map(Value)
+    request::submit_watched(env, owner, timeout, |watch| async move {
+        reduce(&plan, &lease, operation, &watch).await.map(Value)
     })
 }

@@ -147,7 +147,7 @@ fn array_reduce(
             if !null && !crate::aggregate::has_sum(array.dtype()) {
                 return Err(atoms::unsupported_operation());
             }
-            if null || nulls(&mut ctx)? == array.len() {
+            if null || !crate::aggregate::has_number(array, &mut ctx)? {
                 return Ok(atoms::nil().encode(env));
             }
             let sum = vortex::aggregates::sum_v2::sum_v2(array, &mut ctx)

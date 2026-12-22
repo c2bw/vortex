@@ -604,12 +604,16 @@ defmodule Vortex.Array do
   most of the file.
   """
   @spec sort(t(), sort_key() | [sort_key()]) :: {:ok, t()} | {:error, Error.t()}
-  def sort(%__MODULE__{} = array, keys \\ Vortex.Expr.root()) do
+  def sort(%__MODULE__{} = array, keys \\ Vortex.Expr.root()), do: sort_within(array, keys, nil)
+
+  @doc false
+  # Sorts in `left` milliseconds, or without a limit.
+  def sort_within(array, keys, left) do
     {fields, descending} = sort_fields(nil, keys)
 
     with {:ok, input} <-
            array |> evaluate(%Vortex.Expr{ast: {:pack, fields}}) |> Error.during(:sort) do
-      Native.array_sort(array.reference, input.reference, descending)
+      Native.array_sort(array.reference, input.reference, descending, left)
       |> from_native(:sort)
       |> explain_order()
     end
@@ -894,6 +898,7 @@ defmodule Vortex.Array do
 
       Native.array_reduce(array.reference, unquote(function))
       |> Error.translate(unquote(function))
+      |> total(array)
       |> structs(array.dtype, opts, unquote(function))
     end
 
@@ -902,6 +907,17 @@ defmodule Vortex.Array do
     def unquote(:"#{function}!")(array, opts \\ []),
       do: Error.unwrap!(unquote(function)(array, opts))
   end
+
+  # A sum of integers may leave their range on the way to a total inside it. Aggregates add in a
+  # wider type.
+  defp total({:error, %Error{code: :overflow}} = error, array) do
+    case aggregate(array, [total: {:sum, Vortex.Expr.root()}], structs: false) do
+      {:ok, %{total: total}} -> {:ok, total}
+      _ -> error
+    end
+  end
+
+  defp total(result, _array), do: result
 
   @doc "Counts null values. `length/1` counts all of them."
   @spec null_count(t()) :: {:ok, non_neg_integer()} | {:error, Error.t()}

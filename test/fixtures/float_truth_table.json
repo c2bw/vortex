@@ -1,6 +1,6 @@
 {
   "engine": "vortex 0.97.0",
-  "policy": "Comparisons use IEEE-754 total order: NaN equals NaN and sorts above +inf; -0.0 sorts below +0.0 and is not equal to it. Arithmetic follows IEEE-754. Reductions skip nulls and NaN; an empty or all-null input reduces to nil; count includes NaN. An all-NaN sum is 0.0 (NaN skipped) while an all-null or empty sum is nil. list_contains ignores null list elements.",
+  "policy": "Comparisons use IEEE-754 total order: NaN equals NaN and sorts above +inf; -0.0 sorts below +0.0 and is not equal to it. Arithmetic follows IEEE-754. Reductions skip nulls and NaN; an empty or all-null input reduces to nil; count includes NaN. A sum without any number is nil, whether its values are null, NaN or absent. list_contains ignores null list elements.",
   "values": ["nan", "inf", "-inf", "-0.0", "0.0", "1.5", null],
   "comparisons": {
     "eq":  {"nan": [true, false, false, false, false, false, null], "-0.0": [false, false, false, true, false, false, null], "0.0": [false, false, false, false, true, false, null]},
@@ -18,7 +18,7 @@
     {"input": ["1.0", "nan", "-0.0", "inf", null], "sum": "inf", "min": "-0.0", "max": "inf", "count": 4, "null_count": 1},
     {"input": ["0.0", "-0.0"], "sum": "0.0", "min": "-0.0", "max": "0.0", "count": 2, "null_count": 0},
     {"input": ["inf", "-inf"], "sum": "nan", "min": "-inf", "max": "inf", "count": 2, "null_count": 0},
-    {"input": ["nan", "nan"], "sum": "0.0", "min": null, "max": null, "count": 2, "null_count": 0},
+    {"input": ["nan", "nan"], "sum": null, "min": null, "max": null, "count": 2, "null_count": 0},
     {"input": [null, null], "sum": null, "min": null, "max": null, "count": 0, "null_count": 2},
     {"input": [], "sum": null, "min": null, "max": null, "count": 0, "null_count": 0}
   ]
