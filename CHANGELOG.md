@@ -2,11 +2,11 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## Unreleased
+## 0.1.3 (2026-12-22)
 
 - **Changed**: `Vortex.top/4` over a dataset holds the best rows of all files instead of those of each. For the best 1,000 rows of 1,000 files, native memory for rows fell from 1.5 GB to 2 MB, and the time from 1.8 s to 0.5 s. `:max_bytes` now limits the whole result, before that of each file.
 - **Changed**: the sum of a float column without any number, such as one of only NaNs, is `nil` as documented and as in `Vortex.aggregate/3`. It was `0.0`.
-- **Fixed**: `:timeout` covers a whole call. Queries over datasets, and grouping and sorting, went on after their deadline while they merged and sorted, and could then return a result long after it. A stream gave each file that it went through the full `:timeout`, though it promises one per batch.
+- **Changed**: `:timeout` covers a whole call, so a slow query that used to finish late may now return `:timeout`. Queries over datasets, and grouping and sorting, went on after their deadline while they merged and sorted, and could then return a result long after it. A stream gave each file that it went through the full `:timeout`, though it promises one per batch.
 - **Fixed**: a slow file at the start of a dataset let the results of all others pile up in memory. Now at most twice `:concurrency` files are read ahead.
 - **Fixed**: the sum of an integer or decimal column that fits its type no longer gives `:overflow` because a part of it does not, as in `[max, 1, -5]`.
 - **Fixed**: the sum of a decimal column over a dataset could exceed 76 digits, which gives `:overflow` in one file. It now does so for both.
