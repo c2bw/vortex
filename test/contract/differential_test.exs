@@ -448,7 +448,7 @@ defmodule Vortex.DifferentialTest do
         assert row["words"] == rows |> known(:text) |> List.last(), context
         assert_near(row["median"], quantile(rows, :i16, 0.5), 1.0e-12, context)
         values = numbers(rows, :f64)
-        sizes = Enum.sum_by(values, &abs/1)
+        sizes = values |> Enum.map(&abs/1) |> Enum.sum()
         mean = if values != [], do: to_float(times(total(values), {1, length(values)}))
 
         if mean,

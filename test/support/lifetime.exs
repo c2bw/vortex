@@ -206,7 +206,15 @@ defmodule Vortex.Test.Lifetime do
     # The array is gone and other work reuses free memory, but the binary keeps its own.
     assert_receive :kept
     eventually(fn -> Runtime.stats().arrays == 0 end)
-    for _ <- 1..20, do: owned(fn -> Array.from_buffer!(:binary.copy(<<255>>, 800_000), :u64) end)
+
+    # The arrays stay in their processes: here they would live until this one collects garbage.
+    for _ <- 1..20 do
+      owned(fn ->
+        Array.from_buffer!(:binary.copy(<<255>>, 800_000), :u64)
+        :ok
+      end)
+    end
+
     send(keeper, :check)
     assert_receive {:part, <<50_001::64-native, 50_002::64-native, 50_003::64-native>>}
     assert_idle()
@@ -363,9 +371,10 @@ defmodule Vortex.Test.Lifetime do
     File.read!("/proc/self/smaps")
     |> String.split(~r/^(?=[0-9a-f]+-[0-9a-f]+ )/m, trim: true)
     |> Enum.filter(&String.contains?(&1, "mimalloc"))
-    |> Enum.sum_by(fn mapping ->
+    |> Enum.map(fn mapping ->
       [_, kb] = Regex.run(~r/^Rss:\s+(\d+)/m, mapping)
       String.to_integer(kb) / 1_024
     end)
+    |> Enum.sum()
   end
 end
