@@ -2,7 +2,7 @@ defmodule Vortex.Error do
   @moduledoc """
   Typed errors returned by Vortex operations.
 
-  Match on `:code`. `:source` is the path or object key that could not be opened, read or
+  Match on `:code`; the [error reference](errors.html) lists them. `:source` is the path or object key that could not be opened, read or
   written, when there is one; it is also part of the message. `:details` names the schema facts behind an error when they are known,
   never values from the data:
 
@@ -59,6 +59,9 @@ defmodule Vortex.Error do
 
   # A missing file means something else when writing.
   @destination_messages [:writer_open, :write_ipc_file]
+
+  @doc false
+  def codes, do: Map.keys(@messages)
 
   @doc false
   def new(code, operation, details \\ %{}, source \\ nil) do

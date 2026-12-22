@@ -2,6 +2,9 @@ defmodule Vortex.Storage do
   @moduledoc """
   A scoped client for positional HTTP and S3-compatible Vortex files.
 
+  The `:s3` backend is a preview: it is tested with an emulator and a self-hosted server, but not
+  yet with Amazon S3 or Cloudflare R2.
+
   Each read is pinned to a strong ETag or an object version obtained when the
   file is opened. Range responses must match the requested interval and object
   identity. Redirects and whole-object fallbacks are disabled. Configure the

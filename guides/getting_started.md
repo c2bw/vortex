@@ -297,4 +297,5 @@ the error. Match on `:code`:
   [remote storage](remote_and_python_migration.md).
 - `Vortex.Explorer`, `Vortex.Nx` and `Vortex.Arrow` exchange data with other libraries.
 - [Operations](operations.md) covers limits, timeouts and concurrency in production, and
-  [troubleshooting](troubleshooting.md) common problems.
+  [troubleshooting](troubleshooting.md) common problems. [Errors](errors.md) explains every code.
+- [When to use Vortex](choosing.md) compares it with Explorer, DuckDB, Parquet and plain lists.

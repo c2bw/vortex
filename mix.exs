@@ -25,11 +25,14 @@ defmodule Vortex.MixProject do
           "README.md",
           "guides/getting_started.md",
           "livebooks/vortex.livemd": [filename: "livebook_tour", title: "Livebook tour"],
+          "guides/choosing.md": [title: "When to use Vortex"],
           "guides/remote_and_python_migration.md": [title: "Remote storage and Python"],
           "guides/operations.md": [],
           "guides/memory_and_metrics.md": [],
           "guides/troubleshooting.md": [],
           "guides/native_scheduling.md": [],
+          "guides/errors.md": [],
+          "guides/compatibility.md": [],
           "guides/capabilities.md": [],
           "guides/schema_fidelity.md": [],
           "guides/experimental.md": [],
@@ -42,10 +45,10 @@ defmodule Vortex.MixProject do
           LICENSE: []
         ],
         groups_for_extras: [
-          Guides: ~r/(getting_started|vortex|remote_and_python_migration)\.(md|livemd)$/,
+          Guides: ~r/(getting_started|vortex|choosing|remote_and_python_migration)\.(md|livemd)$/,
           Operations:
-            ~r/guides\/(operations|memory_and_metrics|native_scheduling|troubleshooting)\.md/,
-          Compatibility: ~r/guides\/(capabilities|schema_fidelity)\.md/
+            ~r/guides\/(operations|memory_and_metrics|native_scheduling|troubleshooting|errors)\.md/,
+          Compatibility: ~r/guides\/(compatibility|capabilities|schema_fidelity|experimental)\.md/
         ],
         groups_for_modules: [
           "Query and compute": [

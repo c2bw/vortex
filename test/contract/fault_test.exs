@@ -32,7 +32,7 @@ defmodule Vortex.FaultTest do
 
     for bytes <- corrupt_open do
       case Vortex.open({:binary, bytes}) do
-        {:error, %Vortex.Error{code: code}} when code in [:invalid_format, :unsupported_encoding, :io] -> :ok
+        {:error, %Vortex.Error{code: code}} when code in [:invalid_format, :io] -> :ok
         other -> raise "unexpected vortex open result: \#{inspect(other)}"
       end
     end

@@ -1,6 +1,6 @@
 # Troubleshooting Vortex
 
-Use this decision tree to diagnose common failures quickly from the typed `%Vortex.Error{code: code}` or operational symptom.
+The [error reference](errors.md) explains every code. Use this decision tree to diagnose common failures quickly from the typed `%Vortex.Error{code: code}` or operational symptom.
 
 ```
 Symptom / Error
@@ -27,7 +27,7 @@ Symptom / Error
 │   ├── :invalid_format
 │   │   ├─ Truncated file, bad magic, corrupt footer or malformed IPC frame
 │   │   └─ Verify file size/checksum and producer edition (Vortex.Writer.options/0)
-│   ├── :unsupported_encoding / :unsupported_type / :unsupported_operation
+│   ├── :unsupported_type / :unsupported_operation
 │   │   ├─ File uses a wire ID, codec or extension outside the pinned Vortex 0.97.0 build
 │   │   └─ Inspect with `Vortex.layout/2` and `Vortex.capabilities/0`; rewrite under a frozen core edition
 │   ├── :resource_limit

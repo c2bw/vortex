@@ -63,7 +63,7 @@ This takes several minutes. Keep the variable set for later builds, or put `conf
 
 To download the library from your own server, set `VORTEX_PRECOMPILED_BASE_URL` to the folder with the release's archives. If installing fails, see [troubleshooting](guides/troubleshooting.md).
 
-This is a 0.1 release: the API may still change between minor versions, and the [changelog](CHANGELOG.md) will say how. `Vortex.Codec` and `Vortex.ArrowView` are [experimental](guides/experimental.md) and may change in any release.
+Until 1.0, the API may change between minor versions, and the [changelog](CHANGELOG.md) will say how. [Compatibility](guides/compatibility.md) describes what you can rely on, and which parts are experimental.
 
 ## Query an open file
 
@@ -129,9 +129,10 @@ Streaming memory is not strictly constant: it grew with file size in our [memory
 ## Documentation
 
 - [Getting started](guides/getting_started.md), and a [Livebook](livebooks/vortex.livemd) to run
+- [When to use Vortex](guides/choosing.md), and when Explorer, DuckDB, Parquet or plain lists
 - [Remote storage, and moving from Python](guides/remote_and_python_migration.md)
-- [Operations](guides/operations.md), [memory and metrics](guides/memory_and_metrics.md) and [troubleshooting](guides/troubleshooting.md)
-- [Supported features](guides/capabilities.md) and [type conversions](guides/schema_fidelity.md)
+- [Operations](guides/operations.md), [memory and metrics](guides/memory_and_metrics.md), [errors](guides/errors.md) and [troubleshooting](guides/troubleshooting.md)
+- [Compatibility](guides/compatibility.md), [supported features](guides/capabilities.md) and [type conversions](guides/schema_fidelity.md)
 - [Example applications](examples/consumer/README.md) with Explorer, Nx, Kino and Phoenix
 
 To work on the library itself, see [CONTRIBUTING](https://github.com/c2bw/vortex/blob/main/CONTRIBUTING.md).

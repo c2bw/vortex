@@ -1,6 +1,7 @@
 # Experimental APIs
 
-These interfaces can change while their contracts are being tested.
+These interfaces can change in any version, as the [compatibility guide](compatibility.md) says.
+`Vortex.Kino` is experimental too: what it shows in a notebook may change.
 
 ## Application-defined codecs
 

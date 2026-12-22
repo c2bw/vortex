@@ -3,7 +3,12 @@ defmodule Vortex.DocsTest do
   use ExUnit.Case, async: false
 
   # Runs the code of the user documentation in reading order. The matches in it are the checks.
-  for path <- ["README.md", "guides/getting_started.md"] do
+  for {path, least} <- [
+        {"README.md", 3},
+        {"guides/getting_started.md", 3},
+        {"guides/errors.md", 1},
+        {"guides/experimental.md", 2}
+      ] do
     @tag :tmp_dir
     test "#{path} runs as written", %{tmp_dir: dir} do
       code =
@@ -12,7 +17,7 @@ defmodule Vortex.DocsTest do
         |> List.flatten()
         |> Enum.reject(&(&1 =~ ~s({:vortex, "~>) or &1 =~ "objects.example.com"))
 
-      assert length(code) >= 3
+      assert length(code) >= unquote(least)
 
       ExUnit.CaptureIO.capture_io(fn ->
         ExUnit.CaptureIO.capture_io(:stderr, fn ->
@@ -22,6 +27,14 @@ defmodule Vortex.DocsTest do
         end)
       end)
     end
+  end
+
+  test "the error reference has every code, and no other" do
+    documented =
+      Regex.scan(~r/^\| `:(\w+)`/m, File.read!("guides/errors.md"), capture: :all_but_first)
+
+    assert documented |> List.flatten() |> Enum.sort() ==
+             Enum.sort(Enum.map(Vortex.Error.codes(), &to_string/1))
   end
 
   test "the documented version is the package version" do

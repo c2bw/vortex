@@ -18,7 +18,7 @@
       "id": "file-open",
       "tier": 0,
       "symbol": "VortexFile",
-      "binding": "Vortex.open/2",
+      "binding": "Vortex.open/2, Vortex.with_file!/2, Vortex.close/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -54,7 +54,7 @@
       "id": "file-metadata",
       "tier": 0,
       "symbol": "VortexFile::row_count",
-      "binding": "Vortex.schema/1, Vortex.row_count/1, Vortex.metadata/2",
+      "binding": "Vortex.schema/1, Vortex.row_count/1, Vortex.metadata/2, Vortex.columns/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -126,7 +126,7 @@
       "id": "file-write",
       "tier": 0,
       "symbol": "VortexWriteOptions::writer",
-      "binding": "Vortex.write/3, Vortex.Writer.write_stream/3, Vortex.Writer.options/0",
+      "binding": "Vortex.write/3, Vortex.Writer.write_stream/3, Vortex.Writer.options/0, Vortex.Writer.open/3, Vortex.Writer.append/3, Vortex.Writer.finish/2, Vortex.Writer.abort/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/file/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -153,7 +153,8 @@
         "tokio"
       ],
       "limitations": [
-        "Editions core2025.05.0 to core2026.08.3 with :default, :compact or :none compression and per-column presets for top-level fields."
+        "Editions core2025.05.0 to core2026.08.3 with :default, :compact or :none compression and per-column presets for top-level fields.",
+        "Maps, durations and binaries of a fixed size cannot be written to files, only passed on as Arrow or Vortex IPC. No edition of the format has the last two"
       ],
       "class": "upstream",
       "execution": "native",
@@ -200,7 +201,7 @@
       "id": "arrow-import",
       "tier": 0,
       "symbol": "ArrowSession::from_arrow_record_batch",
-      "binding": "Vortex.Arrow.from_ipc_stream/2",
+      "binding": "Vortex.Arrow.from_ipc_stream/2, Vortex.Arrow.stream_from_ipc!/2",
       "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -320,7 +321,7 @@
       "id": "scan-predicate",
       "tier": 1,
       "symbol": "ScanBuilder::with_filter",
-      "binding": "Vortex.filter/2",
+      "binding": "Vortex.filter/2, Vortex.scan/1, Vortex.collect/2, Vortex.Scan.validate/1, Vortex.explain/1, Vortex.prepare/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -540,7 +541,7 @@
       "id": "scan-expressions",
       "tier": 1,
       "symbol": "Expression::bind",
-      "binding": "Vortex.Expr.col/1, Vortex.Expr.lit/2, Vortex.Expr.if_else/3, Vortex.Expr.coalesce/2, Vortex.Expr.like/2, Vortex.Expr.list_contains/2",
+      "binding": "Vortex.Expr, Vortex.expr/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/expr/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -580,7 +581,7 @@
       "id": "array-stream",
       "tier": 2,
       "symbol": "ArrayStream",
-      "binding": "Vortex.stream!/2, Vortex.stream_rows!/2, Vortex.Cursor.next/2",
+      "binding": "Vortex.stream!/2, Vortex.stream_rows!/2, Vortex.Cursor.next/2, Vortex.Scan.cursor/2, Vortex.Cursor",
       "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -618,7 +619,7 @@
       "id": "array-tree",
       "tier": 2,
       "symbol": "ArrayRef::children_iter",
-      "binding": "Vortex.Array.tree/2",
+      "binding": "Vortex.Array.tree/2, Vortex.Array.dtype/1, Vortex.Array.length/1, Vortex.Array.encoding/1, Vortex.Array.nbytes/1, Vortex.Array.null_count/1, Vortex.Array.stats/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -645,7 +646,8 @@
         "tokio"
       ],
       "limitations": [
-        "Describes the in-memory array after execution, not the persisted file layout"
+        "Describes the in-memory array after execution, not the persisted file layout",
+        "Names of encodings and the shape of the tree follow the engine and may change with it"
       ],
       "class": "upstream",
       "execution": "native",
@@ -800,7 +802,7 @@
       "id": "array-compression",
       "tier": 2,
       "symbol": "BtrBlocksCompressor::compress",
-      "binding": "Vortex.Array.compress/1, Vortex.Array.canonicalize/1",
+      "binding": "Vortex.Array.compress/1, Vortex.Array.canonicalize/1, Vortex.Array.compact/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/compressor/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -901,7 +903,7 @@
       "id": "http-range",
       "tier": null,
       "symbol": "VortexReadAt",
-      "binding": "Vortex.Storage.new/1, Vortex.open/2",
+      "binding": "Vortex.Storage.new/1, Vortex.open/2, Vortex.Storage.object/2, Vortex.Storage.close/1, Vortex.Storage.stats/1",
       "source": "https://docs.rs/vortex/0.97.0/vortex/io/index.html",
       "status": "implemented",
       "stability": "stable",
@@ -937,7 +939,7 @@
       "id": "s3-range-put",
       "tier": null,
       "symbol": "VortexReadAt",
-      "binding": "Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.Storage.delete/3, Vortex.open/2",
+      "binding": "Vortex.Storage.write/4, Vortex.Storage.update_credentials/2, Vortex.Storage.list/3, Vortex.Storage.delete/3, Vortex.open/2, Vortex.Storage.object/2, Vortex.Storage.r2/3",
       "source": "https://docs.rs/vortex/0.97.0/vortex/io/index.html",
       "status": "implemented",
       "stability": "preview",
@@ -965,7 +967,8 @@
       ],
       "limitations": [
         "Objects above the configured threshold use multipart upload",
-        "Live R2 verification is pending"
+        "Tested with an emulator and SeaweedFS, not yet with Amazon S3 or Cloudflare R2",
+        "Keys with an empty, `.` or `..` part or a control character are listed but cannot be used"
       ],
       "class": "service",
       "execution": "native",
@@ -976,7 +979,7 @@
       "id": "s3-multipart",
       "tier": null,
       "symbol": "MultipartStore, AwsAuthorizer",
-      "binding": "Vortex.Storage.write/4, Vortex.Storage.write_stream/4, Vortex.Storage.reconcile/4",
+      "binding": "Vortex.Storage.write/4, Vortex.Storage.write_stream/4, Vortex.Storage.reconcile/4, Vortex.Storage.cleanup_staging/1",
       "source": "https://docs.rs/object_store/0.14.2/object_store/trait.MultipartStore.html",
       "status": "implemented",
       "stability": "preview",
@@ -1004,7 +1007,7 @@
       ],
       "limitations": [
         "The encoded object is staged on local disk before upload",
-        "Live R2 verification is pending"
+        "Tested with an emulator and SeaweedFS, not yet with Amazon S3 or Cloudflare R2"
       ],
       "class": "service",
       "execution": "native",
@@ -1018,7 +1021,7 @@
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/arrow/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "internal-only",
       "tested_by": null,
       "types": [],
       "features": [],
@@ -1067,7 +1070,8 @@
       "features": [],
       "limitations": [
         "Reads only the decoded footer: layout tree, segment map and file statistics. The pinned footer does not record the writer edition, so :edition is :unavailable",
-        "Traversal is bounded by :max_depth (≤256) and :max_nodes (≤100,000); layout metadata text is truncated at 4 KiB"
+        "Traversal is bounded by :max_depth (≤256) and :max_nodes (≤100,000); layout metadata text is truncated at 4 KiB",
+        "Names of layouts and encodings follow the engine and may change with it"
       ],
       "class": "extra",
       "execution": "native",
@@ -1091,7 +1095,8 @@
       "limitations": [
         "Upstream vortex-ipc 0.97.0 messages: one DType message then Array messages, no end marker",
         "Messages over :max_message_bytes (default 64 MiB) are refused before buffering; at most 1,000,000 rows per batch",
-        "Nodes without a serialized form (lazy slices, expression results) are executed before encoding; other encodings are kept"
+        "Nodes without a serialized form (lazy slices, expression results) are executed before encoding; other encodings are kept",
+        "Only the same Vortex version is sure to read the bytes. Keep data in files or as Arrow"
       ],
       "class": "extra",
       "execution": "native",
@@ -1101,16 +1106,16 @@
     {
       "id": "python-datasets",
       "tier": null,
-      "symbol": "Python dataset and dataframe protocol helpers",
+      "symbol": "Python dataset adapters for PyArrow, Polars, DuckDB and Ray",
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/scan/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "unsupported",
       "tested_by": null,
       "types": [],
       "features": [],
       "limitations": [
-        "Dataset and distributed integrations are outside core"
+        "These are Python protocols. Vortex.Dataset queries many files, and Arrow IPC reaches other engines"
       ],
       "class": "extra"
     },
@@ -1147,7 +1152,7 @@
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "deferred",
       "tested_by": null,
       "types": [],
       "features": [],
@@ -1163,7 +1168,7 @@
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/scalar_fn/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "deferred",
       "tested_by": null,
       "types": [],
       "features": [],
@@ -1179,7 +1184,7 @@
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/layout/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "deferred",
       "tested_by": null,
       "types": [],
       "features": [],
@@ -1195,7 +1200,7 @@
       "binding": null,
       "source": "https://docs.rs/vortex/0.97.0/vortex/dtype/index.html",
       "status": "pending",
-      "stability": "unavailable",
+      "stability": "deferred",
       "tested_by": null,
       "types": [],
       "features": [],
@@ -1203,6 +1208,206 @@
         "Versioned external extensions are deferred"
       ],
       "class": "plugin"
+    },
+    {
+      "id": "datasets",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Dataset.open/2, Vortex.Dataset.sources/1",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/differential_test.exs",
+        "id": "aggregates agree in every layout"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Local files, HTTP objects given one by one, and S3 prefixes. The set of files is fixed when it is opened",
+        "No joins, catalogs, transactions or schema evolution beyond filling missing columns"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "folder | glob | object prefix | list of sources",
+      "outputs": "Vortex.Dataset"
+    },
+    {
+      "id": "terms",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Array.from_list/2, Vortex.Array.from_columns/2, Vortex.Array.from_rows/2, Vortex.Array.fetch/2, Vortex.Array.to_list/2, Vortex.Array.to_columns/2, Vortex.Array.to_rows/2",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/data_test.exs",
+        "id": "types are inferred from nested and mixed values"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Maps, unknown extensions and binaries of a fixed size have no terms (unsupported_type)"
+      ],
+      "class": "extra",
+      "execution": "fallback",
+      "inputs": "lists, columns or rows of terms",
+      "outputs": "Vortex.Array | terms"
+    },
+    {
+      "id": "explorer",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Explorer.to_dataframe/2, Vortex.Explorer.from_dataframe/2, Vortex.Explorer.stream_dataframes!/2",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "examples/consumer/explorer.exs",
+        "id": "to_dataframe"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Needs the optional package explorer. Data is copied through Arrow IPC",
+        "Some types change, see the schema fidelity guide"
+      ],
+      "class": "extra",
+      "execution": "fallback",
+      "inputs": "Vortex.Array | query | dataframe",
+      "outputs": "Explorer.DataFrame | Vortex.Array"
+    },
+    {
+      "id": "nx",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Nx.to_tensor/2, Vortex.Nx.to_batches!/2",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "examples/consumer/nx.exs",
+        "id": "to_tensor"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Needs the optional package nx. Values are copied; nulls need a fill value"
+      ],
+      "class": "extra",
+      "execution": "fallback",
+      "inputs": "Vortex.Array | query of numbers",
+      "outputs": "Nx.Tensor"
+    },
+    {
+      "id": "livebook",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Kino",
+      "source": "library",
+      "status": "implemented",
+      "stability": "experimental",
+      "tested_by": {
+        "path": "examples/consumer/kino.exs",
+        "id": "Kino"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Needs the optional package kino. What it shows may change in any release"
+      ],
+      "class": "extra",
+      "execution": "fallback",
+      "inputs": "Vortex.File | Vortex.Array",
+      "outputs": "Kino.Layout"
+    },
+    {
+      "id": "codecs",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Codec",
+      "source": "library",
+      "status": "implemented",
+      "stability": "experimental",
+      "tested_by": {
+        "path": "test/contract/experimental_test.exs",
+        "id": "codec dispatch is explicit"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Runs in Elixir on whole values. It adds no native encoding"
+      ],
+      "class": "extra",
+      "execution": "fallback",
+      "inputs": "a module and its values",
+      "outputs": "Vortex.Array with an extension type"
+    },
+    {
+      "id": "arrow-view",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.ArrowView",
+      "source": "library",
+      "status": "implemented",
+      "stability": "experimental",
+      "tested_by": {
+        "path": "test/contract/experimental_test.exs",
+        "id": "Arrow data survives its producer and honors the byte limit"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Native byte order, and only three types. The binary keeps the whole buffer in memory"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "Vortex.Array of required i64, u64 or f64",
+      "outputs": "{:ok, binary}"
+    },
+    {
+      "id": "sessions",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Session, Vortex.Runtime.stats/0, Vortex.capabilities/0, Vortex.version/0",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/runtime_test.exs",
+        "id": "G4 two sessions under asymmetric load"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "The keys of counters may be added to"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "limits and timeouts",
+      "outputs": "Vortex.Session | counters"
+    },
+    {
+      "id": "telemetry",
+      "tier": null,
+      "symbol": "—",
+      "binding": "Vortex.Telemetry",
+      "source": "library",
+      "status": "implemented",
+      "stability": "stable",
+      "tested_by": {
+        "path": "test/contract/telemetry_test.exs",
+        "id": "K2 catalog declares event names, units and low-cardinality metadata keys"
+      },
+      "types": [],
+      "features": [],
+      "limitations": [
+        "Measurements and metadata may be added to events"
+      ],
+      "class": "extra",
+      "execution": "native",
+      "inputs": "—",
+      "outputs": "events"
     }
   ],
   "upstream_tiers": [

@@ -14,7 +14,9 @@ defmodule Mix.Tasks.Vortex.Capabilities do
 
     * the Vortex, Arrow Rust and Python pins match `Cargo.lock` and
       `scripts/fixtures-requirements.txt`;
-    * every binding named by an implemented entry is an exported function;
+    * every binding named by an implemented entry is a public module or an exported function;
+    * every public function belongs to an entry, except raising variants;
+    * every entry has one of the stability classes that the compatibility guide defines;
     * every advertised type constructs a native array under the compiled engine;
     * every implemented entry names a test file containing its test identifier;
     * every upstream Tier 0–2 capability maps to known entries.
@@ -25,6 +27,11 @@ defmodule Mix.Tasks.Vortex.Capabilities do
 
   @manifest "priv/capabilities.json"
   @guide "guides/capabilities.md"
+
+  @stability %{
+    "implemented" => ~w(stable preview experimental),
+    "pending" => ~w(unsupported deferred internal-only)
+  }
 
   @type_probes %{
     "null" => [:null],
@@ -74,6 +81,12 @@ defmodule Mix.Tasks.Vortex.Capabilities do
     ids = Enum.map(entries, &Map.fetch!(&1, "id"))
     unless Enum.uniq(ids) == ids, do: Mix.raise("Capability matrix contains duplicate IDs")
 
+    for %{"id" => id, "status" => status, "stability" => stability} <- entries,
+        stability not in @stability[status],
+        do: Mix.raise("Capability #{id} has the wrong stability #{stability}")
+
+    covered!(entries)
+
     Enum.each(entries, fn
       %{"status" => "implemented", "tested_by" => %{"path" => path, "id" => test}} = entry ->
         unless String.contains?(File.read!(path), test),
@@ -122,18 +135,51 @@ defmodule Mix.Tasks.Vortex.Capabilities do
       do: Mix.raise("Capability matrix Python pin is stale")
   end
 
+  # Every public function belongs to an entry, by itself or with its whole module.
+  defp covered!(entries) do
+    bound =
+      for %{"binding" => binding} when is_binary(binding) <- entries,
+          reference <- String.split(binding, ", "),
+          into: MapSet.new(),
+          do: reference |> String.split("/") |> hd() |> String.trim_trailing("!")
+
+    {:ok, modules} = :application.get_key(:vortex, :modules)
+
+    # Structs of queries and errors, whose functions are those of Elixir's protocols.
+    missing =
+      for module <- modules,
+          {:docs_v1, _, _, _, %{}, _, docs} <- [Code.fetch_docs(module)],
+          {{kind, name, arity}, _, _, %{}, _} when kind in [:function, :macro] <- docs,
+          name = name |> to_string() |> String.trim_trailing("!"),
+          inspect(module) not in bound and "#{inspect(module)}.#{name}" not in bound,
+          not String.starts_with?(inspect(module), "Mix.Tasks"),
+          do: "#{inspect(module)}.#{name}/#{arity}"
+
+    if missing != [],
+      do: Mix.raise("No capability names #{missing |> Enum.uniq() |> Enum.join(", ")}")
+  end
+
   defp bindings!(%{"binding" => binding, "id" => id}) do
     for reference <- String.split(binding, ", ") do
-      with [_, module, function, arity] <- Regex.run(~r/\A(.+)\.([a-z_!?]+)\/(\d+)\z/, reference),
+      with false <- module?(reference),
+           [_, module, function, arity] <-
+             Regex.run(~r/\A(.+)\.([a-z0-9_!?]+)\/(\d+)\z/, reference),
            module = Module.concat([module]),
            {:module, _} <- Code.ensure_loaded(module),
-           true <- function_exported?(module, String.to_atom(function), String.to_integer(arity)) do
+           true <- exported?(module, String.to_atom(function), String.to_integer(arity)) do
         :ok
       else
+        true -> :ok
         _ -> Mix.raise("Capability #{id} names a missing function #{reference}")
       end
     end
   end
+
+  defp exported?(module, name, arity),
+    do: function_exported?(module, name, arity) or macro_exported?(module, name, arity)
+
+  defp module?(reference),
+    do: reference =~ ~r/\A[A-Z][\w.]+\z/ and Code.ensure_loaded?(Module.concat([reference]))
 
   defp types!(%{"types" => types, "id" => id}) do
     for tag <- types do
@@ -214,7 +260,11 @@ defmodule Mix.Tasks.Vortex.Capabilities do
       "Required capabilities from [the upstream language binding guide](#{matrix["upstream_tiers_source"]}).\n\n",
       "Tier 0–2 describe the file, scan and array primitives exposed by this binding. ",
       "The Python dataset APIs and distributed query planning have separate scope. ",
-      "The Arrow C bridge is internal. Tier 3 plugin authoring is deferred.\n\n",
+      "The Arrow C bridge is internal. Tier 3 plugin authoring is deferred. This is not a claim ",
+      "that every feature of the Python package exists here.\n\n",
+      "The classes of stability are those of the [compatibility guide](compatibility.md): stable, ",
+      "preview and experimental for what exists, and unsupported, deferred and internal-only for ",
+      "what does not.\n\n",
       "| Tier | Upstream capability | Entries | State |\n| --- | --- | --- | --- |\n",
       tiers,
       "\n## Upstream capabilities\n\n",

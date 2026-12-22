@@ -1,6 +1,6 @@
 defmodule Vortex.Kino do
   @moduledoc """
-  Optional Livebook rendering through Kino.
+  Experimental Livebook rendering through Kino, whose output may change in any version.
 
   File rendering shows cached metadata. Fetching rows is explicit and
   bounded. Add Kino to the notebook's dependencies.
