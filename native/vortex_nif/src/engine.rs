@@ -262,20 +262,22 @@ pub async fn scan_count(
     Ok(rows)
 }
 
-/// Shared production sparse file take used by both `file_take` NIF and Layer B.
+/// The take of the `file_take` NIF from a local file, for Layer B.
 pub async fn file_take(
     session: &VortexSession,
     file: &VortexFile,
     selection: &Selection,
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
-    file_take_with_cancel(session, file, selection, limits, None, None).await
+    let splits = Some(LOCAL_TAKE_SPLITS);
+    file_take_with_cancel(session, file, selection, limits, splits, None).await
 }
 
-/// The splits that a take from a local file decodes at a time. Rows far apart each need a whole
-/// chunk decoded, and by default dozens of those are in progress at once. With this bound, takes
-/// from 100 million rows held half as much memory and were as fast. Filtered scans were slower.
-pub const LOCAL_TAKE_SPLITS: usize = 16;
+/// The splits that a take from a local file decodes at a time, at most. Rows far apart each need a
+/// whole chunk decoded, and by default four of those are in progress for each CPU. On 24 CPUs this
+/// bound held a third less memory in large files at the same speed; 16 was up to 40% slower.
+/// Filtered scans were slower with any bound.
+pub const LOCAL_TAKE_SPLITS: usize = 32;
 
 pub async fn file_take_with_cancel(
     session: &VortexSession,
