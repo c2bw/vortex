@@ -16,7 +16,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Fixed**: `Vortex.Storage.list/3` failed with `:io` when any key under the prefix had an empty part, as `a//b.vortex` does, and dropped the last `/` of keys that stand for folders. It returns all keys as they are, and asks the server only for those with the prefix: listing `events/2026-01` went through all of `events/`.
 - **Added**: guides on [compatibility](guides/compatibility.md), [errors](guides/errors.md) and [when to use Vortex](guides/choosing.md). The capability matrix names every public function and tells stable, preview and experimental ones apart. `Vortex.Kino` is now marked experimental.
 - **Improved**: the error for an S3 key that cannot be used says what is wrong with it.
-- **Improved**: sums and means of floats in `Vortex.aggregate/3` and `Vortex.group_by/4` are corrected for rounding, so how files divide the rows hardly changes them.
+- **Improved**: sums and means of floats in `Vortex.aggregate/3` and `Vortex.group_by/4` are corrected for rounding, so how files divide the rows hardly changes them. They take up to 10% longer.
 
 ## 0.1.2 (2026-12-22)
 

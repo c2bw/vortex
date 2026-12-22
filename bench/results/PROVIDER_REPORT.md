@@ -1,4 +1,51 @@
-# Vortex 0.1.0 Provider Qualification Report (O / J2)
+# Storage providers
+
+| Provider | State | Checked with |
+| --- | --- | --- |
+| Moto 5, an emulator | PASS | the S3 tests with injected faults, and the live suite |
+| SeaweedFS 4.59, self-hosted | PASS | the live suite, 20 of 20 checks |
+| Amazon S3 | **UNVERIFIED** | no bucket and credentials were available |
+| Cloudflare R2 | **UNVERIFIED** | no bucket and credentials were available |
+
+Writing to and listing S3-compatible storage stays a *preview* for this reason. An emulator does not
+show how a real provider throttles, orders conflicting writes or answers rare requests.
+
+Measured on 2026-12-22: SeaweedFS at `0ee4c64` with the changes committed in `1cae503`
+([raw data](provider-seaweedfs.json)), Moto at `1cae503` and again at `ef98616`.
+
+## What the live suite checks
+
+    export VORTEX_S3_ENDPOINT=https://s3.example.com VORTEX_S3_BUCKET=test VORTEX_S3_REGION=us-east-1
+    export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+    "$VORTEX_PYTHON" scripts/s3_live.py --provider "Amazon S3" --output provider.json
+
+Uploads in one request and in parts; that of eight writers of one name exactly one wins; whole and
+partial reads, compared with an independent client; deadlines and killed writers, without parts left
+behind; partitioned datasets and concurrent queries; keys with spaces, `%`, Unicode and reserved
+characters, compared with the listing of boto3; files that another program wrote; more than 1,000
+files; replaced credentials; deletion; files replaced while open; missing files and buckets; a wrong
+secret. It writes only below a new `vortex-test-<random>/` and deletes only what it wrote.
+
+The manual workflow `r2_manual.yml` runs it against R2 once the secrets are set.
+
+## Differences between servers
+
+- SeaweedFS joins repeated slashes in a key and stores `\` as `/`, so these names are checked only
+  on Moto. The suite compares each name with what boto3 finds for it.
+- A name has at most 1,024 bytes on S3. SeaweedFS also limits each part of a path to 255 bytes.
+
+## Defects found
+
+- Listing gave `:io` when any key under the prefix had an empty part, as `a//b.vortex` does, and
+  dropped the last `/` of keys that stand for folders. The listing of `object_store` cleans up the
+  names it receives. The library now sends and reads these requests itself (`1cae503`).
+- Keys with `%` and some other characters were stored under an encoded name in 0.1.0 and 0.1.1.
+  0.1.2 fixed this. Objects written before keep their name and are found under it; nothing is
+  renamed. See the [remote guide](../../guides/remote_and_python_migration.md).
+
+---
+
+# Earlier: 0.1.0
 
 ## Summary
 

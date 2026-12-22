@@ -626,7 +626,8 @@ defmodule VortexSoak do
   # Cancels a cursor while its read-ahead is at work.
   defp perform(:cancelled, fixture, _, _, _, opts) do
     Vortex.with_file!(fixture, opts, fn file ->
-      {:ok, cursor} = Vortex.Scan.cursor(Vortex.scan(file), batch_size: 1_000, prefetch: 2)
+      {:ok, cursor} =
+        file |> Vortex.scan() |> Vortex.Scan.cursor(batch_size: 1_000, prefetch: 2) |> busy_or()
 
       for _ <- 1..:rand.uniform(3),
           do: {:ok, _} = Vortex.Cursor.next(cursor, timeout: @timeout) |> busy_or()
