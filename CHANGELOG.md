@@ -2,6 +2,12 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## Unreleased
+
+- **Fixed**: `Vortex.write/3` of a stream of rows could lose rows without an error. After every 10,000 rows, it took a row whose values are all lists for a batch of columns, so rows such as `%{tags: []}` there vanished, and others gave an error. Once a stream has given a row, all its maps are rows.
+- **Fixed**: with `missing: nil`, a stream of rows may hold empty maps, as a list may. They raised an error.
+- **Changed**: a stream that gives a batch after rows always raises. It was accepted after exactly 10,000 rows, or a multiple of them.
+
 ## 0.1.3 (2026-12-22)
 
 - **Changed**: `Vortex.top/4` over a dataset holds the best rows of all files instead of those of each. For the best 1,000 rows of 1,000 files, native memory for rows fell from 1.5 GB to 2 MB, and the time from 1.8 s to 0.5 s. `:max_bytes` now limits the whole result, before that of each file.

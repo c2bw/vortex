@@ -896,7 +896,7 @@ defmodule Vortex do
       10,000 decide the types, and every column may hold nulls;
     * a list or stream of batches, each an array, columns or a list of rows. Only one batch is
       held at a time. Without a `:schema`, the first batch decides the types. A map whose
-      values are all lists is a batch of columns, not a row.
+      values are all lists is a batch of columns, not a row, unless a row came before it.
 
   An existing file is an error unless `overwrite: true` is given. A file appears complete or not
   at all.

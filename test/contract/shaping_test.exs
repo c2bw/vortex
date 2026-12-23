@@ -226,6 +226,52 @@ defmodule Vortex.ShapingTest do
 
       assert message =~ "pass :schema"
     end
+
+    test "a stream of rows gives the same table as a list of them", %{tmp_dir: dir} do
+      path = Path.join(dir, "rows.vortex")
+
+      write = fn rows, opts ->
+        with :ok <- Vortex.write(path, rows, [overwrite: true] ++ opts),
+             do: path |> Vortex.read!() |> Array.to_rows!(keys: :atoms)
+      end
+
+      # A stream is written 10,000 rows at a time, so the rows after these start a new batch.
+      full = for id <- 1..10_000, do: %{id: id, tags: [id]}
+
+      for rows <- [
+            [%{id: 1}, %{}],
+            [%{}, %{id: 1}],
+            [%{id: 1}, %{}, %{}, %{id: 2}],
+            [%{}, %{tags: [7, 8]}],
+            full ++ [%{}],
+            full ++ [%{}, %{id: 5}],
+            full ++ [%{tags: [7, 8]}],
+            full ++ [%{tags: []}],
+            tl(full) ++ [%{}, %{tags: []}, %{id: 5}]
+          ],
+          schema <- [nil, [id: {:nullable, :i64}, tags: {:nullable, {:list, :i64}}]] do
+        opts = [missing: nil, schema: schema]
+        expected = write.(rows, opts)
+        assert length(expected) == length(rows)
+        assert write.(Stream.map(rows, & &1), opts) == expected
+      end
+
+      assert write.(Stream.map([%{id: 1}, %{}], & &1), missing: nil) == [%{id: 1}, %{id: nil}]
+
+      # Without `missing: nil`, both refuse such rows.
+      for rows <- [[%{id: 1}, %{}], [%{}, %{id: 1}], full ++ [%{}]],
+          data <- [rows, Stream.map(rows, & &1)] do
+        assert {:error, %Error{code: :schema_mismatch, operation: :from_rows}} = write.(data, [])
+      end
+
+      for rows <- [[%{id: 1}], full] do
+        mixed = Stream.concat(rows, [Array.from_columns!(id: [1])])
+        assert_raise ArgumentError, ~r/not both/, fn -> write.(mixed, []) end
+      end
+
+      batches = Stream.map([%{id: [1, 2]}, %{id: []}, [%{id: 3}]], & &1)
+      assert write.(batches, []) == [%{id: 1}, %{id: 2}, %{id: 3}]
+    end
   end
 
   describe "aggregates" do

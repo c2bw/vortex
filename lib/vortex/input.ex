@@ -80,32 +80,35 @@ defmodule Vortex.Input do
 
   @stream_rows 10_000
 
-  # Collects single rows into batches. A map of lists is a batch of columns, as it always was.
+  # Collects single rows into batches. A map of lists is a batch of columns, as it always was,
+  # unless a row came before it: from then on every map is a row. An empty map is always one.
   defp gather(data) do
     Stream.transform(
       data,
-      fn -> {0, []} end,
+      fn -> {:open, 0, []} end,
       fn
-        item, {count, rows} when is_map(item) and not is_struct(item) and map_size(item) > 0 ->
+        item, {kind, count, rows} when is_map(item) and not is_struct(item) ->
           cond do
-            count == 0 and Enum.all?(item, &column?(elem(&1, 1))) -> {[item], {0, []}}
-            count + 1 == @stream_rows -> {[{:rows, Enum.reverse([item | rows])}], {0, []}}
-            true -> {[], {count + 1, [item | rows]}}
+            kind == :open and columns?(item) -> {[item], {:open, 0, []}}
+            count + 1 == @stream_rows -> {[{:rows, Enum.reverse([item | rows])}], {:rows, 0, []}}
+            true -> {[], {:rows, count + 1, [item | rows]}}
           end
 
-        item, {0, []} ->
-          {[item], {0, []}}
+        item, {:open, 0, []} ->
+          {[item], {:open, 0, []}}
 
         _item, _rows ->
           raise ArgumentError, "a stream holds either rows or batches, not both"
       end,
       fn
-        {0, []} -> {[], nil}
-        {_, rows} -> {[{:rows, Enum.reverse(rows)}], nil}
+        {_, 0, []} -> {[], nil}
+        {_, _, rows} -> {[{:rows, Enum.reverse(rows)}], nil}
       end,
       fn _ -> :ok end
     )
   end
+
+  defp columns?(map), do: map != %{} and Enum.all?(map, &column?(elem(&1, 1)))
 
   defp column?(values),
     do: is_list(values) or is_struct(values, Range) or is_struct(values, Array)
