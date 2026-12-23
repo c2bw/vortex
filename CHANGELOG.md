@@ -2,7 +2,7 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## Unreleased
+## 0.1.4 (2026-12-23)
 
 - **Fixed**: `Vortex.write/3` of a stream of rows could lose rows without an error. After every 10,000 rows, it took a row whose values are all lists for a batch of columns, so rows such as `%{tags: []}` there vanished, and others gave an error. Once a stream has given a row, all its maps are rows.
 - **Fixed**: with `missing: nil`, a stream of rows may hold empty maps, as a list may. They raised an error.
