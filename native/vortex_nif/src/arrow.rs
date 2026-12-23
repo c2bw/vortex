@@ -325,7 +325,7 @@ fn concat(
 fn checked_dtype(schema: &Schema, strict: bool) -> Result<DType, Atom> {
     fn fields_valid(fields: &Fields, depth: usize) -> bool {
         let mut names = std::collections::HashSet::with_capacity(fields.len().min(1024));
-        fields.len() <= 1024
+        fields.len() <= convert::MAX_FIELDS
             && fields.iter().all(|field| {
                 names.insert(field.name()) && field_type_valid(field.data_type(), depth + 1)
             })

@@ -51,10 +51,7 @@ defmodule Vortex.Explorer do
     {batch_size, opts} = Keyword.pop(opts, :batch_size, 8192)
 
     plan
-    |> Vortex.stream!(
-      batch_size: batch_size,
-      max_bytes: Keyword.get(opts, :max_bytes, 64 * 1024 * 1024)
-    )
+    |> Vortex.stream!([batch_size: batch_size] ++ Keyword.take(opts, [:max_bytes, :timeout]))
     |> Stream.map(&Error.unwrap!(to_dataframe(&1, opts)))
   end
 

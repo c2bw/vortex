@@ -105,6 +105,12 @@ impl<'a> Compiler<'a> {
         Ok(proto.encode_to_vec())
     }
 
+    /// Every field of a table brings a few nodes of its own, such as a cast of a column, so that
+    /// the budget limits what is computed and not how wide a table may be.
+    pub fn allow_fields(&mut self, count: usize) {
+        self.nodes = self.nodes.saturating_add(count.saturating_mul(4));
+    }
+
     pub fn compile(&mut self, term: Term) -> Result<BoundExpression, Failure> {
         let result = self.lower(term, 0).and_then(|expression| {
             expression
@@ -222,9 +228,10 @@ impl<'a> Compiler<'a> {
         if count == 0 {
             return Err(atoms::invalid_expression());
         }
-        if count > self.nodes {
+        if count > convert::MAX_FIELDS {
             return Err(atoms::resource_limit());
         }
+        self.allow_fields(count);
         let fields: Vec<(String, Term)> =
             fields.decode().map_err(|_| atoms::invalid_expression())?;
         let mut names = std::collections::HashSet::with_capacity(count);
@@ -244,7 +251,10 @@ impl<'a> Compiler<'a> {
         let Some(fields) = source.as_struct_fields_opt() else {
             return Err(atoms::type_mismatch());
         };
-        if names.list_length().map_or(true, |count| count > 1024) {
+        if names
+            .list_length()
+            .map_or(true, |count| count > convert::MAX_FIELDS)
+        {
             return Err(atoms::invalid_expression());
         }
         let names: Vec<String> = names.decode().map_err(|_| atoms::invalid_expression())?;
@@ -521,11 +531,11 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
-    fn two(
+    fn two<'t>(
         &mut self,
         op: Atom,
-        first: Term,
-        second: Term,
+        first: Term<'t>,
+        second: Term<'t>,
         depth: usize,
     ) -> Result<Expression, Atom> {
         if op == atoms::literal() {
@@ -570,6 +580,9 @@ impl<'a> Compiler<'a> {
             }
             return self.checked(expr::list_contains(lhs, rhs));
         }
+        if op == atoms::logical_and() || op == atoms::logical_or() {
+            return self.junction(op, first, second, depth);
+        }
         let (lhs, rhs) = self.operands(op, first, second, depth + 1)?;
         if op == atoms::coalesce() {
             self.same_type(op, &lhs, &rhs)?;
@@ -606,6 +619,54 @@ impl<'a> Compiler<'a> {
             });
         }
         self.binary(op, lhs, rhs)
+    }
+
+    /// Joins a chain of conditions, however it is nested, as a balanced tree. A chain of many
+    /// would otherwise be as deep as it is long. The order of the conditions stays.
+    #[inline(never)]
+    fn junction<'t>(
+        &mut self,
+        op: Atom,
+        first: Term<'t>,
+        second: Term<'t>,
+        depth: usize,
+    ) -> Result<Expression, Atom> {
+        let mut conditions = Vec::new();
+        let mut pending = vec![second, first];
+        while let Some(term) = pending.pop() {
+            match term.decode::<(Atom, Term, Term)>() {
+                Ok((tag, first, second)) if tag == op => {
+                    self.nodes = self
+                        .nodes
+                        .checked_sub(1)
+                        .ok_or_else(atoms::resource_limit)?;
+                    pending.extend([second, first]);
+                }
+                _ => conditions.push(term),
+            }
+        }
+        // The levels of the tree count as those of any other expression.
+        let depth = depth + conditions.len().next_power_of_two().trailing_zeros() as usize;
+        let boolean = DType::Bool(Nullability::NonNullable);
+        let mut level = conditions
+            .into_iter()
+            .map(|term| match untyped(term) {
+                Some(value) => self.infer(op, value, &boolean),
+                None => self.lower(term, depth),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        while level.len() > 1 {
+            let mut above = Vec::with_capacity(level.len().div_ceil(2));
+            let mut rest = level.into_iter();
+            while let Some(left) = rest.next() {
+                above.push(match rest.next() {
+                    Some(right) => self.binary(op, left, right)?,
+                    None => left,
+                });
+            }
+            level = above;
+        }
+        level.pop().ok_or_else(atoms::invalid_expression)
     }
 
     /// Changes the zone of a timestamp, keeping its instant or its wall time.

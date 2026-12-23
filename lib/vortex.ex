@@ -364,6 +364,13 @@ defmodule Vortex do
 
   After `select/2`, `with_columns/2` or `rename/2`, a name means the column they made, and
   otherwise a column of the file.
+
+  A condition that is null drops its row. Floats compare in a total order: NaN equals itself and
+  is above infinity, and `-0.0` is below `0.0`, so `x == 0.0` leaves out `-0.0`. Grouping puts
+  the two zeros together.
+
+  A query holds at most 1,024 parts of expressions, enough for about 250 comparisons, and 32
+  levels. A list of values belongs in `x in [...]`, which counts once.
   """
   @spec filter(queryable(), Expr.t()) :: Scan.t()
   def filter(source, %Expr{} = expression) do

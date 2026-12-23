@@ -78,9 +78,10 @@ fn compile(
         let count = fields
             .list_length()
             .map_err(|_| atoms::invalid_expression())?;
-        if count == 0 || count > 1024 {
+        if count == 0 || count > convert::MAX_FIELDS {
             return Err(atoms::invalid_expression().into());
         }
+        compiler.allow_fields(count);
         let fields: Vec<(String, Term)> =
             fields.decode().map_err(|_| atoms::invalid_expression())?;
         let mut names = std::collections::HashSet::with_capacity(fields.len());

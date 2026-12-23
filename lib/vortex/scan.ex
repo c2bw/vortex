@@ -254,6 +254,14 @@ defmodule Vortex.Scan do
       ),
       :scan
     )
+    |> case do
+      {:error, %Error{code: :resource_limit, details: details}} = error when details == %{} ->
+        hint = "expressions may have 1,024 parts and 32 levels; compare with many values with in"
+        Error.with_hint(error, hint)
+
+      result ->
+        result
+    end
   end
 
   defp required_fields(%{projection: nil}), do: :all

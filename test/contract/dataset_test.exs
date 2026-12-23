@@ -96,6 +96,48 @@ defmodule Vortex.DatasetTest do
     end
   end
 
+  describe "folders" do
+    test "with characters of patterns in their names", %{tmp_dir: dir} do
+      for name <- ["s*", "sibling", "a[1]", "{x,y}", "q?", "back\\slash"],
+          do: write(dir, "#{name}/below/part.vortex", id: [name])
+
+      for name <- ["s*", "a[1]", "{x,y}", "q?", "back\\slash"] do
+        assert columns(Vortex.read!(Dataset.open!(Path.join(dir, name)))) == %{"id" => [name]}
+      end
+
+      # Anything that is not a folder is still a pattern.
+      assert dir |> Path.join("s*/**/*.vortex") |> Dataset.open!() |> Vortex.count!() == 2
+    end
+
+    test "leave out hidden files and folders", %{tmp_dir: dir} do
+      write(dir, "a.vortex", id: [1])
+      write(dir, ".hidden/b.vortex", id: [2])
+      write(dir, "sub/.c.vortex", id: [3])
+      File.mkdir_p!(Path.join(dir, "folder.vortex"))
+      assert columns(Vortex.read!(Dataset.open!(dir))) == %{"id" => [1]}
+    end
+
+    test "are chosen by the value that was written", %{tmp_dir: dir} do
+      base = Path.join(dir, "values")
+      kinds = ["a:b", "c/d", "50%", "", nil, "plain"]
+      Vortex.write!(base, [kind: kinds, id: 1..6], partition_by: :kind)
+
+      for {kind, id} <- Enum.zip(kinds, 1..6) do
+        assert columns(Vortex.read!(Dataset.open!(base, partitions: [kind: kind])))["id"] == [id]
+      end
+
+      # Also as the folder is named.
+      assert base |> Dataset.open!(partitions: [kind: "a%3Ab"]) |> Vortex.count!() == 1
+      assert code(Dataset.open(base, partitions: [kind: "other"])) == :not_found
+    end
+
+    test "of a column that starts with a dot are not hidden", %{tmp_dir: dir} do
+      base = Path.join(dir, "dots")
+      Vortex.write!(base, [{".k", ["x", "y"]}, {"id", [1, 2]}], partition_by: ".k")
+      assert columns(Vortex.read!(Dataset.open!(base))) == %{".k" => ["x", "y"], "id" => [1, 2]}
+    end
+  end
+
   describe "missing: nil" do
     setup %{tmp_dir: dir} do
       one = write(dir, "1.vortex", id: 1..2, user: [%{name: "ada"}, %{name: "bob"}])

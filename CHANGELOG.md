@@ -6,6 +6,13 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 
 - **Fixed**: `Vortex.write/3` of a stream of rows could lose rows without an error. After every 10,000 rows, it took a row whose values are all lists for a batch of columns, so rows such as `%{tags: []}` there vanished, and others gave an error. Once a stream has given a row, all its maps are rows.
 - **Fixed**: with `missing: nil`, a stream of rows may hold empty maps, as a list may. They raised an error.
+- **Fixed**: opening a folder as a dataset took characters such as `*`, `?`, `[` and `{` in its name for a pattern. It found no files, or also those of other folders: `s*` read `sibling` too.
+- **Fixed**: `:partitions` of `Vortex.Dataset.open/2` finds values whose folder names are encoded, such as `a:b`, and `nil`.
+- **Fixed**: `Vortex.write/3` with a `:partition_by` column whose name starts with a dot wrote hidden folders, which opening the dataset left out.
+- **Fixed**: more than about 30 conditions, given to `Vortex.filter/2` one after another or joined with `and` or `or`, failed with `:resource_limit`. About 250 comparisons now fit in one query, and the error says what the limit is.
+- **Fixed**: tables with more than 1,024 columns could be read but not written, renamed or imported from Arrow. The limit is now 10,000 columns, and the error of a write names it.
+- **Fixed**: `Vortex.Nx.to_batches!/2` without `:columns` failed for a query that selects or computes columns.
+- **Fixed**: `Vortex.Explorer.stream_dataframes!/2` ignored its `:timeout`.
 - **Changed**: a stream that gives a batch after rows always raises. It was accepted after exactly 10,000 rows, or a multiple of them.
 
 ## 0.1.3 (2026-12-22)

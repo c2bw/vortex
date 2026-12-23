@@ -263,12 +263,49 @@ defmodule Vortex.ExpressionApiTest do
     end
   end
 
+  test "many conditions join into one", %{array: array} do
+    bytes = Array.to_binary!(Array.from_columns!(id: 1..500))
+
+    Vortex.with_file!({:binary, bytes}, fn file ->
+      for count <- [2, 3, 33, 200] do
+        equal = for id <- 1..count, do: eq(col("id"), id)
+        assert file |> Vortex.filter(any_of(equal)) |> Vortex.count!() == count
+
+        assert file
+               |> Vortex.filter(List.foldr(equal, eq(col("id"), 1), &any_of/2))
+               |> Vortex.count!() == count
+
+        rest = Enum.reduce(1..count, file, &Vortex.filter(&2, neq(col("id"), &1)))
+        assert Vortex.count!(rest) == 500 - count
+        assert Vortex.min!(rest, :id) == count + 1
+      end
+
+      too_many = for id <- 1..600, do: eq(col("id"), id)
+
+      assert {:error, %Error{code: :resource_limit, message: message}} =
+               file |> Vortex.filter(any_of(too_many)) |> Vortex.count()
+
+      assert message =~ "1,024"
+    end)
+
+    # Unknown stays unknown wherever it stands in the chain.
+    unknown = eq(lit(nil, {:nullable, :i64}), 1)
+    yes = eq(col("id"), col("id"))
+
+    for {join, value} <- [{&any_of/1, true}, {&all_of/1, nil}] do
+      joined = join.(List.duplicate(yes, 20) ++ [unknown] ++ List.duplicate(yes, 20))
+      assert array |> Array.evaluate!(joined) |> Array.to_list!() |> Enum.uniq() == [value]
+    end
+  end
+
   test "the deepest expressions fit a dirty scheduler's stack", %{array: array} do
     flag = eq(col("id"), 1)
 
     for wrap <- [
           &any_of(&1, flag),
           &any_of(flag, &1),
+          &all_of(any_of(&1, flag), flag),
+          &all_of(List.duplicate(flag, 5) ++ [any_of(List.duplicate(flag, 5) ++ [&1])]),
           &negate/1,
           &if_else(&1, flag, true),
           &if_else(flag, &1, true),

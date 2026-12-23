@@ -46,7 +46,8 @@ defmodule Vortex.Nx do
 
   @doc """
   Streams tensors from a plan. Select an ordered list of homogeneous numeric
-  `:columns` for a dense matrix or one column for a vector. The final batch
+  `:columns` for a dense matrix or one column for a vector. By default, they are all columns
+  that the plan returns. The final batch
   is kept by default. Use `final: :drop` to skip short batches or
   `final: {:pad, value}` for a fixed leading dimension and a row mask.
   """
@@ -70,7 +71,7 @@ defmodule Vortex.Nx do
       end
     )
 
-    names = opts[:columns] || Vortex.columns(plan.file)
+    names = opts[:columns] || selected(plan)
     names = if is_list(names), do: Enum.map(names, &Options.name!/1), else: names
 
     if !is_list(names) or names == [] or Enum.uniq(names) != names do
@@ -114,6 +115,9 @@ defmodule Vortex.Nx do
       fn _pending -> :ok end
     )
   end
+
+  defp selected(%Scan{projection: nil, file: file}), do: Vortex.columns(file)
+  defp selected(%Scan{projection: fields}), do: Enum.map(fields, &elem(&1, 0))
 
   defp join_batches([batch], _opts), do: batch
 

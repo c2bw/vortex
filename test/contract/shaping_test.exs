@@ -148,6 +148,44 @@ defmodule Vortex.ShapingTest do
     end
   end
 
+  describe "a wide table" do
+    test "is written, read and queried", %{tmp_dir: dir} do
+      files = Path.join(dir, "files")
+      File.mkdir_p!(files)
+      path = Path.join(files, "wide.vortex")
+      columns = for i <- 1..3_000, do: {"c#{i}", [i, nil]}
+      assert :ok = Vortex.write(path, columns)
+      assert path |> Vortex.read!() |> Array.to_columns!() == Map.new(columns)
+
+      Vortex.with_file!(path, fn file ->
+        renamed = file |> Vortex.rename(c1: :first) |> Vortex.collect!()
+        assert [%{"first" => 1, "c3000" => 3_000}, %{"first" => nil}] = Array.to_rows!(renamed)
+      end)
+
+      # Files that lack columns or hold no nulls need a value or a cast for each of them.
+      other = for i <- 2_000..4_000, do: {"c#{i}", [i]}
+      Vortex.write!(Path.join(files, "x.vortex"), other)
+      both = Dataset.open!(files, missing: nil)
+      assert length(Vortex.columns(both)) == 4_000
+
+      assert [%{"c1" => 1, "c4000" => nil}, _, %{"c1" => nil, "c2000" => 2_000, "c4000" => 4_000}] =
+               both |> Vortex.read!() |> Array.to_rows!()
+
+      parts = Path.join(dir, "parts")
+      assert :ok = Vortex.write(parts, columns, partition_by: :c1)
+      assert Vortex.count!(Dataset.open!(parts)) == 2
+    end
+
+    test "has a limit that the error names", %{tmp_dir: dir} do
+      columns = for i <- 1..10_001, do: {"c#{i}", [i]}
+
+      assert {:error, %Error{code: :resource_limit, message: message}} =
+               Vortex.write(Path.join(dir, "too_wide.vortex"), columns)
+
+      assert message =~ "10,000 columns"
+    end
+  end
+
   describe "rows" do
     test "with atom keys, also inside structs and lists" do
       row = %{id: 1, at: ~D[2026-01-01], m: %{k: 1}, l: [%{q: "x"}], o: nil}

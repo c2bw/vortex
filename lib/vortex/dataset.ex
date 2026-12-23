@@ -69,7 +69,7 @@ defmodule Vortex.Dataset do
 
     * `:partitions` - keeps only files below matching `key=value` folders. With
       `partitions: [year: 2026]`, only paths with a `year=2026` folder remain. Values compare as
-      text.
+      text, and `nil` stands for a missing one.
     * `:partition_columns` - `false` ignores `key=value` folders. A list such as
       `[year: :i32, day: :utf8]` chooses the columns and their types. By default, a folder whose
       names are all integers or all dates gives those, so `code=007` becomes `7`; `code: :utf8`
@@ -110,12 +110,12 @@ defmodule Vortex.Dataset do
       do: raise(ArgumentError, ":missing must be nil or :error")
 
     concurrency = Options.uint!(opts[:concurrency], :concurrency, 1, 16)
-    folders = Enum.map(opts[:partitions], fn {key, value} -> "#{key}=#{value}" end)
+    wanted = Enum.map(opts[:partitions], fn {key, value} -> {"#{key}", value && "#{value}"} end)
     deadline = Request.deadline(opts[:timeout])
     schema_of = &schema_of(&1, session, deadline)
 
     with {:ok, sources} <- sources_of(files, session, opts[:timeout]),
-         {:ok, sources} <- nonempty(Enum.filter(sources, &in_folders?(&1, folders))),
+         {:ok, sources} <- nonempty(Enum.filter(sources, &in_folders?(&1, wanted))),
          {:ok, fields} <- file_fields(sources, opts[:missing], concurrency, schema_of),
          {:ok, partitions, values} <-
            partition_columns(sources, fields, opts[:partition_columns]) do
@@ -141,9 +141,13 @@ defmodule Vortex.Dataset do
   @spec sources(t()) :: [Vortex.source()]
   def sources(%__MODULE__{files: files}), do: Enum.map(files, &elem(&1, 0))
 
-  defp sources_of(pattern, _session, _timeout) when is_binary(pattern) do
-    pattern = if File.dir?(pattern), do: Path.join(pattern, "**/*.vortex"), else: pattern
-    {:ok, pattern |> Path.wildcard() |> Enum.filter(&File.regular?/1) |> Enum.sort()}
+  defp sources_of(path, _session, _timeout) when is_binary(path) do
+    files =
+      if File.dir?(path),
+        do: files_below(path),
+        else: path |> Path.wildcard() |> Enum.filter(&File.regular?/1)
+
+    {:ok, Enum.sort(files)}
   end
 
   defp sources_of({:object, %Storage{} = client, prefix}, session, timeout) do
@@ -157,6 +161,24 @@ defmodule Vortex.Dataset do
 
   defp sources_of(sources, _session, _timeout) when is_list(sources), do: {:ok, sources}
 
+  # As the pattern `**/*.vortex` does, but the name of the folder itself may hold any character.
+  defp files_below(folder) do
+    names =
+      case File.ls(folder) do
+        {:ok, names} -> names
+        _ -> []
+      end
+
+    for name <- names, not String.starts_with?(name, "."), path = Path.join(folder, name) do
+      cond do
+        File.dir?(path) -> files_below(path)
+        String.ends_with?(name, ".vortex") and File.regular?(path) -> [path]
+        true -> []
+      end
+    end
+    |> Enum.concat()
+  end
+
   defp nonempty([]),
     do: {:error, Error.new(:not_found, :open, %{hint: "no file matches the dataset"})}
 
@@ -168,7 +190,12 @@ defmodule Vortex.Dataset do
 
   defp in_folders?(source, wanted) do
     folders = folders(source)
-    Enum.all?(wanted, &(&1 in folders))
+    values = Enum.flat_map(folders, &folder_value/1)
+
+    # A value as it was written, or as it stands in the name of the folder.
+    Enum.all?(wanted, fn {key, value} ->
+      {key, value} in values or (value != nil and "#{key}=#{value}" in folders)
+    end)
   end
 
   defp folders({:object, _, key}), do: folders(key)
@@ -179,16 +206,25 @@ defmodule Vortex.Dataset do
   @null_folder "__HIVE_DEFAULT_PARTITION__"
 
   @doc false
-  def folder(key, nil), do: "#{escape(key)}=#{@null_folder}"
-  def folder(key, value), do: "#{escape(key)}=#{escape(to_string(value))}"
+  def folder(key, nil), do: "#{folder_key(key)}=#{@null_folder}"
+  def folder(key, value), do: "#{folder_key(key)}=#{escape(to_string(value))}"
+
+  # A folder whose name starts with a dot is hidden.
+  defp folder_key("." <> rest), do: "%2E" <> escape(rest)
+  defp folder_key(key), do: escape(key)
 
   defp escape(text), do: URI.encode(text, &(URI.char_unreserved?(&1) or &1 in ~c" +,@"))
 
-  defp folder_values(source) do
-    for folder <- folders(source),
-        [key, value] when key != "" <- [String.split(folder, "=", parts: 2)],
-        into: %{} do
-      {unescape(key), if(value != @null_folder, do: unescape(value))}
+  defp folder_values(source),
+    do: source |> folders() |> Enum.flat_map(&folder_value/1) |> Map.new()
+
+  defp folder_value(folder) do
+    case String.split(folder, "=", parts: 2) do
+      [key, value] when key != "" ->
+        [{unescape(key), if(value != @null_folder, do: unescape(value))}]
+
+      _ ->
+        []
     end
   end
 

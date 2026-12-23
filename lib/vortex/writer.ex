@@ -179,10 +179,18 @@ defmodule Vortex.Writer do
          {:ok, reference} <-
            Native.writer_open(path, dtype, settings)
            |> Error.translate(:writer_open)
-           |> Error.at(path) do
+           |> Error.at(path)
+           |> too_wide(dtype) do
       {:ok, %__MODULE__{reference: reference, session: session, edition: elem(policy, 0)}}
     end
   end
+
+  @max_columns 10_000
+  defp too_wide({:error, %Error{code: :resource_limit}} = error, {:struct, fields})
+       when length(fields) > @max_columns,
+       do: Error.with_hint(error, "a table to write may have 10,000 columns")
+
+  defp too_wide(result, _dtype), do: result
 
   defp translate({:error, code}, operation), do: {:error, Error.new(code, operation)}
   defp translate(ok, _operation), do: ok

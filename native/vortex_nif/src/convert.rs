@@ -21,6 +21,8 @@ use vortex::temporal::datetime::{
 use crate::{atoms, calendar, engine};
 
 pub const MAX_DEPTH: usize = 32;
+/// The most fields of a struct that a caller declares, or that comes from Arrow.
+pub const MAX_FIELDS: usize = 10_000;
 const MAX_INPUT_ROWS: usize = 1_000_000;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -186,7 +188,7 @@ fn decode_dtype(term: Term, depth: usize) -> Result<DType, Atom> {
             let len = payload
                 .list_length()
                 .map_err(|_| atoms::schema_mismatch())?;
-            if len > 1024 {
+            if len > MAX_FIELDS {
                 return Err(atoms::resource_limit());
             }
             let entries: Vec<(String, Term)> =

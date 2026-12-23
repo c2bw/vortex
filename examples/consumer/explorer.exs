@@ -81,7 +81,7 @@ E7.each_route(fixture, fn route, file ->
     duration_sum: frame |> DataFrame.pull("duration_ms") |> Series.sum()
   })
 
-  frames = file |> E7.plan() |> Explorer.stream_dataframes!(batch_size: 4096) |> Enum.to_list()
+  frames = file |> E7.plan() |> Explorer.stream_dataframes!(batch_size: 4096, timeout: 60_000) |> Enum.to_list()
   10_001 = frames |> Enum.map(&DataFrame.n_rows/1) |> Enum.sum()
 end)
 

@@ -13,6 +13,14 @@ nullable = Array.from_list!([1.5, nil, -0.0], dtype: {:nullable, :f32})
 {:ok, replaced} = Vortex.Nx.to_tensor(nullable, nulls: {:replace, 9})
 [1.5, 9.0, -0.0] = Nx.to_flat_list(replaced)
 
+# Without :columns, a batch has the columns that the query returns.
+{:ok, bytes} = Array.to_binary(Array.from_columns!(id: 1..20, other: 21..40))
+file = Vortex.open!({:binary, bytes})
+[{20, 2}] = file |> Vortex.scan() |> Vortex.Nx.to_batches!() |> Enum.map(&Nx.shape/1)
+[{20}] = file |> Vortex.select([:id]) |> Vortex.Nx.to_batches!() |> Enum.map(&Nx.shape/1)
+[doubled] = file |> Vortex.select(n: Vortex.Expr.multiply(Vortex.Expr.col(:id), 2)) |> Vortex.Nx.to_batches!() |> Enum.to_list()
+40 = Nx.to_number(doubled[-1])
+
 lists = Array.from_list!([[1, 2], nil], dtype: {:nullable, {:fixed_size_list, :i16, 2}})
 {:ok, {matrix, matrix_mask}} = Vortex.Nx.to_tensor(lists, nulls: :mask)
 {2, 2} = Nx.shape(matrix)
