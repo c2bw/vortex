@@ -2,6 +2,12 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## 0.1.5 (2026-12-24)
+
+- **Changed** Linux workers now share up to 32 MiB of freed buffers. In a write and grouping benchmark, median peak native memory fell from 251–261 MiB to 62–82 MiB. Some workloads with twelve concurrent callers were slower, including sorting and grouping.
+- **Changed** On Linux, Vortex no longer requests transparent huge pages for new allocator arenas by default. The VM keeps its own policy. Set `MIMALLOC_ALLOW_THP=1` to restore those requests.
+- **Added** Set `VORTEX_LOW_MEMORY=1` before starting the VM on Linux to shorten the allocator's purge delay to 18 ms. This can reduce memory use at the cost of more page faults.
+
 ## 0.1.4 (2026-12-23)
 
 - **Fixed**: `Vortex.write/3` of a stream of rows could lose rows without an error. After every 10,000 rows, it took a row whose values are all lists for a batch of columns, so rows such as `%{tags: []}` there vanished, and others gave an error. Once a stream has given a row, all its maps are rows.
