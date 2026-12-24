@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
+#[cfg(target_os = "linux")]
+mod pool;
+
+#[cfg(not(target_os = "linux"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -67,6 +71,8 @@ pub async fn release_when_idle(workers: usize) {
                 break;
             }
         }
+        #[cfg(target_os = "linux")]
+        pool::drain();
         let leaving: Vec<_> = (0..workers).map(|_| tokio::spawn(leave_worker())).collect();
         for worker in leaving {
             let _ = worker.await;
@@ -109,12 +115,10 @@ static CONFIGURE: extern "C" fn() = {
         }
         // std::env::var_os allocates the result, which would create the first arena.
         // SAFETY: Read the NUL-terminated value immediately, without retaining the pointer.
-        unsafe {
+        let low_memory = unsafe {
             let value = getenv(c"VORTEX_LOW_MEMORY".as_ptr());
-            if value.is_null() || std::ffi::CStr::from_ptr(value) != c"1" {
-                return;
-            }
-        }
+            !value.is_null() && std::ffi::CStr::from_ptr(value) == c"1"
+        };
         // mi_option_t in libmimalloc-sys 0.1.49, c_src/mimalloc/v3/include/mimalloc.h.
         const PURGE_DELAY: i32 = 15;
         const ALLOW_THP: i32 = 43;
@@ -122,7 +126,9 @@ static CONFIGURE: extern "C" fn() = {
         // preserving explicit environment settings. No allocation or Rust runtime needed.
         unsafe {
             mi_process_init();
-            mi_option_set_default(PURGE_DELAY, 18);
+            if low_memory {
+                mi_option_set_default(PURGE_DELAY, 18);
+            }
             mi_option_set_default(ALLOW_THP, 0);
         }
     }

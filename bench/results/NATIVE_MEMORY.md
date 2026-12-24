@@ -1,11 +1,125 @@
 # Linux native memory under sustained load
 
-Keep the throughput default. For memory-constrained applications try
-`VORTEX_LOW_MEMORY=1` before VM startup. It keeps all eight workers and trades
-shorter buffer reuse for a smaller resident set. The target was roughly
-120 MiB with no phase more than 5% slower. Only the memory target was met.
+The Linux default shares freed buffers across workers, keeps the one-second
+mimalloc purge delay and skips transparent huge page requests for new arenas.
+All three phases of the reproduction stayed below 120 MiB in every accepted
+run. No median phase time increased. Timing ranges overlap, so the small
+differences do not establish a general speedup.
 
-## Attribution
+## Shared cache
+
+One caller can migrate between workers. A recently freed block can now be
+reused on any worker without waiting for the original thread to process a
+remote free. The cache has four size intervals per doubling, eight slots per
+class and one 32 MiB budget for free blocks. Requests outside 32 KiB–2 MiB
+or with alignment above 64 bytes stay on the original allocator. Class
+rounding can add up to 25% to the size of a live request. The budget excludes
+live blocks and allocator overhead. Idle collection drains the slots before
+workers release their pages. The dirty scheduler cleanup path is unchanged.
+
+This is a trade-off for other workloads. In the 12-caller allocator benchmark
+median latency rose by 14% for grouping, 15% for top and 20% for sort.
+Median throughput for these cases fell by 13%, 12% and 11% respectively.
+Reads and filters improved in that benchmark. Test workloads that perform
+many simultaneous large operations before deploying. A different size mix
+can fill the cache with blocks that later requests cannot reuse until rest.
+
+### Method
+
+Linux x86-64, 24 logical CPUs, OTP 29, THP madvise, eight native workers.
+Compared the source-built release at 0c8967a to the shared-cache build,
+with no allocator overrides. Alternated the two shared objects three times,
+checking SHA-256 before each run. Each run used a fresh VM and local disk.
+The machine also hosted intermittent unrelated jobs. The final series waited
+for quiet and retried samples if monitoring detected competing workloads,
+including another active BEAM. Background services remained running.
+
+For both builds, from the checkout root, with the same repro script:
+
+```sh
+export MIX_ENV=prod TMPDIR="$PWD/tmp"
+mkdir -p "$TMPDIR"
+VORTEX_BUILD_FROM_SOURCE=1 mix compile --force
+mix run --no-compile memory_repro.exs
+for n in 10000 1000000; do
+  VORTEX_BENCH_ROWS=$n VORTEX_BENCH_RUNS=50 mix run --no-compile bench/local.exs
+done
+mix run --no-compile bench/allocator.exs --idle 2
+```
+
+Set `REPRO_LIMIT_MIB=120` on the candidate to enforce the target locally.
+After eight seconds of rest, RssAnon was 99–109 MiB before and 79–84 MiB
+after. Estimated native memory was 17–31 and −5 to 1 MiB respectively.
+Some BEAM carrier pages are nonresident, so the subtraction can go negative.
+The files and sorted group results for all 30 inputs matched the baseline
+by SHA-256, with and without VORTEX_LOW_MEMORY=1.
+
+Values are medians (minimum–maximum) across three runs. Scan and allocator
+rows use per-run median latency. Positive time changes mean slower.
+
+### Latency and peak memory
+
+| Metric | 0c8967a | Shared cache | Change |
+|---|---:|---:|---:|
+| Write, ms | 591 (571–607) | 556 (552–582) | -5.9% |
+| Write, MiB | 251 (237–269) | 62 (60–72) | -75.3% |
+| Serial group, ms | 4965 (4931–5043) | 4879 (4743–5110) | -1.7% |
+| Serial group, MiB | 261 (257–271) | 63 (61–73) | -75.9% |
+| Concurrent group, ms | 3007 (2936–3343) | 2953 (2945–3004) | -1.8% |
+| Concurrent group, MiB | 257 (254–264) | 82 (77–84) | -68.1% |
+| Scan 10,000 rows, µs | 1016.50 (970.50–1017) | 1082.50 (1023–1095.50) | +6.5% |
+| Scan 1,000,000 rows, µs | 3631 (3500–3914) | 3678.50 (3554–3807.50) | +1.3% |
+| read × 1, ms | 0.52 (0.51–0.52) | 0.48 (0.43–0.53) | -7.8% |
+| read × 12, ms | 0.85 (0.76–1.01) | 0.72 (0.71–0.82) | -15.8% |
+| filter × 1, ms | 1.33 (1.18–1.41) | 1.16 (1.15–1.18) | -13.3% |
+| filter × 12, ms | 1.71 (1.65–1.88) | 1.58 (1.47–1.66) | -7.3% |
+| group × 1, ms | 22.96 (19.86–23.46) | 19.80 (19.64–20.26) | -13.8% |
+| group × 12, ms | 33.37 (33.29–33.60) | 37.95 (37.06–39.71) | +13.7% |
+| top × 1, ms | 9.85 (9.46–15.85) | 9.65 (8.47–10) | -2.1% |
+| top × 12, ms | 18.68 (18.36–19.31) | 21.50 (19.75–22.19) | +15.1% |
+| sort × 1, ms | 24.45 (24.35–24.99) | 24.95 (24.51–26.43) | +2.0% |
+| sort × 12, ms | 61.49 (57.65–70.45) | 73.77 (72.88–74.32) | +20.0% |
+| take × 1, ms | 0.95 (0.81–1.13) | 0.88 (0.87–0.94) | -6.7% |
+| take × 12, ms | 3.37 (3.27–3.92) | 3.91 (3.78–4.03) | +15.8% |
+| to_columns × 1, ms | 14.27 (14.08–14.32) | 13.81 (13.79–19.59) | -3.2% |
+| to_columns × 12, ms | 97.26 (87.62–103.14) | 106.86 (104.81–107.47) | +9.9% |
+| to_binary × 1, ms | 12.10 (11.72–12.44) | 11.27 (10.67–11.69) | -6.9% |
+| to_binary × 12, ms | 39.98 (37.95–41.62) | 43.59 (38.75–45.75) | +9.0% |
+| small × 1, ms | 6.68 (6.63–10.88) | 6.30 (6.25–6.93) | -5.7% |
+| small × 12, ms | 49.96 (49.12–53.91) | 52.22 (47.57–53.06) | +4.5% |
+
+### Read follow-up
+
+With 200 samples per run instead of 50, again alternating three runs per
+build, filtered scan latency was slightly higher at both sizes. The increase
+in microseconds depends on the run. The separate allocator benchmark's
+unfiltered reads were faster at both caller counts.
+
+| Scan | 0c8967a, µs | Shared cache, µs | Change |
+|---|---:|---:|---:|
+| 10,000 rows | 988.5 (977.5–1017.5) | 1026.5 (1014–1051) | +3.8% |
+| 1,000,000 rows | 3523 (3482.5–3776) | 3746 (3722.5–4285.5) | +6.3% |
+
+### Other experiments
+
+* Switching to mimalloc v2 alone left peaks around 188, 201 and 259 MiB
+  in one exploratory run with a 100 ms delay. It also changes the option
+  layout and the way idle cleanup works.
+* An exact-layout cache with nonblocking mutexes and direct mimalloc
+  reallocations still reached 194 MiB with eight callers in a trial.
+* A prototype rounding to 64 KiB multiples with THP enabled still reached
+  195 MiB in that phase. Using finer size classes reduces padding.
+* The final design keeps eight workers and allows migration. It does not
+  constrain parallel compression or require a change to the file format.
+
+## Historical investigation before the shared cache
+
+These measurements describe the earlier allocator in 0c8967a and its
+predecessor. At that point the short purge delay and THP change were both
+opt-in. That combination met the memory goal but missed the timing goal.
+The shared-cache results above supersede the earlier recommendation.
+
+### Attribution
 
 A temporary Rust global allocator wrapper counted requested bytes allocated
 minus freed, including reallocations, in separate thread counters. A sampler
@@ -43,7 +157,7 @@ Rustler had already allocated the first arena. The Linux constructor sets
 defaults after mimalloc's OS initialization and before that arena. The VM's
 THP_enabled flag remained 1. Explicit MIMALLOC_ALLOW_THP=0 gave 0.
 
-## Timing protocol
+### Timing protocol
 
 Linux x86-64, 24 logical CPUs, OTP 29, THP madvise, eight native workers.
 Release builds from source, fresh VMs, local disk, alternating original
@@ -71,13 +185,13 @@ at rest since some carrier pages are nonresident. Check RssAnon too.
 The original script selected the highest RssAnon sample. The checked-in
 version selects the highest estimated native sample and checks task exits.
 
-## Results
+### Results
 
 Median (minimum–maximum) across three runs per build. Local scan times are
 per-run medians over 50 samples. Allocator rows show operation and caller
 count, using per-run median latency. Positive time changes mean slower.
 
-### Linux opt-in, updated repro
+#### Linux opt-in, updated repro
 
 | Metric | Original | Low memory | Change |
 |---|---:|---:|---:|
@@ -108,7 +222,7 @@ count, using per-run median latency. Positive time changes mean slower.
 | small × 1, ms | 6.53 (6.46–19.70) | 6.51 (6.23–10.48) | -0.3% |
 | small × 12, ms | 46.46 (45.86–50.51) | 57.05 (53.39–58.78) | +22.8% |
 
-### Earlier prototype with the same policy always enabled, original repro
+#### Earlier prototype with the same policy always enabled, original repro
 
 | Metric | Original | Low memory | Change |
 |---|---:|---:|---:|

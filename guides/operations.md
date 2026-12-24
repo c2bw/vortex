@@ -33,21 +33,26 @@ What to expect of freed memory:
 - Memory in use elsewhere is not moved. A page goes back when its last block is free, so a few
   small results that live long can hold some of the pages they were made in.
 
-One caller can use all native workers. Each keeps pages for reuse, and free space in
-shared arenas can remain resident. `Vortex.Runtime.stats().array_bytes` counts handles
-only. It misses temporary buffers in running jobs and memory held by the allocator.
+One caller can use all native workers. On Linux, workers share a cache of freed
+buffers so that a job can reuse memory even when it runs on another thread.
+The cache holds up to **32 MiB across the NIF**. It accepts allocations from
+32 KiB through 2 MiB with alignment up to 64 bytes, rounded up by at most 25%.
+The cache drains when the workers give up their pages after rest. The limit
+covers cached block sizes only. Active buffers, allocator overhead and memory
+retained by mimalloc can raise RSS above it. `Vortex.Runtime.stats().array_bytes`
+counts live array handles and misses temporary and cached buffers.
 
-On Linux, set **`VORTEX_LOW_MEMORY=1` before starting the VM** to shorten the purge
-delay to 18 ms and stop requesting transparent huge pages (THP) for new mimalloc arenas.
-This leaves the VM's THP policy alone. The kernel can still use huge pages under
-`always`. On a 24-thread Linux host with THP set to `madvise`, this cut
-peak native memory in `memory_repro.exs` by about 64%, but grouping took 16–17% longer.
-Keep the default for throughput and measure both with your workload.
+On Linux the NIF leaves the VM's transparent huge page (THP) policy alone and
+by default skips huge page requests for new mimalloc arenas. The kernel can
+still use huge pages under `always`. Set `MIMALLOC_ALLOW_THP=1` to restore
+mimalloc's requests. Setting `MIMALLOC_ALLOW_THP=0` explicitly can disable THP
+for the **whole VM** during mimalloc initialization.
 
-Explicit mimalloc settings take precedence. `MIMALLOC_PURGE_DELAY=10` sets a 10 ms
-delay. `MIMALLOC_ALLOW_THP=0` can disable THP for the **whole VM** during mimalloc
-initialization. Leave it unset when using `VORTEX_LOW_MEMORY` to avoid that effect.
-These environment variables are read at library initialization.
+Set `VORTEX_LOW_MEMORY=1` on Linux before VM startup to shorten mimalloc's
+purge delay to 18 ms. This keeps the shared cache and can increase page faults
+for allocations that miss it. Explicit mimalloc settings take precedence.
+For example, `MIMALLOC_PURGE_DELAY=10` sets a 10 ms delay. Measure with your
+own workload before changing these settings.
 
 A native result stays in memory until the process that holds it is garbage-collected. A
 process that keeps only small handles rarely collects by itself, so call
