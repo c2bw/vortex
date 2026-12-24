@@ -24,18 +24,30 @@ The native library uses its own allocator, mimalloc, for the buffers it reads an
 BEAM's allocators and settings do not affect them, and `:erlang.memory/0` does not count them.
 What to expect of freed memory:
 
-- It is kept for about a second, so that the next request can reuse it.
-- Free blocks go back to the OS within about two seconds after the last release, and at least as
-  often while work goes on. Memory that the threads of the library keep for later follows after
-  about five seconds without work.
+- By default mimalloc uses a one-second purge delay. Allocations prompt purges, and
+  a background task also checks for free memory about every 1.5 seconds while releases
+  continue. Threads give up their own cached pages after about five seconds without work.
+  The delay controls when purging can run. It is not a deadline or a memory limit.
 - A call that works for more than a millisecond on a dirty scheduler leaves nothing behind there.
   Shorter calls can leave some small pages on each scheduler that ran one.
 - Memory in use elsewhere is not moved. A page goes back when its last block is free, so a few
   small results that live long can hold some of the pages they were made in.
 
-Two environment variables, set before the VM starts, trade speed for less memory:
-`MIMALLOC_PURGE_DELAY=10` keeps free memory for 10 ms only, and `MIMALLOC_ALLOW_THP=0` turns off
-huge pages, for the whole VM. Measure both with your own load.
+One caller can use all native workers. Each keeps pages for reuse, and free space in
+shared arenas can remain resident. `Vortex.Runtime.stats().array_bytes` counts handles
+only. It misses temporary buffers in running jobs and memory held by the allocator.
+
+On Linux, set **`VORTEX_LOW_MEMORY=1` before starting the VM** to shorten the purge
+delay to 18 ms and stop requesting transparent huge pages (THP) for new mimalloc arenas.
+This leaves the VM's THP policy alone. The kernel can still use huge pages under
+`always`. On a 24-thread Linux host with THP set to `madvise`, this cut
+peak native memory in `memory_repro.exs` by about 64%, but grouping took 16–17% longer.
+Keep the default for throughput and measure both with your workload.
+
+Explicit mimalloc settings take precedence. `MIMALLOC_PURGE_DELAY=10` sets a 10 ms
+delay. `MIMALLOC_ALLOW_THP=0` can disable THP for the **whole VM** during mimalloc
+initialization. Leave it unset when using `VORTEX_LOW_MEMORY` to avoid that effect.
+These environment variables are read at library initialization.
 
 A native result stays in memory until the process that holds it is garbage-collected. A
 process that keeps only small handles rarely collects by itself, so call

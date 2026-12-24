@@ -1,7 +1,7 @@
 //! The allocator of the native library, separate from the one the BEAM uses.
 //!
 //! The BEAM tunes the system allocator to give large free blocks back to the OS at once, so
-//! every scan would fault its buffers in again. mimalloc keeps them for a second, but returns
+//! every scan would fault its buffers in again. mimalloc caches them briefly and returns
 //! them only when a later allocation prompts it to. `release_when_idle` is that prompt when no
 //! later allocation comes.
 
@@ -36,7 +36,7 @@ pub fn leave_thread(started: Instant) {
     }
 }
 
-/// Longer than mimalloc keeps free memory (its `purge_delay`, one second).
+/// Longer than the default purge delay on all platforms.
 const IDLE: Duration = Duration::from_millis(1500);
 
 /// How long an unused helper thread waits for work. Each keeps free memory of its own, which
@@ -92,3 +92,39 @@ async fn collect(force: bool) {
     })
     .await;
 }
+
+/// Set defaults before Rustler allocates the first arena. The NIF load callback is too late.
+/// Run after mimalloc's priority 101 constructor on Clang. GCC uses ordinary priority,
+/// so explicitly initialize first. This keeps the THP change local to future mappings:
+/// disabling it during mimalloc OS initialization would disable it for the entire VM.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array.00102")]
+static CONFIGURE: extern "C" fn() = {
+    extern "C" fn configure() {
+        unsafe extern "C" {
+            fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
+            fn mi_process_init();
+            fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        // std::env::var_os allocates the result, which would create the first arena.
+        // SAFETY: Read the NUL-terminated value immediately, without retaining the pointer.
+        unsafe {
+            let value = getenv(c"VORTEX_LOW_MEMORY".as_ptr());
+            if value.is_null() || std::ffi::CStr::from_ptr(value) != c"1" {
+                return;
+            }
+        }
+        // mi_option_t in libmimalloc-sys 0.1.49, c_src/mimalloc/v3/include/mimalloc.h.
+        const PURGE_DELAY: i32 = 15;
+        const ALLOW_THP: i32 = 43;
+        // SAFETY: Initialization is idempotent. Set defaults before worker threads start,
+        // preserving explicit environment settings. No allocation or Rust runtime needed.
+        unsafe {
+            mi_process_init();
+            mi_option_set_default(PURGE_DELAY, 18);
+            mi_option_set_default(ALLOW_THP, 0);
+        }
+    }
+    configure
+};
