@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustler::sys::{ERL_NIF_THR_NORMAL_SCHEDULER, enif_thread_type};
 use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
@@ -33,10 +34,18 @@ const BRIEF: Duration = Duration::from_millis(1);
 /// mimalloc keeps an empty page of up to 4 MiB for each size of block and thread, and one thread
 /// cannot release those of another. The BEAM has a dirty scheduler for each core. They live as
 /// long as the VM, but may not run another function of this library for hours.
+///
+/// Normal schedulers keep theirs. One of them loaded the library, which makes it the main thread
+/// of mimalloc. The state of that thread is static and cannot be set up again: its next
+/// allocation would read a null pointer.
 pub fn leave_thread(started: Instant) {
     if started.elapsed() > BRIEF {
-        // SAFETY: Meant for the end of a thread, but the next allocation sets the thread up again.
-        unsafe { mi_thread_done() }
+        // SAFETY: May be called from any thread.
+        if unsafe { enif_thread_type() } != ERL_NIF_THR_NORMAL_SCHEDULER {
+            // SAFETY: Meant for the end of a thread, but the next allocation sets every thread
+            // but the main one up again.
+            unsafe { mi_thread_done() }
+        }
         freed();
     }
 }

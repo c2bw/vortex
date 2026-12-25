@@ -31,8 +31,13 @@ defmodule Vortex.LifetimeTest do
     assert idle < 64, "#{round(idle)} of #{round(busy)} MiB stayed"
   end
 
-  defp run(scenario, dir) do
-    paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
+  # A VM with one scheduler, which is therefore the thread that loaded the library.
+  test "slow calls on the scheduler that loaded the library", %{tmp_dir: dir} do
+    assert run(:slow_calls, dir, [~c"+S", ~c"1:1"]) == :ok
+  end
+
+  defp run(scenario, dir, args \\ []) do
+    paths = args ++ Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
     {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: paths})
 
     try do

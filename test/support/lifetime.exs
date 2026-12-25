@@ -59,6 +59,21 @@ defmodule Vortex.Test.Lifetime do
     path
   end
 
+  # Reading a column of many chunks takes milliseconds on a normal scheduler, after which the
+  # thread gives up its memory. It must be able to allocate again.
+  def slow_calls(_dir) do
+    1 = System.schedulers_online()
+    part = Array.from_columns!(id: [1, 2])
+    table = Array.concat!(List.duplicate(part, 20_000))
+
+    for _ <- 1..20 do
+      40_000 = Array.length(Array.child!(table, "id"))
+      2 = Array.length(Array.slice!(table, 39_998, 2))
+    end
+
+    :ok
+  end
+
   def parents_and_children(_dir) do
     parent = self()
 
