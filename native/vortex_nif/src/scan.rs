@@ -13,7 +13,7 @@ use rustler::sys::{
 use rustler::{Atom, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use vortex::array::stream::SendableArrayStream;
-use vortex::array::{ArrayRef, VortexSessionExecute};
+use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
 use vortex::dtype::Nullability;
 use vortex::expr::{BoundExpression, bound::pack as bound_pack, root};
 use vortex::file::VortexFile;
@@ -23,7 +23,7 @@ use crate::compact::compact_sparse_with_bytes;
 use crate::expr::{Compiler, Failure};
 use crate::local::{File, engine_error, read_error};
 use crate::selection::Selection;
-use crate::{EncodedArray, atoms, convert, engine, request, stats};
+use crate::{EncodedArray, atoms, convert, engine, nesting, request, stats};
 
 pub struct Plan {
     file: ResourceArc<File>,
@@ -430,11 +430,21 @@ fn file_take(
     })
 }
 
+/// A block of the file that takes several batches, and the first row that none has returned yet.
+/// Each batch is a slice of the block itself: slices of the rest of the last one would nest.
 struct Tail {
-    array: ArrayRef,
-    /// True when the tail is already guaranteed to have `nbytes() <= max_bytes`.
+    block: ArrayRef,
+    start: usize,
+    /// True when the block is known to have `nbytes() <= max_bytes`.
     within_budget: bool,
+    /// Whether it is settled if `block` is decoded, see `cut`.
+    settled: bool,
 }
+
+/// A block that takes at least this many batches is decoded as a whole first.
+const DECODE_ONCE: usize = 4;
+/// Blocks that may decode to this many bytes can be decoded, however small they are encoded.
+const MIN_DECODED: u64 = 1024 * 1024;
 
 struct BatchStream {
     stream: SendableArrayStream,
@@ -461,14 +471,7 @@ impl BatchSource {
         match self {
             Self::Direct(stream) => {
                 let tail = stream.tail.take()?;
-                Some(cut(
-                    stream,
-                    tail.array,
-                    None,
-                    tail.within_budget,
-                    max_rows,
-                    max_bytes,
-                ))
+                Some(cut(stream, tail, None, max_rows, max_bytes))
             }
             Self::Prefetched(receiver) => receiver.try_recv().ok(),
         }
@@ -663,15 +666,15 @@ async fn pull(
     max_rows: usize,
     max_bytes: u64,
 ) -> Result<Option<(ArrayRef, u64)>, Atom> {
-    let (array, known_bytes, within_budget) = loop {
+    let (tail, known_bytes) = loop {
         if let Some(tail) = stream.tail.take() {
-            break (tail.array, None, tail.within_budget);
+            break (tail, None);
         }
         match stream.stream.next().await {
             None => return Ok(None),
             Some(Ok(array)) if array.is_empty() => {}
             Some(Ok(array)) => {
-                let (array, bytes) = match &stream.sparse {
+                let (block, bytes) = match &stream.sparse {
                     Some(session) => {
                         compact_sparse_with_bytes(session, array).map_err(read_error)?
                     }
@@ -680,83 +683,85 @@ async fn pull(
                         (array, bytes)
                     }
                 };
-                break (array, Some(bytes), bytes <= max_bytes);
+                let tail = Tail {
+                    block,
+                    start: 0,
+                    within_budget: bytes <= max_bytes,
+                    settled: false,
+                };
+                break (tail, Some(bytes));
             }
             Some(Err(error)) => return Err(read_error(error)),
         }
     };
-    cut(
-        stream,
-        array,
-        known_bytes,
-        within_budget,
-        max_rows,
-        max_bytes,
-    )
-    .map(Some)
+    cut(stream, tail, known_bytes, max_rows, max_bytes).map(Some)
 }
 
-/// Returns the first rows of `array` within both limits and keeps the rest as the tail.
+/// Returns the first rows of `tail` within both limits and keeps the rest. `known_bytes` is the
+/// size of its block, if it was measured.
 fn cut(
     stream: &mut BatchStream,
-    array: ArrayRef,
+    mut tail: Tail,
     known_bytes: Option<u64>,
-    within_budget: bool,
     max_rows: usize,
     max_bytes: u64,
 ) -> PendingBatch {
-    let total = array.len();
-    let mut len = total.min(max_rows);
-    let array_bytes = if within_budget {
-        known_bytes
+    let rows = tail.block.len() - tail.start;
+    let mut len = rows.min(max_rows);
+    let batch = |tail: &Tail, len: usize| {
+        nesting::slice(&tail.block, tail.start..tail.start + len).map_err(read_error)
+    };
+
+    // A slice of an encoded block may decode much more than its rows, and copying rows out of it
+    // decodes all of it. A block that takes several batches is therefore decoded once.
+    if !tail.settled && (!tail.within_budget || rows / len >= DECODE_ONCE) {
+        tail.settled = true;
+        let size = known_bytes.unwrap_or_else(|| tail.block.nbytes());
+        if crate::compact::decodes_within(&tail.block, size.max(MIN_DECODED)) {
+            let mut ctx = request::executor()?.session.create_execution_ctx();
+            let decoded = batch(&tail, rows)?
+                .execute::<RecursiveCanonical>(&mut ctx)
+                .map_err(read_error)?
+                .0
+                .into_array();
+            let fits = decoded.nbytes() <= max_bytes;
+            // Repeated values can fit only while they are encoded.
+            if fits || !tail.within_budget {
+                tail.block = decoded;
+                tail.start = 0;
+                tail.within_budget = fits;
+            }
+        }
+    }
+
+    let result = if tail.within_budget {
+        let batch = batch(&tail, len)?;
+        let bytes = batch.nbytes();
+        (batch, bytes)
     } else {
-        Some(known_bytes.unwrap_or_else(|| array.nbytes()))
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        loop {
+            let batch = batch(&tail, len)?;
+            let bytes = batch.nbytes();
+            if bytes <= max_bytes {
+                break (batch, bytes);
+            }
+            let compacted = crate::compact::compact(batch, &mut ctx).map_err(read_error)?;
+            let bytes = compacted.nbytes();
+            if bytes <= max_bytes {
+                break (compacted, bytes);
+            }
+            if len <= 1 {
+                return Err(atoms::resource_limit());
+            }
+            len /= 2;
+        }
     };
-    let fits = within_budget || array_bytes.is_some_and(|b| b <= max_bytes);
-
-    if fits {
-        if len == total {
-            let bytes = array_bytes.unwrap_or_else(|| array.nbytes());
-            return Ok((array, bytes));
-        }
-        let batch = array.slice(0..len).map_err(read_error)?;
-        let batch_bytes = batch.nbytes();
-        stream.tail = Some(Tail {
-            array: array.slice(len..total).map_err(read_error)?,
-            within_budget: true,
-        });
-        return Ok((batch, batch_bytes));
+    if len < rows {
+        tail.start += len;
+        stream.tail = Some(tail);
     }
-
-    let session = &request::executor()?.session;
-    let mut ctx = session.create_execution_ctx();
-    let (result, result_bytes) = loop {
-        let batch = if len == total {
-            array.clone()
-        } else {
-            array.slice(0..len).map_err(read_error)?
-        };
-        let batch_bytes = batch.nbytes();
-        if batch_bytes <= max_bytes {
-            break (batch, batch_bytes);
-        }
-        let compacted = crate::compact::compact(batch, &mut ctx).map_err(read_error)?;
-        let compacted_bytes = compacted.nbytes();
-        if compacted_bytes <= max_bytes {
-            break (compacted, compacted_bytes);
-        }
-        if len <= 1 {
-            return Err(atoms::resource_limit());
-        }
-        len /= 2;
-    };
-    if len < total {
-        stream.tail = Some(Tail {
-            array: array.slice(len..total).map_err(read_error)?,
-            within_budget: false,
-        });
-    }
-    Ok((result, result_bytes))
+    Ok(result)
 }
 
 #[rustler::nif]

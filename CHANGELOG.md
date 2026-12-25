@@ -2,6 +2,12 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## Unreleased
+
+- **Fixed**: reading a block in many small batches, such as with `batch_size: 1`, crashed the VM. So did slicing or filtering the result of the last slice or filter some hundreds of times. Such arrays no longer nest, and one that would nest too deeply is decoded or gives `:resource_limit`.
+- **Improved**: small batches of a cursor or `Vortex.stream!/2` decode a block once instead of once for each batch. With long text, 64 rows at a time took as many times longer as there were batches in a block.
+- **Improved**: `Vortex.collect/2` of a range or limit keeps only its rows when they are a small part of a block, and `:max_bytes` counts only those. A range that covers most of a block is copied only if it is over the budget otherwise.
+
 ## 0.1.6 (2026-12-25)
 
 - **Improved**: much of the native engine was reworked for speed and memory: reading, converting to and from Elixir terms, `Vortex.take/3`, `Vortex.top/4`, `Vortex.group_by/4`, distinct counts, sorting and writing. Distinct counts, grouping by columns with few values, and `Vortex.top/4` now also use several threads within a single file.

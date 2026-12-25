@@ -7,7 +7,7 @@ use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{self, ArrayExprExt};
 
-use crate::{Array, EncodedArray, atoms, convert, engine, request};
+use crate::{Array, EncodedArray, atoms, convert, engine, nesting, request};
 
 type InputError = (Atom, Option<String>, usize);
 
@@ -105,7 +105,8 @@ fn from_columns(columns: Vec<(String, Term, Term)>) -> Result<EncodedArray, Inpu
         )
         .map_err(|_| (atoms::schema_mismatch(), None, 0))?
     };
-    Ok(EncodedArray::new(array.into_array()))
+    let array = nesting::bounded(array.into_array()).map_err(|code| (code, None, 0))?;
+    Ok(EncodedArray::new(array))
 }
 
 #[rustler::nif]

@@ -10,7 +10,7 @@ use futures::{Stream, StreamExt};
 use vortex::VortexSessionDefault;
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::stream::{ArrayStream, ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
-use vortex::array::{ArrayRef, IntoArray};
+use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{ByteBuffer, ByteBufferMut};
 use vortex::dtype::{DType, FieldNames, Nullability};
 use vortex::error::{VortexError, VortexResult};
@@ -20,7 +20,9 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact_sparse_with_bytes, is_sparse_with_bytes};
+use crate::compact::{
+    compact, compact_cut, compact_sparse_with_bytes, decodes_within, is_sparse_with_bytes,
+};
 use crate::selection::Selection;
 
 #[derive(Debug)]
@@ -186,6 +188,97 @@ async fn collect_sized_stream(
     finish_chunks(chunks, dtype, retained_bytes)
 }
 
+/// Collects `wanted` rows from `start` on, of which the first and the last batch may be a part of a
+/// block. Those are compacted if they are a small part, or if the result is over budget without.
+async fn collect_cut_stream(
+    mut stream: SendableArrayStream,
+    file: &VortexFile,
+    (start, wanted): (u64, u64),
+    max_rows: u64,
+    max_bytes: u64,
+) -> Result<(ArrayRef, u64), EngineError> {
+    let dtype = stream.dtype().clone();
+    let session = file.session();
+    // Reading these takes longer than reading a few numbers, which do not need them.
+    let mut splits: Option<Vec<Range<u64>>> = None;
+    let mut block_rows = |rows: Range<u64>| -> VortexResult<u64> {
+        if splits.is_none() {
+            splits = Some(file.splits()?);
+        }
+        Ok(splits.as_deref().map_or(0, |splits| covering(splits, rows)))
+    };
+    let mut end = start;
+    let mut bytes = 0u64;
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    // The size and rows of each chunk, and whether it was compacted.
+    let mut parts: Vec<(u64, Range<u64>, bool)> = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let mut batch = batch.map_err(EngineError::Vortex)?;
+        if batch.is_empty() {
+            continue;
+        }
+        let rows = end..end.saturating_add(batch.len() as u64);
+        end = rows.end;
+        if end - start > max_rows || chunks.len() >= 65_536 {
+            return Err(EngineError::ResourceLimit);
+        }
+        let compacted = compact_cut(session, &batch, batch.len() as u64 == wanted, || {
+            block_rows(rows.clone())
+        })
+        .map_err(EngineError::Vortex)?;
+        let small = compacted.is_some();
+        let size = match compacted {
+            Some((compacted, size)) => {
+                batch = compacted;
+                size
+            }
+            None => batch.nbytes(),
+        };
+        chunks.push(batch);
+        parts.push((size, rows, small));
+        bytes = bytes.saturating_add(size);
+        for index in [0, chunks.len() - 1] {
+            let (size, rows, small) = &mut parts[index];
+            if bytes <= max_bytes || *small {
+                continue;
+            }
+            let part = chunks[index].len() as u64;
+            if block_rows(rows.clone()).map_err(EngineError::Vortex)? <= part
+                || !decodes_within(&chunks[index], max_bytes)
+            {
+                continue;
+            }
+            *small = true;
+            let mut ctx = session.create_execution_ctx();
+            let compacted =
+                compact(chunks[index].clone(), &mut ctx).map_err(EngineError::Vortex)?;
+            let less = compacted.nbytes();
+            if less < *size {
+                bytes = bytes - *size + less;
+                *size = less;
+                chunks[index] = compacted;
+            }
+        }
+        if bytes > max_bytes {
+            return Err(EngineError::ResourceLimit);
+        }
+    }
+    finish_chunks(chunks, dtype, bytes)
+}
+
+/// Rows of the blocks that hold `rows`.
+fn covering(splits: &[Range<u64>], rows: Range<u64>) -> u64 {
+    let first = splits.partition_point(|split| split.end <= rows.start);
+    let last = splits.partition_point(|split| split.start < rows.end);
+    match (
+        splits.get(first),
+        last.checked_sub(1).and_then(|i| splits.get(i)),
+    ) {
+        (Some(first), Some(last)) => last.end.saturating_sub(first.start),
+        _ => 0,
+    }
+}
+
 fn finish_chunks(
     mut chunks: Vec<ArrayRef>,
     dtype: DType,
@@ -319,6 +412,12 @@ pub async fn scan_collect_with_nbytes(
             .map(IntoArray::into_array)
             .map_err(EngineError::Vortex)?;
         return Ok((empty, 0));
+    }
+    if filter.is_none() && (range.is_some() || limit.is_some()) {
+        let stream = scan_stream(file, None, projection, range, limit, false, None)?;
+        let range = range.cloned().unwrap_or(0..file.row_count());
+        let wanted = (range.end - range.start).min(limit.unwrap_or(u64::MAX));
+        return collect_cut_stream(stream, file, (range.start, wanted), limits.0, limits.1).await;
     }
     let mut builder = file
         .scan()

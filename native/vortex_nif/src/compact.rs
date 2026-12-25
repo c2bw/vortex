@@ -66,6 +66,45 @@ pub fn compact_sparse_with_bytes(
     }
 }
 
+/// Compacts the rows that a range or limit cut from a block, unless they are most of it or keep
+/// little memory alive. Returns `None` for rows that are fine as they are. `block_rows` counts the
+/// rows of the block, and is only called if that matters. `alone` tells that no other rows are in
+/// the result.
+pub(crate) fn compact_cut(
+    session: &VortexSession,
+    array: &ArrayRef,
+    alone: bool,
+    block_rows: impl FnOnce() -> VortexResult<u64>,
+) -> VortexResult<Option<(ArrayRef, u64)>> {
+    // A slice of a buffer keeps all of it.
+    let retained: u64 = array
+        .depth_first_traversal()
+        .flat_map(|node| node.buffer_handles())
+        .map(|buffer| {
+            buffer
+                .as_host_opt()
+                .map_or(buffer.len(), ByteBuffer::backing_capacity) as u64
+        })
+        .sum();
+    if !is_sparse_with_bytes(array, retained) || !decodes_within(array, retained) {
+        return Ok(None);
+    }
+    // Decoding the ends of a long range of numbers takes a good part of the time to read it, and
+    // they hold little beside the rest.
+    let share = if alone || !has_exact_canonical_bound(array.dtype()) {
+        MIN_REDUCTION
+    } else {
+        4 * MIN_REDUCTION
+    };
+    if (array.len() as u64).saturating_mul(share) > block_rows()? {
+        return Ok(None);
+    }
+    let mut ctx = session.create_execution_ctx();
+    let compacted = compact_inner(array.clone(), &mut ctx, true)?;
+    let bytes = compacted.nbytes();
+    Ok((bytes.saturating_mul(MIN_REDUCTION) <= retained).then_some((compacted, bytes)))
+}
+
 /// Whether compaction can release enough memory to be worth trying.
 pub fn is_sparse(array: &ArrayRef) -> bool {
     is_sparse_with_bytes(array, array.nbytes())
@@ -115,6 +154,12 @@ fn min_canonical_bytes(dtype: &DType) -> u64 {
         DType::Extension(ext) => min_canonical_bytes(ext.storage_dtype()),
         _ => 0,
     }
+}
+
+/// Whether decoding `array` is unlikely to need far more memory than `bytes`. Encodings of
+/// repeated values can be tiny beside what they stand for.
+pub(crate) fn decodes_within(array: &ArrayRef, bytes: u64) -> bool {
+    min_canonical_bytes(array.dtype()).saturating_mul(array.len() as u64) / 4 <= bytes
 }
 
 /// Canonicalizes `array` and copies its values into buffers that hold nothing else.

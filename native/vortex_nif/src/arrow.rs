@@ -16,7 +16,7 @@ use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::dtype::DType;
 
-use crate::{Array, EncodedArray, atoms, convert, engine, request, scan::Plan};
+use crate::{Array, EncodedArray, atoms, convert, engine, nesting, request, scan::Plan};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
@@ -353,10 +353,9 @@ fn concat(
         }
         arrays.push(chunk.0.clone());
     }
-    Ok(EncodedArray::new(combine(
-        schema.0.dtype().clone(),
-        arrays,
-    )?))
+    combine(schema.0.dtype().clone(), nesting::flatten(arrays))
+        .and_then(nesting::bounded)
+        .map(EncodedArray::new)
 }
 
 fn checked_dtype(schema: &Schema, strict: bool) -> Result<DType, Atom> {

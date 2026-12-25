@@ -13,7 +13,7 @@ use crate::{
     expr::{Compiler, Failure},
     local::engine_error,
     local::read_error,
-    request,
+    nesting, request,
 };
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -55,7 +55,7 @@ fn evaluate(array: ResourceArc<Array>, expression: Term) -> Result<EncodedArray,
     let mut ctx = request::executor()?.session.create_execution_ctx();
     // Evaluate the top operation. A returned column can retain its original encoding.
     let result = result.execute::<ArrayRef>(&mut ctx).map_err(read_error)?;
-    Ok(EncodedArray::new(result))
+    Ok(EncodedArray::new(nesting::bounded(result)?))
 }
 
 #[rustler::nif]
@@ -64,9 +64,7 @@ fn array_slice(env: Env<'_>, array: ResourceArc<Array>, offset: usize, count: us
     let start = offset.min(length);
     let end = offset.saturating_add(count).min(length);
     guarded(env, || {
-        array
-            .0
-            .slice(start..end)
+        nesting::slice(&array.0, start..end)
             .map(EncodedArray::new)
             .map_err(read_error)
     })
@@ -90,8 +88,9 @@ fn take(
     let indices = crate::scan::decode_indices_fast(indices, limits)?;
     let session = &request::executor()?.session;
     engine::array_take(session, &array.0, indices, limits)
-        .map(EncodedArray::new)
         .map_err(engine_error)
+        .and_then(nesting::bounded)
+        .map(EncodedArray::new)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -113,8 +112,9 @@ fn filter(array: ResourceArc<Array>, mask: ResourceArc<Array>) -> Result<Encoded
     array
         .0
         .filter(mask)
-        .map(EncodedArray::new)
         .map_err(read_error)
+        .and_then(nesting::bounded)
+        .map(EncodedArray::new)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -300,7 +300,9 @@ fn extension_storage(array: ResourceArc<Array>) -> Result<EncodedArray, Atom> {
         .execute::<Canonical>(&mut ctx)
         .map_err(read_error)?
     {
-        Canonical::Extension(extension) => Ok(EncodedArray::new(extension.storage_array().clone())),
+        Canonical::Extension(extension) => {
+            nesting::bounded(extension.storage_array().clone()).map(EncodedArray::new)
+        }
         _ => Err(atoms::internal()),
     }
 }

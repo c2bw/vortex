@@ -79,7 +79,9 @@ fn array_sort<'a>(
     left: Option<u64>,
 ) -> Term<'a> {
     guarded(env, || {
-        sort(&array.0, keys.0.clone(), &descending, &Watch::new(left)).map(EncodedArray::new)
+        sort(&array.0, keys.0.clone(), &descending, &Watch::new(left))
+            .and_then(crate::nesting::bounded)
+            .map(EncodedArray::new)
     })
 }
 
