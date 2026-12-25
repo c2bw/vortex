@@ -10,6 +10,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Improved**: writing columns of long text or bytes that hardly repeat no longer gets slower with their length. 21 MB of random Base64 text with 4,000 bytes a row is written at about 100 MB/s instead of 13. Such a column is written in blocks of about 6 MiB instead of 8,192 rows, so fewer rows are read together, and its file can be a few percent larger. Older versions read these files. With `compression: :compact`, files stay the same and are written faster.
 - **Fixed**: `Vortex.group_by/4` of a file by one integer key gave the groups in a varying order. They now come in the order in which they first appear, as documented.
 - **Improved**: `Vortex.group_by/4` by text, or by several keys, is three to five times faster when there are few groups, as threads now number the keys of each batch. Peak memory can be 10 to 20 MB higher.
+- **Fixed**: On a busy machine, up to 100 MB of free native memory could stay with the library after its work was done. All of its threads now give theirs back.
 
 ## 0.1.6 (2026-12-25)
 

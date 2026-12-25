@@ -5,7 +5,9 @@
 //! them only when a later allocation prompts it to. `release_when_idle` is that prompt when no
 //! later allocation comes.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use rustler::sys::{ERL_NIF_THR_NORMAL_SCHEDULER, enif_thread_type};
@@ -108,19 +110,39 @@ pub async fn release_when_idle(workers: usize) {
         }
         #[cfg(target_os = "linux")]
         pool::drain();
-        let leaving: Vec<_> = (0..workers).map(|_| tokio::spawn(leave_worker())).collect();
-        for worker in leaving {
-            let _ = worker.await;
-        }
+        leave_workers(workers, || !NEEDS_WAKE.0.load(Ordering::Relaxed)).await;
         collect(true).await;
     }
 }
 
-async fn leave_worker() {
+/// Rounds of tasks after which `leave_workers` gives up. Even on a busy machine a few are enough.
+const ROUNDS: usize = 100;
+
+/// Gives up what each worker of the runtime keeps, and returns how many it reached. Ends early
+/// once `interrupted`, as another call then follows.
+///
+/// A task cannot choose its worker. Those that sleep may wake up so late that the others have
+/// already run all tasks of a round, so there are more rounds until each had one.
+async fn leave_workers(workers: usize, interrupted: impl Fn() -> bool) -> usize {
+    let mut reached = HashSet::with_capacity(workers);
+    for _ in 0..ROUNDS {
+        let leaving: Vec<_> = (0..workers).map(|_| tokio::spawn(leave_worker())).collect();
+        for worker in leaving {
+            reached.extend(worker.await);
+        }
+        if reached.len() >= workers || interrupted() {
+            break;
+        }
+    }
+    reached.len()
+}
+
+async fn leave_worker() -> ThreadId {
     // SAFETY: See `leave_thread`.
     unsafe { mi_thread_done() }
     // Occupies this worker, so that another one runs the next of these tasks.
     std::thread::sleep(Duration::from_millis(1));
+    std::thread::current().id()
 }
 
 async fn collect(force: bool) {
@@ -169,3 +191,38 @@ static CONFIGURE: extern "C" fn() = {
     }
     configure
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_worker_leaves_on_a_busy_machine() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_time()
+            .build()
+            .unwrap();
+        let busy = AtomicBool::new(true);
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        std::thread::scope(|scope| {
+            for _ in 0..cores * 2 {
+                scope.spawn(|| {
+                    while busy.load(Ordering::Relaxed) {
+                        std::hint::spin_loop()
+                    }
+                });
+            }
+            let reached: Vec<usize> = (0..10)
+                .map(|_| {
+                    // The workers go to sleep in between.
+                    std::thread::sleep(Duration::from_millis(20));
+                    runtime
+                        .block_on(async { tokio::spawn(leave_workers(8, || false)).await.unwrap() })
+                })
+                .collect();
+            busy.store(false, Ordering::Relaxed);
+            assert_eq!(reached, [8; 10]);
+        });
+    }
+}
