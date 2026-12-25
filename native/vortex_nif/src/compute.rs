@@ -95,22 +95,29 @@ fn take(
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn array_filter(env: Env<'_>, array: ResourceArc<Array>, mask: ResourceArc<Array>) -> Term<'_> {
-    guarded(env, || filter(array, mask))
+    guarded(env, || filter(&array.0, mask.0.clone()))
 }
 
-fn filter(array: ResourceArc<Array>, mask: ResourceArc<Array>) -> Result<EncodedArray, Atom> {
-    if mask.0.len() != array.0.len() || !mask.0.dtype().is_boolean() {
+/// Keeps the rows for which an expression is true.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_filter_by<'a>(env: Env<'a>, array: ResourceArc<Array>, predicate: Term<'a>) -> Term<'a> {
+    guarded(env, || {
+        let predicate = Compiler::new(array.0.dtype()).compile(predicate)?;
+        let mask = array.0.clone().apply_bound(&predicate);
+        filter(&array.0, mask.map_err(read_error)?).map_err(Failure::from)
+    })
+}
+
+fn filter(array: &ArrayRef, mask: ArrayRef) -> Result<EncodedArray, Atom> {
+    if mask.len() != array.len() || !mask.dtype().is_boolean() {
         return Err(atoms::schema_mismatch());
     }
     let mut ctx = request::executor()?.session.create_execution_ctx();
     let mask = mask
-        .0
-        .clone()
         .execute::<BoolArray>(&mut ctx)
         .and_then(|bools| bools.to_mask_fill_null_false(&mut ctx))
         .map_err(read_error)?;
     array
-        .0
         .filter(mask)
         .map_err(read_error)
         .and_then(nesting::bounded)

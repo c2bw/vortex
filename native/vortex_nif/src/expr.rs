@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use rustler::{Atom, Encoder, Env, Term};
+use vortex::array::scalar_fn::builtin::literal::Literal;
 use vortex::dtype::{DType, FieldName, Nullability, PType};
 use vortex::expr::{self, BoundExpression, Expression};
 use vortex::scalar::{NumericOperator, Scalar};
@@ -923,6 +924,16 @@ impl<'a> Compiler<'a> {
                 // Float division follows IEEE-754, so a zero divisor gives an infinity or NaN.
                 if op == atoms::divide() && !left.is_int() && !left.is_float() {
                     return Err(atoms::unsupported_operation());
+                }
+                if op == atoms::divide()
+                    && self.guard
+                    && matches!(left, DType::Primitive(PType::I64, _))
+                    && let Some(divisor) = rhs.as_opt::<Literal>()
+                    && let Some(divisor @ 2..) = divisor
+                        .as_primitive_opt()
+                        .and_then(|divisor| divisor.typed_value::<i64>())
+                {
+                    return self.checked(Function::Divide(divisor).call([lhs]));
                 }
                 if op == atoms::divide() && left.is_int() && self.guard {
                     return self.checked(expr::numeric(operator, lhs, crate::guard::non_zero(rhs)));

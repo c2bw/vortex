@@ -111,59 +111,60 @@ fn from_columns(columns: Vec<(String, Term, Term)>) -> Result<EncodedArray, Inpu
 
 #[rustler::nif]
 fn array_field(array: ResourceArc<Array>, name: String) -> Result<EncodedArray, Atom> {
-    caught(|| {
-        let dtype = array.0.dtype();
-        let Some(struct_fields) = dtype.as_struct_fields_opt() else {
-            return Err(atoms::invalid_expression());
-        };
-        let Some(idx) = struct_fields.find(name.as_str()) else {
-            return Err(atoms::invalid_expression());
-        };
+    caught(|| field(&array.0, &name).map(EncodedArray::new))
+}
 
-        if !dtype.is_nullable() {
-            if let Some(struct_arr) = array.0.as_opt::<Struct>()
-                && let Some(field) = struct_arr.unmasked_field_opt(idx)
-            {
-                return Ok(EncodedArray::new(field.clone()));
-            }
-            if let Some(chunked) = array.0.as_opt::<Chunked>() {
-                let chunks = ChunkedArraySlotsExt::chunks(chunked);
-                if chunks.iter().all(|c| c.is::<Struct>()) {
-                    let field_dtype = struct_fields
-                        .field_by_index(idx)
-                        .ok_or_else(atoms::invalid_expression)?;
-                    if chunks.len() == 1
-                        && let Some(s) = chunks[0].as_opt::<Struct>()
-                        && let Some(f) = s.unmasked_field_opt(idx)
-                    {
-                        return Ok(EncodedArray::new(f.clone()));
-                    }
-                    let mut field_chunks = Vec::with_capacity(chunks.len());
-                    for chunk in chunks.iter() {
-                        let s = chunk.as_opt::<Struct>().ok_or_else(atoms::internal)?;
-                        let f = s.unmasked_field_opt(idx).ok_or_else(atoms::internal)?;
-                        field_chunks.push(f.clone());
-                    }
-                    let combined = ChunkedArray::try_new(field_chunks, field_dtype)
-                        .map(IntoArray::into_array)
-                        .map_err(crate::local::read_error)?;
-                    return Ok(EncodedArray::new(combined));
+/// A top-level field of a table, as it is stored where that is possible.
+fn field(array: &ArrayRef, name: &str) -> Result<ArrayRef, Atom> {
+    let dtype = array.dtype();
+    let Some(struct_fields) = dtype.as_struct_fields_opt() else {
+        return Err(atoms::invalid_expression());
+    };
+    let Some(idx) = struct_fields.find(name) else {
+        return Err(atoms::invalid_expression());
+    };
+
+    if !dtype.is_nullable() {
+        if let Some(struct_arr) = array.as_opt::<Struct>()
+            && let Some(field) = struct_arr.unmasked_field_opt(idx)
+        {
+            return Ok(field.clone());
+        }
+        if let Some(chunked) = array.as_opt::<Chunked>() {
+            let chunks = ChunkedArraySlotsExt::chunks(chunked);
+            if chunks.iter().all(|c| c.is::<Struct>()) {
+                let field_dtype = struct_fields
+                    .field_by_index(idx)
+                    .ok_or_else(atoms::invalid_expression)?;
+                if chunks.len() == 1
+                    && let Some(s) = chunks[0].as_opt::<Struct>()
+                    && let Some(f) = s.unmasked_field_opt(idx)
+                {
+                    return Ok(f.clone());
                 }
+                let mut field_chunks = Vec::with_capacity(chunks.len());
+                for chunk in chunks.iter() {
+                    let s = chunk.as_opt::<Struct>().ok_or_else(atoms::internal)?;
+                    let f = s.unmasked_field_opt(idx).ok_or_else(atoms::internal)?;
+                    field_chunks.push(f.clone());
+                }
+                let combined = ChunkedArray::try_new(field_chunks, field_dtype)
+                    .map(IntoArray::into_array)
+                    .map_err(crate::local::read_error)?;
+                return Ok(combined);
             }
         }
+    }
 
-        let expression = expr::get_item(name.as_str(), expr::root())
-            .bind(dtype)
-            .map_err(|_| atoms::invalid_expression())?;
-        let mut ctx = request::executor()?.session.create_execution_ctx();
-        let child = array
-            .0
-            .clone()
-            .apply_bound(&expression)
-            .and_then(|child| child.execute::<ArrayRef>(&mut ctx))
-            .map_err(crate::local::read_error)?;
-        Ok(EncodedArray::new(child))
-    })
+    let expression = expr::get_item(name, expr::root())
+        .bind(dtype)
+        .map_err(|_| atoms::invalid_expression())?;
+    let mut ctx = request::executor()?.session.create_execution_ctx();
+    array
+        .clone()
+        .apply_bound(&expression)
+        .and_then(|child| child.execute::<ArrayRef>(&mut ctx))
+        .map_err(crate::local::read_error)
 }
 
 #[rustler::nif]
@@ -274,15 +275,7 @@ fn array_columns<'a>(
         let mut ctx = request::executor()?.session.create_execution_ctx();
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
-            let expression = expr::get_item(name.as_str(), expr::root())
-                .bind(array.0.dtype())
-                .map_err(|_| atoms::schema_mismatch())?;
-            let child = array
-                .0
-                .clone()
-                .apply_bound(&expression)
-                .and_then(|child| child.execute::<ArrayRef>(&mut ctx))
-                .map_err(crate::local::read_error)?;
+            let child = field(&array.0, &name)?;
             let encoded = values(env, &child, &mut budget, &mut ctx)?;
             columns.push((name, encoded));
         }

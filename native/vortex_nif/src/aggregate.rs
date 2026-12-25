@@ -153,12 +153,14 @@ impl Encoder for Value {
     }
 }
 
-/// An exact extreme of a whole column that the writer stored in the footer.
-fn stored(file: &VortexFile, column: &str, operation: Atom) -> Option<Scalar> {
+/// An exact extreme or null count of a whole column that the writer stored in the footer.
+pub fn stored(file: &VortexFile, column: &str, operation: Atom) -> Option<Scalar> {
     let id = if operation == atoms::min() {
         "vortex.min"
-    } else {
+    } else if operation == atoms::max() {
         "vortex.max"
+    } else {
+        "vortex.null_count"
     };
     let path = FieldPath::from_name(column);
     let (aggregates, _) = file.file_stats()?.get_by_path(&path)?;

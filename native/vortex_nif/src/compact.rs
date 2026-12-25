@@ -358,6 +358,41 @@ fn compact_validity(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<
 }
 
 #[inline]
+/// Returns `array` as it is, or a compact copy if it keeps much more memory than its rows take,
+/// such as a slice of a large table.
+pub fn compact_slice(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let decoded = min_canonical_bytes(array.dtype()).saturating_mul(array.len() as u64);
+    let retained = allocated(array);
+    if retained >= MIN_RETAINED_BYTES && retained >= decoded.saturating_mul(MIN_REDUCTION) {
+        compact(array.clone(), ctx)
+    } else {
+        Ok(array.clone())
+    }
+}
+
+/// The bytes of all allocations that the buffers of `array` are parts of.
+fn allocated(array: &ArrayRef) -> u64 {
+    let mut buffers: Vec<(usize, usize)> = array
+        .depth_first_traversal()
+        .flat_map(|array| array.buffer_handles())
+        .filter_map(|buffer| {
+            let host = buffer.as_host_opt()?;
+            Some((host.backing_capacity(), host.as_ptr().addr()))
+        })
+        .collect();
+    buffers.sort_unstable();
+    // Buffers of one read share its allocation: they have its size and lie within it.
+    let mut last = (0, 0);
+    let mut total = 0u64;
+    for (capacity, address) in buffers {
+        if last.0 != capacity || address - last.1 >= capacity {
+            last = (capacity, address);
+            total = total.saturating_add(capacity as u64);
+        }
+    }
+    total
+}
+
 fn has_oversized_backing(host: &ByteBuffer) -> bool {
     !host.is_empty()
         && host.backing_capacity() > host.len().saturating_mul(2)

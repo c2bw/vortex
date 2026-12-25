@@ -35,8 +35,8 @@ message.
 
 | Class | NIFs | Reason |
 | --- | --- | --- |
-| DirtyCpu | `array_from_list`, `array_from_columns`, `array_from_buffer`, `array_buffer`, `arrow_values`, `array_values`, `array_columns`, `array_at`, `array_info` | Traverse caller lists or build output terms proportional to data; input capped at `MAX_INPUT_BYTES`, output capped by `:max_bytes` |
-| DirtyCpu | `array_transform`, `array_compute`, `array_slice`, `array_take`, `array_filter`, `array_sort`, `array_split`, `array_group`, `groups_merge`, `groups_finish`, `top_merge`, `top_finish`, `array_reduce`, `array_stats`, `array_tree` | Native compute or decoding; take decodes up to 1,000,000 indices |
+| DirtyCpu | `array_from_list`, `array_from_columns`, `array_from_buffer`, `array_from_text`, `array_buffer`, `arrow_values`, `array_values`, `array_columns`, `array_at`, `array_info` | Traverse caller lists or build output terms proportional to data; input capped at `MAX_INPUT_BYTES`, output capped by `:max_bytes` |
+| DirtyCpu | `array_transform`, `array_compute`, `array_slice`, `array_take`, `array_filter`, `array_filter_by`, `array_in_order`, `array_search`, `array_sort`, `array_split`, `array_group`, `groups_merge`, `groups_finish`, `top_merge`, `top_finish`, `array_reduce`, `array_stats`, `array_tree` | Native compute or decoding; take decodes up to 1,000,000 indices |
 | DirtyCpu | `selection_prepare`, `file_take`, `scan_compile`, `scan_dtype`, `cursor_open`, `file_open_buffer`, `file_info`, `file_close`, `storage_close`, `reference_ids` | Decode index lists or expressions, copy input bytes, or drop a file whose destructor may free footer state |
 | DirtyCpu | `ipc_decoder_feed`, `ipc_decoder_finish`, `ipc_encoder_open`, `ipc_encoder_push`, `ipc_encoder_finish`, `ipc_file_decode`, `array_concat` | Arrow decode/encode proportional to input |
 | DirtyIo | `writer_open`, `writer_abort`, `ipc_file_write`, `storage_new`, `storage_stage`, `storage_stage_close`, `storage_cleanup_staging` | Create or remove files and directories, or build an HTTP client |

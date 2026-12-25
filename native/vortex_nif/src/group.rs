@@ -15,12 +15,14 @@ use hashbrown::hash_table::Entry;
 use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::bool::BoolArrayExt;
+use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::arrays::{
-    BoolArray, ChunkedArray, DecimalArray, Dict, ExtensionArray, FixedSizeListArray,
-    PrimitiveArray, StructArray, VarBinViewArray,
+    BoolArray, Chunked, ChunkedArray, ConstantArray, DecimalArray, Dict, ExtensionArray,
+    FixedSizeListArray, PrimitiveArray, Struct, StructArray, VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
@@ -33,6 +35,7 @@ use vortex::array::{
 use vortex::buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, DecimalDType, FieldNames, MAX_PRECISION, Nullability, PType};
+use vortex::file::VortexFile;
 use vortex::mask::{AllOr, Mask};
 use vortex::scalar::{DecimalValue, Scalar};
 
@@ -43,7 +46,7 @@ use crate::local::read_error;
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, EncodedArray, atoms, convert, request, stats};
+use crate::{Array, EncodedArray, atoms, convert, nesting, request, stats};
 
 pub const SIGN: u64 = 1 << 63;
 pub const WIDE: usize = 32;
@@ -211,6 +214,11 @@ pub struct Strings {
 }
 
 impl Strings {
+    /// Two views are equal only if their values are, and mostly also the other way round.
+    pub fn views(&self) -> &[BinaryView] {
+        self.array.views()
+    }
+
     #[inline]
     pub fn get(&self, row: usize) -> &[u8] {
         let view = &self.array.views()[row];
@@ -3978,6 +3986,84 @@ impl Groups {
         }
     }
 
+    /// Computes the aggregates of a whole file from its footer. Returns false, and changes
+    /// nothing, unless all of them are counts and extremes that it stores.
+    fn read_footer(
+        &mut self,
+        plan: &Plan,
+        file: &VortexFile,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<bool, Atom> {
+        if self.keys > 0 || !plan.is_whole() {
+            return Ok(false);
+        }
+        let rows = file.row_count();
+        if rows == 0 {
+            return Ok(false);
+        }
+        enum Found {
+            Count(u64),
+            Extreme(usize, ArrayRef),
+        }
+        let mut found = Vec::with_capacity(self.aggregates.len());
+        for aggregate in &self.aggregates {
+            if aggregate.filter.is_some() {
+                return Ok(false);
+            }
+            let Some((input, dtype)) = &aggregate.input else {
+                found.push(Found::Count(rows));
+                continue;
+            };
+            let operation = aggregate.operation;
+            let extreme = operation == atoms::min() || operation == atoms::max();
+            if !extreme && !matches!(aggregate.state, State::Count(_)) {
+                return Ok(false);
+            }
+            let column = plan.stored_column(*input);
+            let value = column.and_then(|name| crate::aggregate::stored(file, name, operation));
+            found.push(match value {
+                Some(value) if extreme => {
+                    let Ok(value) = value.cast(dtype) else {
+                        return Ok(false);
+                    };
+                    Found::Extreme(*input, ConstantArray::new(value, 1).into_array())
+                }
+                Some(nulls) if !extreme => {
+                    let Ok(nulls) = u64::try_from(&nulls) else {
+                        return Ok(false);
+                    };
+                    Found::Count(if operation == atoms::count() {
+                        rows.checked_sub(nulls).ok_or_else(atoms::invalid_format)?
+                    } else {
+                        nulls
+                    })
+                }
+                None if !extreme && column.is_some() && !dtype.is_nullable() => {
+                    Found::Count(if operation == atoms::count() { rows } else { 0 })
+                }
+                _ => return Ok(false),
+            });
+        }
+        for (aggregate, found) in self.aggregates.iter_mut().zip(found) {
+            match found {
+                Found::Count(count) => {
+                    if let State::Count(counts) = &mut aggregate.state {
+                        counts[0] = count;
+                    }
+                }
+                // Read as a batch of one row, so that it gives what the rows would.
+                Found::Extreme(input, value) => {
+                    let mut columns: Vec<Option<Column>> = (0..input).map(|_| None).collect();
+                    columns.push(Some(Column::read(value, ctx)?));
+                    let held = aggregate.update(&columns, &[], &[], None, 1, ctx)?;
+                    self.held = self.held.saturating_add_signed(held);
+                }
+            }
+        }
+        self.check()?;
+        Ok(true)
+    }
+
     /// Numbers the groups of a batch, adding the new ones. Returns `None` for `Index::Single`.
     fn assign(
         &mut self,
@@ -4613,6 +4699,9 @@ fn scan_group(
             .metrics()
             .num_workers()
             .max(1);
+        if groups.read_footer(&plan, &lease, &mut lease.session().create_execution_ctx())? {
+            return Ok(Partial::new(groups));
+        }
         match mode {
             ParallelMode::Reduce if workers > 1 => {
                 let dtype = plan.dtype().clone();
@@ -4948,8 +5037,46 @@ fn group(
 ) -> Result<ResourceArc<Partial>, Refusal> {
     let session = &request::executor()?.session;
     let mut groups = Groups::new(array.dtype(), keys, aggregates, limits)?;
-    groups.update(array.clone(), &mut session.create_execution_ctx())?;
+    let mut ctx = session.create_execution_ctx();
+    let mut start = 0;
+    for end in key_chunks(array, keys) {
+        groups.update(
+            nesting::slice(array, start..end).map_err(read_error)?,
+            &mut ctx,
+        )?;
+        start = end;
+    }
+    groups.update(
+        nesting::slice(array, start..array.len()).map_err(read_error)?,
+        &mut ctx,
+    )?;
     Ok(Partial::new(groups))
+}
+
+/// Where the chunks of a key end, except for the last. A chunk may hold a dictionary, whose codes
+/// are faster to group by than its values, and all chunks together would be decoded.
+fn key_chunks(array: &ArrayRef, keys: usize) -> Vec<usize> {
+    let Some(table) = array.as_opt::<Struct>() else {
+        return Vec::new();
+    };
+    let mut keys = table.iter_unmasked_fields().take(keys);
+    let Some(chunked) = keys.find_map(|key| key.as_opt::<Chunked>()) else {
+        return Vec::new();
+    };
+    let chunks = ChunkedArraySlotsExt::chunks(chunked);
+    if array.len() / chunks.len().max(1) < MANY_KEYS_ROWS {
+        return Vec::new();
+    }
+    let mut end = 0;
+    let mut ends: Vec<usize> = chunks
+        .iter()
+        .map(|chunk| {
+            end += chunk.len();
+            end
+        })
+        .collect();
+    ends.pop();
+    ends
 }
 
 /// Builds the table of groups.

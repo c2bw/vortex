@@ -33,6 +33,8 @@ pub struct Plan {
     limit: Option<u64>,
     /// The top-level field that a single-value projection reads, if it is one.
     column: Option<String>,
+    /// The top-level field behind each field of the projection, where it is one as stored.
+    columns: Vec<Option<String>>,
     _tracked: stats::Tracked,
 }
 
@@ -73,12 +75,9 @@ fn compile(
         return Err(atoms::invalid_expression().into());
     }
     let mut column = None;
+    let mut columns = Vec::new();
     let projection = if let Some(value) = projection.filter(|term| !term.is_list()) {
-        column = value
-            .decode::<(Atom, Vec<String>)>()
-            .ok()
-            .filter(|(tag, path)| *tag == atoms::path() && path.len() == 1)
-            .and_then(|(_, mut path)| path.pop());
+        column = top_level(value);
         compiler.compile(value)?
     } else if let Some(fields) = projection {
         let count = fields
@@ -96,6 +95,7 @@ fn compile(
             if name.len() > 4096 || !names.insert(name.clone()) {
                 return Err(atoms::invalid_expression().into());
             }
+            columns.push(top_level(term));
             children.push((name, compiler.compile(term)?));
         }
         bound_pack(children, Nullability::NonNullable)
@@ -117,7 +117,16 @@ fn compile(
         range,
         limit,
         column,
+        columns,
     }))
+}
+
+/// The name of a top-level field, if the expression is one.
+fn top_level(term: Term) -> Option<String> {
+    let (tag, mut path) = term.decode::<(Atom, Vec<String>)>().ok()?;
+    (tag == atoms::path() && path.len() == 1)
+        .then(|| path.pop())
+        .flatten()
 }
 
 #[rustler::nif]
@@ -135,9 +144,17 @@ impl Plan {
 
     /// The field whose values this plan selects in full, if it is that simple.
     pub fn whole_column(&self) -> Option<&str> {
-        (self.filter.is_none() && self.range.is_none() && self.limit.is_none())
-            .then_some(self.column.as_deref())
-            .flatten()
+        self.is_whole().then_some(self.column.as_deref()).flatten()
+    }
+
+    /// Whether this plan reads all rows of the file.
+    pub fn is_whole(&self) -> bool {
+        self.filter.is_none() && self.range.is_none() && self.limit.is_none()
+    }
+
+    /// The top-level field that a field of the projection holds, if it is one as stored.
+    pub fn stored_column(&self, field: usize) -> Option<&str> {
+        self.columns.get(field)?.as_deref()
     }
 
     pub fn stream(

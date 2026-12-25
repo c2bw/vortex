@@ -5,6 +5,7 @@
 //! them only when a later allocation prompts it to. `release_when_idle` is that prompt when no
 //! later allocation comes.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::ThreadId;
@@ -41,7 +42,17 @@ const BRIEF: Duration = Duration::from_millis(1);
 /// of mimalloc. The state of that thread is static and cannot be set up again: its next
 /// allocation would read a null pointer.
 pub fn leave_thread(started: Instant) {
-    if started.elapsed() > BRIEF {
+    thread_local! {
+        static WORKED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+    // Many brief calls leave as much behind as a long one.
+    let worked = WORKED.get() + started.elapsed();
+    WORKED.set(if worked > BRIEF {
+        Duration::ZERO
+    } else {
+        worked
+    });
+    if worked > BRIEF {
         // SAFETY: May be called from any thread.
         if unsafe { enif_thread_type() } != ERL_NIF_THR_NORMAL_SCHEDULER {
             // SAFETY: Meant for the end of a thread, but the next allocation sets every thread

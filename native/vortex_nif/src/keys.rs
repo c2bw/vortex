@@ -27,6 +27,8 @@ const ROWS_PER_KEY: usize = 8;
 /// The same for batches with more keys than this, however many rows they have. It bounds the work
 /// that is done before that is known.
 const MAX_KEYS: usize = 4096;
+/// Texts whose numbers are remembered by their view.
+const RECENT: usize = 256;
 
 /// The rows of a batch, numbered by key.
 pub struct Numbered {
@@ -194,6 +196,19 @@ fn each(
     Some(codes)
 }
 
+/// Gives nulls, which have the greatest number, the one after those of the `count` values.
+fn nulls_last(mut codes: Vec<u32>, valid: &Mask, count: usize) -> Codes {
+    if !valid.all_true() {
+        for code in &mut codes {
+            *code = (*code).min(count as u32);
+        }
+    }
+    Codes {
+        codes,
+        count: count + 1,
+    }
+}
+
 fn codes(key: &ArrayRef, rows: usize, ctx: &mut ExecutionCtx) -> Result<Option<Codes>, Atom> {
     if let Some(dict) = key.as_opt::<Dict>() {
         let count = dict.values().len();
@@ -207,23 +222,12 @@ fn codes(key: &ArrayRef, rows: usize, ctx: &mut ExecutionCtx) -> Result<Option<C
     }
     let column = Column::read(key.clone(), ctx)?;
     let valid = &column.valid;
-    // Nulls take the number after those of the values.
     macro_rules! hashed {
         ($value:expr) => {{
             let mut table = Table::new(rows);
             let value = $value;
-            each(valid, rows, u32::MAX, |row| table.number(value(row))).map(|mut codes| {
-                let null = table.count() as u32;
-                if !valid.all_true() {
-                    for code in &mut codes {
-                        *code = (*code).min(null);
-                    }
-                }
-                Codes {
-                    codes,
-                    count: null as usize + 1,
-                }
-            })
+            each(valid, rows, u32::MAX, |row| table.number(value(row)))
+                .map(|codes| nulls_last(codes, valid, table.count()))
         }};
     }
     Ok(match &column.cells {
@@ -237,7 +241,22 @@ fn codes(key: &ArrayRef, rows: usize, ctx: &mut ExecutionCtx) -> Result<Option<C
             false => hashed!(|row| column.cells.fixed_at(row)),
         },
         Cells::Decimal(_) | Cells::Uuid(_) => hashed!(|row| column.cells.wide_at(row)),
-        Cells::Bytes(strings) => hashed!(|row| strings.get(row)),
+        Cells::Bytes(strings) => {
+            let mut table = Table::new(rows);
+            // Views are faster to compare than text.
+            let mut recent = [(0u128, u32::MAX); RECENT];
+            let views = strings.views();
+            let codes = each(valid, rows, u32::MAX, |row| {
+                let view = views[row].as_u128();
+                let hash = ((view ^ (view >> 64)) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let slot = &mut recent[(hash >> 56) as usize];
+                if slot.0 != view || slot.1 == u32::MAX {
+                    *slot = (view, table.number(strings.get(row))?);
+                }
+                Some(slot.1)
+            });
+            codes.map(|codes| nulls_last(codes, valid, table.count()))
+        }
     })
 }
 

@@ -94,6 +94,8 @@ pub enum Function {
     Ceil,
     Abs,
     Remainder,
+    /// Divides an `i64` by a constant of at least 2, which cannot fail. It truncates.
+    Divide(i64),
     Upper,
     Trim,
     Concat,
@@ -185,6 +187,9 @@ impl ScalarFnVTable for Call {
                 Some(first.clone())
             }
             (Function::Abs, None) if first.is_float() || first.is_int() => Some(first.clone()),
+            (Function::Divide(2..), None) if matches!(first, DType::Primitive(PType::I64, _)) => {
+                Some(first.clone())
+            }
             (Function::Remainder, None)
                 if first.is_int() && args.len() == 2 && first.eq_ignore_nullability(&args[1]) =>
             {
@@ -370,6 +375,20 @@ impl ScalarFnVTable for Call {
                     Ok(primitive(values, valid, &dtype))
                 })
             }
+            Function::Divide(divisor) => {
+                if let Some(value) = inputs[0].as_constant() {
+                    let value = match value.as_primitive().typed_value::<i64>() {
+                        Some(value) => Scalar::primitive(value / divisor, dtype.nullability()),
+                        None => Scalar::null(dtype),
+                    };
+                    return Ok(ConstantArray::new(value, rows).into_array());
+                }
+                let input = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
+                let divide = Divide::by(*divisor);
+                let values = input.as_slice::<i64>().iter();
+                let values: Buffer<i64> = values.map(|&value| divide.of(value)).collect();
+                Ok(primitive(values, valid, &dtype))
+            }
             Function::Remainder => remainder(inputs, &dtype, valid, ctx),
             _ => vortex_bail!("unsupported input"),
         }
@@ -377,6 +396,38 @@ impl ScalarFnVTable for Call {
 
     fn is_strict(&self, _function: &Self::Options) -> bool {
         true
+    }
+}
+
+/// Division by a constant as a multiplication, which takes a fraction of the time.
+///
+/// For `2^(s-1) < d <= 2^s` and `m = ceil(2^(63+s) / d)`, `n / d` is `(n * m) >> (63+s)` for all
+/// `n` below `2^63`, and `m` fits 64 bits.
+struct Divide {
+    divisor: i64,
+    factor: u64,
+    shift: u32,
+}
+
+impl Divide {
+    fn by(divisor: i64) -> Self {
+        debug_assert!(divisor >= 2);
+        let bits = 64 - (divisor as u64 - 1).leading_zeros();
+        Self {
+            divisor,
+            factor: (1u128 << (63 + bits)).div_ceil(divisor as u128) as u64,
+            shift: bits - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn of(&self, value: i64) -> i64 {
+        if value == i64::MIN {
+            return value / self.divisor;
+        }
+        let high = (u128::from(value.unsigned_abs()) * u128::from(self.factor)) >> 64;
+        let quotient = (high as u64 >> self.shift) as i64;
+        if value < 0 { -quotient } else { quotient }
     }
 }
 
@@ -995,5 +1046,42 @@ mod tests {
             assert_eq!(round_exact(value, digits), expected, "{value}");
         }
         assert!(round_exact(f64::NAN, 2).is_nan());
+    }
+
+    #[test]
+    fn division_by_a_constant_is_exact() {
+        let mut divisors = vec![2, 3, 5, 7, 10, 641, 3_600_000_000, i64::MAX - 1, i64::MAX];
+        for shift in 1..63 {
+            let power = 1i64 << shift;
+            divisors.extend(
+                [power - 1, power, power + 1]
+                    .into_iter()
+                    .filter(|&d| d >= 2),
+            );
+        }
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..500 {
+            random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            divisors.push(((random >> (1 + random % 60)) as i64).max(2));
+        }
+        for divisor in divisors {
+            let divide = Divide::by(divisor);
+            let mut values = vec![0, 1, -1, i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1];
+            for _ in 0..200 {
+                random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                let value = (random as i64) >> (random % 61);
+                // Quotients change next to multiples of the divisor.
+                let multiple = value / divisor * divisor;
+                values.extend([
+                    value,
+                    multiple,
+                    multiple.saturating_sub(1),
+                    multiple.saturating_add(1),
+                ]);
+            }
+            for value in values {
+                assert_eq!(divide.of(value), value / divisor, "{value} / {divisor}");
+            }
+        }
     }
 }

@@ -6,12 +6,13 @@ use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
+use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::arrays::{
-    BoolArray, Chunked, ExtensionArray, FixedSizeListArray, PrimitiveArray,
+    BoolArray, Chunked, ExtensionArray, FixedSizeListArray, PrimitiveArray, VarBinViewArray,
 };
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex::buffer::{Alignment, BitBuffer, ByteBuffer, ByteBufferMut};
+use vortex::buffer::{Alignment, BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex::dtype::{DType, Nullability};
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
@@ -424,6 +425,96 @@ fn array_from_buffer<'a>(
         .and_then(|dtype| import(&data, validity.as_ref().map(Binary::as_slice), &dtype))
         .map(|array| ResourceArc::new(Array::new(array)))
         .encode(env)
+}
+
+/// Builds a column of text or bytes from its values one after the other, and where each begins
+/// and the last one ends, as native 32-bit integers. This is the layout of Arrow.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_from_text<'a>(
+    env: Env<'a>,
+    data: Binary<'a>,
+    offsets: Binary<'a>,
+    validity: Option<Binary<'a>>,
+    dtype: Term<'a>,
+) -> Term<'a> {
+    guarded(env, || {
+        let dtype = convert::dtype(dtype)?;
+        text(
+            &data,
+            &offsets,
+            validity.as_ref().map(Binary::as_slice),
+            dtype,
+        )
+        .map(|array| ResourceArc::new(Array::new(array)))
+    })
+}
+
+fn text(
+    data: &[u8],
+    offsets: &[u8],
+    validity: Option<&[u8]>,
+    dtype: DType,
+) -> Result<ArrayRef, Atom> {
+    if !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+        return Err(atoms::unsupported_type());
+    }
+    if data.len() > convert::MAX_INPUT_BYTES || offsets.len() > convert::MAX_INPUT_BYTES {
+        return Err(atoms::resource_limit());
+    }
+    let (offsets, rest) = offsets.as_chunks::<4>();
+    let rows = offsets.len().saturating_sub(1);
+    if offsets.is_empty()
+        || !rest.is_empty()
+        || validity.is_some_and(|validity| {
+            validity.len() != rows || (!dtype.is_nullable() && validity.contains(&0))
+        })
+    {
+        return Err(atoms::schema_mismatch());
+    }
+    let at = |index: usize| u32::from_ne_bytes(offsets[index]) as usize;
+    let used = data
+        .get(at(0)..at(rows))
+        .ok_or_else(atoms::schema_mismatch)?;
+    let utf8 = match dtype {
+        DType::Utf8(_) => Some(std::str::from_utf8(used).map_err(|_| atoms::schema_mismatch())?),
+        _ => None,
+    };
+    let mut views = BufferMut::<BinaryView>::with_capacity(rows);
+    let mut inlined = true;
+    let mut start = 0;
+    for row in 0..rows {
+        // Within `used`, which may start later than `data`.
+        let end = at(row + 1)
+            .checked_sub(at(0))
+            .ok_or_else(atoms::schema_mismatch)?;
+        let value = used.get(start..end).ok_or_else(atoms::schema_mismatch)?;
+        if utf8.is_some_and(|text| !text.is_char_boundary(end)) {
+            return Err(atoms::schema_mismatch());
+        }
+        views.push(if validity.is_some_and(|validity| validity[row] == 0) {
+            BinaryView::default()
+        } else {
+            inlined &= value.len() <= BinaryView::MAX_INLINED_SIZE;
+            BinaryView::make_view(value, 0, start as u32)
+        });
+        start = end;
+    }
+    let buffers = if inlined {
+        Vec::new()
+    } else {
+        vec![ByteBuffer::copy_from(used)]
+    };
+    let valid = validity.map_or_else(
+        || Mask::new_true(rows),
+        |validity| Mask::from_iter(validity.iter().map(|byte| *byte != 0)),
+    );
+    let validity = Validity::from_mask(valid, dtype.nullability());
+    // SAFETY: Each view is of a range of the only buffer or inlined. The text is UTF-8, and all
+    // ranges begin and end between characters.
+    Ok(
+        unsafe { VarBinViewArray::new_unchecked(views.freeze(), buffers.into(), dtype, validity) }
+            .into_array(),
+    )
 }
 
 fn import(data: &[u8], validity: Option<&[u8]>, dtype: &DType) -> Result<ArrayRef, Atom> {

@@ -261,6 +261,10 @@ defmodule Vortex.Array do
   `{:fixed_size_list, dtype, size}` of one of these with its elements in row order. Use
   `from_columns/2` to combine columns into a table.
 
+  Text and bytes (`:utf8` and `:binary`) have values of any length. `data` holds them one after
+  the other, and `:offsets` is a binary of native-endian 32-bit integers: where the first value
+  begins, and then where each value ends. This is the layout of Arrow.
+
   `:validity` is a binary with one byte per value or list element, where 0 marks a null.
   It requires a nullable dtype. For lists, the element dtype must be nullable.
 
@@ -268,15 +272,25 @@ defmodule Vortex.Array do
       iex> {:ok, array} = Vortex.Array.from_buffer(data, {:nullable, :f64}, validity: <<1, 0>>)
       iex> Vortex.Array.to_list!(array)
       [1.5, nil]
+
+      iex> offsets = for offset <- [0, 2, 5], into: <<>>, do: <<offset::32-native>>
+      iex> Vortex.Array.from_buffer!("euasia", :utf8, offsets: offsets) |> Vortex.Array.to_list!()
+      ["eu", "asi"]
   """
   @spec from_buffer(binary(), DType.t(), keyword()) :: {:ok, t()} | {:error, Error.t()}
   def from_buffer(data, dtype, opts \\ []) when is_binary(data) do
-    validity = Options.validate!(opts, validity: nil)[:validity]
+    opts = Options.validate!(opts, validity: nil, offsets: nil)
+    {validity, offsets} = {opts[:validity], opts[:offsets]}
 
-    if not (is_nil(validity) or is_binary(validity)),
-      do: raise(ArgumentError, ":validity must be a binary or nil")
+    for {name, value} <- opts,
+        not (is_nil(value) or is_binary(value)),
+        do: raise(ArgumentError, "#{inspect(name)} must be a binary or nil")
 
-    Native.array_from_buffer(data, validity, dtype) |> from_native(:from_buffer)
+    if(offsets,
+      do: Native.array_from_text(data, offsets, validity, dtype),
+      else: Native.array_from_buffer(data, validity, dtype)
+    )
+    |> from_native(:from_buffer)
   end
 
   @doc "Builds a column from a binary or raises a typed error."
@@ -693,7 +707,15 @@ defmodule Vortex.Array do
   """
   @spec filter(t(), t() | Vortex.Expr.t()) :: {:ok, t()} | {:error, Error.t()}
   def filter(%__MODULE__{} = array, %Vortex.Expr{} = predicate) do
-    with {:ok, mask} <- evaluate(array, predicate), do: filter(array, mask)
+    result =
+      Vortex.Telemetry.span(:compute, :native, fn ->
+        Native.array_filter_by(array.reference, predicate.ast) |> from_native(:filter)
+      end)
+
+    # In two steps, it is clear which one fails.
+    with {:error, _} <- result,
+         {:ok, mask} <- evaluate(array, predicate),
+         do: filter(array, mask)
   end
 
   def filter(%__MODULE__{} = array, %__MODULE__{} = mask) do
@@ -734,6 +756,68 @@ defmodule Vortex.Array do
       |> explain_order()
     end
   end
+
+  @doc """
+  Whether the rows of a table are in the order that `sort/2` would give them, for the same keys.
+
+  With `strict: true`, no two rows may have equal keys either.
+
+      iex> table = Vortex.Array.from_columns!(at: [1, 1, 2], seq: [7, 8, 1])
+      iex> Vortex.Array.is_sorted(table, [:at, :seq], strict: true)
+      {:ok, true}
+      iex> Vortex.Array.is_sorted(table, :seq)
+      {:ok, false}
+  """
+  @spec is_sorted(t(), sort_key() | [sort_key()], keyword()) ::
+          {:ok, boolean()} | {:error, Error.t()}
+  def is_sorted(%__MODULE__{} = array, keys \\ Vortex.Expr.root(), opts \\ []) do
+    strict = Options.validate!(opts, strict: false)[:strict]
+    if not is_boolean(strict), do: raise(ArgumentError, ":strict must be a boolean")
+    {fields, descending} = sort_fields(nil, keys)
+
+    with {:ok, input} <-
+           array |> evaluate(%Vortex.Expr{ast: {:pack, fields}}) |> Error.during(:is_sorted) do
+      Native.array_in_order(input.reference, descending, strict)
+      |> Error.translate(:is_sorted)
+      |> explain_order()
+    end
+  end
+
+  @doc "Whether rows are in order, or raises a typed error. See `is_sorted/3`."
+  @spec is_sorted!(t(), sort_key() | [sort_key()], keyword()) :: boolean()
+  def is_sorted!(array, keys \\ Vortex.Expr.root(), opts \\ []),
+    do: Error.unwrap!(is_sorted(array, keys, opts))
+
+  @doc """
+  Finds where a value belongs in a column in ascending order, reading only a few of its rows.
+
+  The result is the number of rows before the value, or with `side: :right` of those before or
+  equal to it. So the rows from `a` up to but not including `b` are:
+
+      iex> table = Vortex.Array.from_columns!(at: [10, 20, 20, 30], name: ["a", "b", "c", "d"])
+      iex> at = Vortex.Array.child!(table, "at")
+      iex> {:ok, first} = Vortex.Array.search_sorted(at, 20)
+      iex> {:ok, last} = Vortex.Array.search_sorted(at, 30)
+      iex> Vortex.Array.slice!(table, first, last - first) |> Vortex.Array.to_columns!()
+      %{"at" => [20, 20], "name" => ["b", "c"]}
+
+  Nulls come last, as `sort/2` puts them. The position in a column that is not in order means
+  nothing; `is_sorted/3` checks that.
+  """
+  @spec search_sorted(t(), term(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, Error.t()}
+  def search_sorted(%__MODULE__{} = array, value, opts \\ []) do
+    side = Options.validate!(opts, side: :left)[:side]
+    if side not in [:left, :right], do: raise(ArgumentError, ":side is :left or :right")
+
+    Native.array_search(array.reference, value, side == :right)
+    |> Error.translate(:search_sorted)
+  end
+
+  @doc "Finds where a value belongs or raises a typed error. See `search_sorted/3`."
+  @spec search_sorted!(t(), term(), keyword()) :: non_neg_integer()
+  def search_sorted!(array, value, opts \\ []),
+    do: Error.unwrap!(search_sorted(array, value, opts))
 
   @doc false
   def explain_order({:error, %Error{code: :unsupported_type}} = error),

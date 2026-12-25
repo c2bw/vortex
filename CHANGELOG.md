@@ -13,6 +13,14 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Fixed**: On a busy machine, up to 100 MB of free native memory could stay with the library after its work was done. All of its threads now give theirs back.
 - **Improved**: Long text of which some repeats is written three to ten times faster. If at least half of it repeats, the file can also be several times smaller, while reading a single row can take twice as long.
 
+- **Added**: `Vortex.Array.is_sorted/3` checks whether rows are in the order of some keys, and `Vortex.Array.search_sorted/3` finds where a value belongs in a sorted column.
+- **Added**: `Vortex.Array.from_buffer/3` also builds text and bytes, from the values one after the other and their `:offsets`, as in Arrow.
+- **Improved**: `Vortex.aggregate/2` of a whole file takes counts, minimums and maximums from its footer if it has them exactly, without reading rows.
+- **Improved**: `Vortex.Array.sort/2` returns rows that are in order already as they are, and merges tables that consist of a few sorted parts. Both are several times faster.
+- **Improved**: `Vortex.Array.group_by/3` is two to three times faster by text or several keys, and dividing 64-bit integers by a constant, such as for windows of time, about four times.
+- **Improved**: text columns that a file stores as dictionaries convert to Elixir terms two to three times faster.
+- **Improved**: many calls of less than a millisecond each now also give their free memory back.
+
 ## 0.1.6 (2026-12-25)
 
 - **Improved**: much of the native engine was reworked for speed and memory: reading, converting to and from Elixir terms, `Vortex.take/3`, `Vortex.top/4`, `Vortex.group_by/4`, distinct counts, sorting and writing. Distinct counts, grouping by columns with few values, and `Vortex.top/4` now also use several threads within a single file.

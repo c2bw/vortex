@@ -8,27 +8,31 @@ use arrow_buffer::i256;
 use futures::StreamExt;
 use hashbrown::HashMap;
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
-use vortex::array::arrays::{ChunkedArray, PrimitiveArray};
+use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::{
+    Chunked, ChunkedArray, ConstantArray, PrimitiveArray, Struct, StructArray,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
-    match_each_decimal_value_type, match_each_signed_integer_ptype,
+    match_each_decimal_value_type, match_each_integer_ptype, match_each_signed_integer_ptype,
     match_each_unsigned_integer_ptype,
 };
 use vortex::buffer::Buffer;
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, PType};
+use vortex::error::VortexResult;
 use vortex::mask::Mask;
 use vortex::scalar::DecimalValue;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact, compact_sparse};
+use crate::compact::{compact, compact_slice, compact_sparse};
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
 use crate::hooks::Fault;
 use crate::local::read_error;
 use crate::request::{self, Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, EncodedArray, atoms};
+use crate::{Array, EncodedArray, atoms, convert};
 
 const RADIX_THRESHOLD: usize = 64;
 
@@ -97,9 +101,15 @@ fn sort(
     if keys.len() != array.len() {
         return Err(atoms::internal());
     }
-    let rows = order(keys, descending, array.len(), &mut ctx)?;
+    // Data often is in order already, such as batches that arrive by time.
+    let columns = key_columns(keys, descending, &mut ctx)?;
+    if in_order(&columns, descending, false) {
+        return compact_slice(array, &mut ctx).map_err(read_error);
+    }
+    let rows = order_columns(&columns, descending, array.len())?;
     watch.check()?;
-    pick_rows(array, rows.into_array(), session)
+    let array = unchunked(array, &mut ctx).map_err(read_error)?;
+    pick_rows(&array, rows.into_array(), session)
 }
 
 fn pick_rows(
@@ -526,6 +536,142 @@ fn extract_primary_u32(
     (valid_out, nulls)
 }
 
+/// Pairs of rows that `in_order` compares before it looks at the result.
+const PAIRS: usize = 1024;
+
+/// Whether the rows are in the order that `sort` gives them, and none are equal if `strict`.
+fn in_order(columns: &[Column], descending: &[bool], strict: bool) -> bool {
+    let pairs = columns[0].valid.len().saturating_sub(1);
+    if let ([first, second], [false, false]) = (columns, descending)
+        && let (Some(first), Some(second)) = (plain_i64(first), plain_i64(second))
+    {
+        // Such as a time and a sequence number.
+        return in_order_i64(first, second, strict);
+    }
+    let mut start = 0;
+    // Most data that is not in order shows that early.
+    while start < pairs {
+        let count = PAIRS.min(pairs - start);
+        // Whether the rows of a pair are equal in the columns so far.
+        let mut equal = [true; PAIRS];
+        let equal = &mut equal[..count];
+        let mut wrong = false;
+        for (column, &descending) in columns.iter().zip(descending) {
+            wrong |= compare_pairs(column, descending, start, equal);
+        }
+        if wrong || (strict && equal.contains(&true)) {
+            return false;
+        }
+        start += count;
+    }
+    true
+}
+
+/// Compares two columns at once, without a branch for each row.
+fn in_order_i64(first: &[i64], second: &[i64], strict: bool) -> bool {
+    let pairs = first.len().min(second.len()).saturating_sub(1);
+    (0..pairs).step_by(PAIRS).all(|start| {
+        let end = pairs.min(start + PAIRS);
+        let left = first[start..end].iter().zip(&second[start..end]);
+        let right = first[start + 1..=end].iter().zip(&second[start + 1..=end]);
+        let mut wrong = false;
+        for ((a, b), (c, d)) in left.zip(right) {
+            let later = if strict { b >= d } else { b > d };
+            wrong |= (a > c) | ((a == c) & later);
+        }
+        !wrong
+    })
+}
+
+/// The values of a column of `i64` without nulls.
+fn plain_i64(column: &Column) -> Option<&[i64]> {
+    match &column.cells {
+        Cells::Primitive(values) if values.ptype() == PType::I64 && column.valid.all_true() => {
+            Some(values.as_slice::<i64>())
+        }
+        _ => None,
+    }
+}
+
+/// Compares the rows from `start` with the next ones where the columns before are `equal`.
+/// Returns whether any two are in the wrong order.
+fn compare_pairs(column: &Column, descending: bool, start: usize, equal: &mut [bool]) -> bool {
+    if let Cells::Primitive(values) = &column.cells
+        && values.ptype().is_int()
+        && column.valid.all_true()
+    {
+        return match_each_integer_ptype!(values.ptype(), |T| {
+            let values = &values.as_slice::<T>()[start..=start + equal.len()];
+            let (left, right) = (&values[..equal.len()], &values[1..]);
+            let mut wrong = false;
+            for ((equal, a), b) in equal.iter_mut().zip(left).zip(right) {
+                wrong |= *equal & if descending { a < b } else { a > b };
+                *equal &= a == b;
+            }
+            wrong
+        });
+    }
+    for (index, equal) in equal.iter_mut().enumerate() {
+        if *equal {
+            match cmp_col_rows(column, start + index, start + index + 1, descending) {
+                Ordering::Greater => return true,
+                order => *equal = order == Ordering::Equal,
+            }
+        }
+    }
+    false
+}
+
+/// Whether the rows are in the order of the columns of `keys`.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_in_order(
+    keys: ResourceArc<Array>,
+    descending: Vec<bool>,
+    strict: bool,
+) -> Result<bool, Atom> {
+    caught(|| {
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        let columns = key_columns(keys.0.clone(), &descending, &mut ctx)?;
+        Ok(in_order(&columns, &descending, strict))
+    })
+}
+
+/// How many rows of an array in ascending order come before `value`, and with `after` also those
+/// equal to it. Reads one row for each halving of the array.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_search<'a>(
+    env: Env<'a>,
+    array: ResourceArc<Array>,
+    value: Term<'a>,
+    after: bool,
+) -> Term<'a> {
+    guarded(env, || search(&array.0, value, after))
+}
+
+fn search(array: &ArrayRef, value: Term, after: bool) -> Result<usize, Atom> {
+    let mut budget = convert::MAX_INPUT_BYTES;
+    let value = convert::scalar_input(value, array.dtype(), &mut budget)?;
+    let mut ctx = request::executor()?.session.create_execution_ctx();
+    let value = Column::read(ConstantArray::new(value, 1).into_array(), &mut ctx)?;
+    let (mut low, mut high) = (0, array.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let row = crate::nesting::slice(array, middle..middle + 1).map_err(read_error)?;
+        let row = Column::read(row, &mut ctx)?;
+        let before = match cmp_col_across(&row, 0, &value, 0, false) {
+            Ordering::Less => true,
+            Ordering::Equal => after,
+            Ordering::Greater => false,
+        };
+        if before {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(low)
+}
+
 /// Compares two rows of one column with nulls last in both directions.
 #[inline]
 fn cmp_col_rows(col: &Column, a: usize, b: usize, descending: bool) -> Ordering {
@@ -661,22 +807,33 @@ fn order(
     count: usize,
     ctx: &mut ExecutionCtx,
 ) -> Result<RowIndices, Atom> {
-    let key_arrays = fields(keys, ctx)?;
-    if key_arrays.is_empty() || key_arrays.len() != descending.len() {
+    order_columns(&key_columns(keys, descending, ctx)?, descending, count)
+}
+
+fn key_columns(
+    keys: ArrayRef,
+    descending: &[bool],
+    ctx: &mut ExecutionCtx,
+) -> Result<Vec<Column>, Atom> {
+    let keys = fields(keys, ctx)?;
+    if keys.is_empty() || keys.len() != descending.len() {
         return Err(atoms::internal());
     }
-    let rows = key_arrays[0].len();
+    keys.into_iter().map(|key| Column::read(key, ctx)).collect()
+}
+
+fn order_columns(
+    columns: &[Column],
+    descending: &[bool],
+    count: usize,
+) -> Result<RowIndices, Atom> {
+    let rows = columns[0].valid.len();
     let count = count.min(rows);
     if count == 0 {
         return Ok(RowIndices::U32(Vec::new()));
     }
-    let columns: Vec<Column> = key_arrays
-        .into_iter()
-        .map(|k| Column::read(k, ctx))
-        .collect::<Result<_, _>>()?;
-
     if rows > u32::MAX as usize {
-        return order_u64(&columns, descending, count);
+        return order_u64(columns, descending, count);
     }
 
     // Single-key fast path (in-place MSD radix sort, zero copy, nulls partitioned to tail).
@@ -767,6 +924,9 @@ fn order(
     }
 
     // Full multi-key sort (`count == rows`).
+    if let Some(rows) = merge_runs(columns, descending, &valid_entries) {
+        return Ok(RowIndices::U32(rows));
+    }
     radix_sort_u64_u32(&mut valid_entries);
     let mut out = Vec::with_capacity(rows);
     let mut i = 0;
@@ -787,6 +947,85 @@ fn order(
         tie_break_all(&mut out[valid_end..], &columns[1..], &descending[1..]);
     }
     Ok(RowIndices::U32(out))
+}
+
+/// Sorted runs up to which it is faster to merge them than to sort all rows.
+const MAX_RUNS: usize = 64;
+/// Rows up to which `merge_runs` copies the keys, which is faster but takes more memory.
+const COPIED_KEYS: usize = 1 << 20;
+
+/// Orders rows that consist of a few sorted runs, such as batches that overlap in time, by two
+/// fixed-width keys without nulls. `entries` holds the first key of each row.
+fn merge_runs(columns: &[Column], descending: &[bool], entries: &[(u64, u32)]) -> Option<Vec<u32>> {
+    let ([_, second], [_, flip]) = (columns, descending) else {
+        return None;
+    };
+    if entries.len() < 2 || entries.len() != second.valid.len() {
+        return None;
+    }
+    if !second.cells.is_fixed() || !second.valid.all_true() {
+        return None;
+    }
+    let ends = entries.windows(2).filter(|pair| pair[0].0 > pair[1].0);
+    if ends.take(MAX_RUNS).count() == MAX_RUNS {
+        return None;
+    }
+    // Without nulls, the entry of a row is at its number.
+    let flip = if *flip { u64::MAX } else { 0 };
+    let keys = |row: u32| {
+        let second = second.cells.fixed_at(row as usize) ^ flip;
+        (entries[row as usize].0, second)
+    };
+    let (mut runs, mut last) = (1, (0, 0));
+    for &(_, row) in entries {
+        let key = keys(row);
+        if key < last {
+            runs += 1;
+            if runs > MAX_RUNS {
+                return None;
+            }
+        }
+        last = key;
+    }
+    // The standard sort is stable, finds the runs and merges them.
+    let rows = 0..entries.len() as u32;
+    if entries.len() <= COPIED_KEYS {
+        let mut rows: Vec<_> = rows.map(|row| (keys(row), row)).collect();
+        rows.sort_by_key(|row| row.0);
+        return Some(rows.into_iter().map(|(_, row)| row).collect());
+    }
+    let mut rows: Vec<u32> = rows.collect();
+    rows.sort_by_key(|&row| keys(row));
+    Some(rows)
+}
+
+/// Decodes the chunked columns of a table. To take rows in any order out of many chunks takes
+/// several times longer than out of one.
+fn unchunked(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let array = if array.is::<Chunked>() {
+        array.clone().execute::<Canonical>(ctx)?.into_array()
+    } else {
+        array.clone()
+    };
+    let Some(table) = array.as_opt::<Struct>() else {
+        return Ok(array);
+    };
+    if !table
+        .iter_unmasked_fields()
+        .any(|field| field.is::<Chunked>())
+    {
+        return Ok(array);
+    }
+    let fields = table
+        .iter_unmasked_fields()
+        .map(|field| match field.is::<Chunked>() {
+            true => Ok(field.clone().execute::<Canonical>(ctx)?.into_array()),
+            false => Ok(field.clone()),
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let validity = array.validity()?;
+    let names = table.names().clone();
+    StructArray::try_new(names, fields, array.len(), validity).map(IntoArray::into_array)
 }
 
 /// Fallback for arrays exceeding `u32::MAX` rows.

@@ -66,6 +66,10 @@ defmodule Vortex.Native do
   def array_from_rows(_rows, _schema, _missing_nil), do: :erlang.nif_error(:nif_not_loaded)
   def array_buffer(_arrays, _fill, _limits), do: :erlang.nif_error(:nif_not_loaded)
   def array_from_buffer(_data, _validity, _dtype), do: :erlang.nif_error(:nif_not_loaded)
+
+  def array_from_text(_data, _offsets, _validity, _dtype),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def array_info(_array), do: :erlang.nif_error(:nif_not_loaded)
   def array_at(_array, _index, _budget), do: :erlang.nif_error(:nif_not_loaded)
   def array_values(_array, _limits), do: :erlang.nif_error(:nif_not_loaded)
@@ -139,6 +143,9 @@ defmodule Vortex.Native do
   def array_slice(_array, _offset, _count), do: :erlang.nif_error(:nif_not_loaded)
   def array_take(_array, _indices, _limits), do: :erlang.nif_error(:nif_not_loaded)
   def array_filter(_array, _mask), do: :erlang.nif_error(:nif_not_loaded)
+  def array_filter_by(_array, _predicate), do: :erlang.nif_error(:nif_not_loaded)
+  def array_in_order(_keys, _descending, _strict), do: :erlang.nif_error(:nif_not_loaded)
+  def array_search(_array, _value, _after), do: :erlang.nif_error(:nif_not_loaded)
 
   def scan_top(_plan, _count, _descending, _max_bytes, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)

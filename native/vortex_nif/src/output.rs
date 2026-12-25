@@ -11,12 +11,13 @@ use rustler::sys::{
 use rustler::{Atom, Env, NewBinary, Term};
 use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
+use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex::array::arrays::listview::{ListViewArraySlotsExt, ListViewRebuildMode};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbinview::BinaryView;
-use vortex::array::arrays::{Chunked, PrimitiveArray, VarBinViewArray};
+use vortex::array::arrays::{Chunked, Constant, Dict, PrimitiveArray, VarBinViewArray};
 use vortex::array::buffer::BufferHandle;
 use vortex::array::{
     ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype, match_each_native_ptype,
@@ -28,6 +29,7 @@ use vortex::mask::Mask;
 use vortex::temporal::datetime::AnyTemporal;
 
 use crate::convert::{self, MAX_DEPTH};
+use crate::group::{Cells, Column};
 use crate::local::read_error;
 use crate::{atoms, engine};
 
@@ -203,20 +205,21 @@ fn is_fast_dtype(dtype: &DType) -> bool {
     }
 }
 
-/// Fixed-size ~24 KiB direct-mapped cache mapping a `BinaryView`'s 128-bit identity to its
-/// already-allocated BEAM binary term within one `VarBinViewArray` chunk.
+/// Direct-mapped cache of 24 KiB from a `BinaryView`'s 128-bit identity to its already-allocated
+/// BEAM binary term within one `VarBinViewArray` chunk.
 /// `term == 0` marks an empty slot (a valid `ERL_NIF_TERM` is never 0).
 struct RecentStrings {
-    slots: Vec<(u128, ERL_NIF_TERM)>,
+    /// The two halves of a view, as the alignment of an `u128` would add 8 bytes, and the term.
+    slots: Vec<(u64, u64, ERL_NIF_TERM)>,
 }
 
 impl RecentStrings {
-    const BITS: u32 = 12;
+    const BITS: u32 = 10;
     const LEN: usize = 1 << Self::BITS;
 
     fn new() -> Self {
         Self {
-            slots: vec![(0, 0); Self::LEN],
+            slots: vec![(0, 0, 0); Self::LEN],
         }
     }
 
@@ -228,13 +231,13 @@ impl RecentStrings {
 
     #[inline(always)]
     fn get(&self, key: u128) -> Option<ERL_NIF_TERM> {
-        let (known, term) = self.slots[Self::slot_index(key)];
-        (term != 0 && known == key).then_some(term)
+        let (low, high, term) = self.slots[Self::slot_index(key)];
+        (term != 0 && low == key as u64 && high == (key >> 64) as u64).then_some(term)
     }
 
     #[inline(always)]
     fn insert(&mut self, key: u128, term: ERL_NIF_TERM) {
-        self.slots[Self::slot_index(key)] = (key, term);
+        self.slots[Self::slot_index(key)] = (key as u64, (key >> 64) as u64, term);
     }
 }
 
@@ -513,9 +516,119 @@ pub fn list_term<'a>(
         return Err(atoms::resource_limit());
     }
     let raw = RawAtoms::get();
+    if let Some(list) = repeated_list(env, array, &raw, budget, ctx)? {
+        return Ok(list);
+    }
     let mut tail = Term::list_new_empty(env).as_c_arg();
     prepend_array_to_list(env, array, &raw, budget, 0, ctx, &mut tail)?;
     Ok(unsafe { Term::new(env, tail) })
+}
+
+/// Values of a dictionary, for each of its rows, from which terms are made only once.
+const ROWS_PER_VALUE: usize = 4;
+
+/// Encodes a column of dictionaries and constants with one term for each stored value, which all
+/// of its rows share. Returns `None`, and charges nothing, for any other column.
+fn repeated_list<'a>(
+    env: Env<'a>,
+    array: &ArrayRef,
+    raw: &RawAtoms,
+    budget: &mut usize,
+    ctx: &mut ExecutionCtx,
+) -> Result<Option<Term<'a>>, Atom> {
+    let chunks: Vec<&ArrayRef> = match array.as_opt::<Chunked>() {
+        Some(chunked) => ChunkedArraySlotsExt::chunks(chunked).iter().collect(),
+        None => vec![array],
+    };
+    let text = matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_));
+    let repeated = |chunk: &&ArrayRef| {
+        chunk.is::<Constant>()
+            || chunk
+                .as_opt::<Dict>()
+                .is_some_and(|dict| dict.values().len() <= chunk.len() / ROWS_PER_VALUE)
+    };
+    if !text || !chunks.iter().all(repeated) || u32::try_from(array.len()).is_err() {
+        return Ok(None);
+    }
+    let mut left = *budget;
+    let mut terms: Vec<ERL_NIF_TERM> = Vec::with_capacity(array.len());
+    // Chunks often share their values.
+    let mut known: Option<(ArrayRef, Vec<ERL_NIF_TERM>, Vec<usize>)> = None;
+    for chunk in chunks {
+        charge(&mut left, chunk.len() * TERM_BYTES)?;
+        let (stored, codes) = match chunk.as_opt::<Dict>() {
+            Some(dict) => (dict.values().clone(), Some(dict.codes().clone())),
+            None => (
+                chunk.slice(0..chunk.len().min(1)).map_err(read_error)?,
+                None,
+            ),
+        };
+        if !matches!(&known, Some((last, ..)) if ArrayRef::ptr_eq(last, &stored)) {
+            let column = Column::read(stored.clone(), ctx)?;
+            let Cells::Bytes(strings) = &column.cells else {
+                return Err(atoms::internal());
+            };
+            // A slice keeps the values that none of its rows have.
+            let size: usize = (0..stored.len()).map(|row| strings.get(row).len()).sum();
+            if size > left {
+                return Ok(None);
+            }
+            let (mut values, mut sizes) = (Vec::new(), Vec::new());
+            for row in 0..stored.len() {
+                let bytes = if column.valid.value(row) {
+                    Some(strings.get(row))
+                } else {
+                    None
+                };
+                values.push(bytes.map_or(raw.nil, |bytes| convert::binary(env, bytes).as_c_arg()));
+                sizes.push(bytes.map_or(0, <[u8]>::len));
+            }
+            known = Some((stored, values, sizes));
+        }
+        let Some((_, values, sizes)) = &known else {
+            return Err(atoms::internal());
+        };
+        let Some(codes) = codes else {
+            if let (Some(&value), Some(&size)) = (values.first(), sizes.first()) {
+                charge(&mut left, chunk.len().saturating_mul(size))?;
+                terms.resize(terms.len() + chunk.len(), value);
+            }
+            continue;
+        };
+        let codes = Column::read(codes, ctx)?;
+        let Cells::Primitive(numbers) = &codes.cells else {
+            return Err(atoms::internal());
+        };
+        let mut bytes = 0usize;
+        let before = terms.len();
+        match_each_integer_ptype!(numbers.ptype(), |T| {
+            let numbers = numbers.as_slice::<T>();
+            let all = codes.valid.all_true();
+            for (row, &code) in numbers.iter().enumerate() {
+                if all || codes.valid.value(row) {
+                    // A damaged file may hold any code.
+                    let code = code as usize;
+                    let (Some(&value), Some(&size)) = (values.get(code), sizes.get(code)) else {
+                        return Err(atoms::invalid_format());
+                    };
+                    terms.push(value);
+                    bytes = bytes.saturating_add(size);
+                } else {
+                    terms.push(raw.nil);
+                }
+            }
+        });
+        if terms.len() - before != chunk.len() {
+            return Err(atoms::invalid_format());
+        }
+        charge(&mut left, bytes)?;
+    }
+    *budget = left;
+    // SAFETY: All terms were made in `env`, and there are as many as the length says.
+    Ok(Some(unsafe {
+        let list = enif_make_list_from_array(env.as_c_arg(), terms.as_ptr(), terms.len() as u32);
+        Term::new(env, list)
+    }))
 }
 
 fn prepend_array_to_list(

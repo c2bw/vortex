@@ -882,7 +882,7 @@
     "specs": [
       "from_buffer(binary(), Vortex.DType.t(), keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
     ],
-    "documentation": "Builds a column from a binary of native-endian values, much faster than from a list.\n\nThe dtype is a fixed-width one: an integer, a float, `:bool` (one byte per value, 0 or 1),\n`{:date, unit}`, `{:time, unit}`, `{:timestamp, unit, zone}`, `{:duration, unit}`, or a\n`{:fixed_size_list, dtype, size}` of one of these with its elements in row order. Use\n`from_columns/2` to combine columns into a table.\n\n`:validity` is a binary with one byte per value or list element, where 0 marks a null.\nIt requires a nullable dtype. For lists, the element dtype must be nullable.\n\n    iex> data = <<1.5::float-64-native, 0.0::float-64-native>>\n    iex> {:ok, array} = Vortex.Array.from_buffer(data, {:nullable, :f64}, validity: <<1, 0>>)\n    iex> Vortex.Array.to_list!(array)\n    [1.5, nil]\n",
+    "documentation": "Builds a column from a binary of native-endian values, much faster than from a list.\n\nThe dtype is a fixed-width one: an integer, a float, `:bool` (one byte per value, 0 or 1),\n`{:date, unit}`, `{:time, unit}`, `{:timestamp, unit, zone}`, `{:duration, unit}`, or a\n`{:fixed_size_list, dtype, size}` of one of these with its elements in row order. Use\n`from_columns/2` to combine columns into a table.\n\nText and bytes (`:utf8` and `:binary`) have values of any length. `data` holds them one after\nthe other, and `:offsets` is a binary of native-endian 32-bit integers: where the first value\nbegins, and then where each value ends. This is the layout of Arrow.\n\n`:validity` is a binary with one byte per value or list element, where 0 marks a null.\nIt requires a nullable dtype. For lists, the element dtype must be nullable.\n\n    iex> data = <<1.5::float-64-native, 0.0::float-64-native>>\n    iex> {:ok, array} = Vortex.Array.from_buffer(data, {:nullable, :f64}, validity: <<1, 0>>)\n    iex> Vortex.Array.to_list!(array)\n    [1.5, nil]\n\n    iex> offsets = for offset <- [0, 2, 5], into: <<>>, do: <<offset::32-native>>\n    iex> Vortex.Array.from_buffer!(\"euasia\", :utf8, offsets: offsets) |> Vortex.Array.to_list!()\n    [\"eu\", \"asi\"]\n",
     "signatures": [
       "from_buffer(data, dtype, opts \\\\ [])"
     ]
@@ -1020,6 +1020,30 @@
     ]
   },
   {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "is_sorted",
+    "specs": [
+      "is_sorted(t(), sort_key() | [sort_key()], keyword()) ::\n  {:ok, boolean()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Whether the rows of a table are in the order that `sort/2` would give them, for the same keys.\n\nWith `strict: true`, no two rows may have equal keys either.\n\n    iex> table = Vortex.Array.from_columns!(at: [1, 1, 2], seq: [7, 8, 1])\n    iex> Vortex.Array.is_sorted(table, [:at, :seq], strict: true)\n    {:ok, true}\n    iex> Vortex.Array.is_sorted(table, :seq)\n    {:ok, false}\n",
+    "signatures": [
+      "is_sorted(array, keys \\\\ Vortex.Expr.root(), opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "is_sorted!",
+    "specs": [
+      "is_sorted!(t(), sort_key() | [sort_key()], keyword()) :: boolean()"
+    ],
+    "documentation": "Whether rows are in order, or raises a typed error. See `is_sorted/3`.",
+    "signatures": [
+      "is_sorted!(array, keys \\\\ Vortex.Expr.root(), opts \\\\ [])"
+    ]
+  },
+  {
     "arity": 1,
     "module": "Vortex.Array",
     "name": "length",
@@ -1125,6 +1149,30 @@
     "documentation": "Renames columns or raises a typed error. See `rename/2`.",
     "signatures": [
       "rename!(array, names)"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "search_sorted",
+    "specs": [
+      "search_sorted(t(), term(), keyword()) :: {:ok, non_neg_integer()} | {:error, Vortex.Error.t()}"
+    ],
+    "documentation": "Finds where a value belongs in a column in ascending order, reading only a few of its rows.\n\nThe result is the number of rows before the value, or with `side: :right` of those before or\nequal to it. So the rows from `a` up to but not including `b` are:\n\n    iex> table = Vortex.Array.from_columns!(at: [10, 20, 20, 30], name: [\"a\", \"b\", \"c\", \"d\"])\n    iex> at = Vortex.Array.child!(table, \"at\")\n    iex> {:ok, first} = Vortex.Array.search_sorted(at, 20)\n    iex> {:ok, last} = Vortex.Array.search_sorted(at, 30)\n    iex> Vortex.Array.slice!(table, first, last - first) |> Vortex.Array.to_columns!()\n    %{\"at\" => [20, 20], \"name\" => [\"b\", \"c\"]}\n\nNulls come last, as `sort/2` puts them. The position in a column that is not in order means\nnothing; `is_sorted/3` checks that.\n",
+    "signatures": [
+      "search_sorted(array, value, opts \\\\ [])"
+    ]
+  },
+  {
+    "arity": 3,
+    "module": "Vortex.Array",
+    "name": "search_sorted!",
+    "specs": [
+      "search_sorted!(t(), term(), keyword()) :: non_neg_integer()"
+    ],
+    "documentation": "Finds where a value belongs or raises a typed error. See `search_sorted/3`.",
+    "signatures": [
+      "search_sorted!(array, value, opts \\\\ [])"
     ]
   },
   {
