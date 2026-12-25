@@ -4,11 +4,13 @@ use arrow_buffer::i256;
 use rustler::sys::{
     ERL_NIF_TERM, ErlNifBinary, ErlNifEnv, enif_get_double, enif_get_int64, enif_get_list_cell,
     enif_get_list_length, enif_get_map_size, enif_get_map_value, enif_get_uint64,
-    enif_inspect_binary, enif_is_atom, enif_is_map, enif_is_number,
+    enif_inspect_binary, enif_is_atom, enif_is_empty_list, enif_is_list, enif_is_map,
+    enif_is_number,
 };
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
 use vortex::array::arrays::{
-    BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray, StructArray,
+    BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray,
+    StructArray,
 };
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
 use vortex::array::validity::Validity;
@@ -32,6 +34,8 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 10_000;
 const MAX_INPUT_ROWS: usize = 1_000_000;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const LIST_CHUNK_ROWS: usize = 65_536;
+const INITIAL_CHUNK_CAP: usize = 64;
 
 /// Cached raw immediate ERTS atom terms for single-cycle comparisons on hot decode loops.
 #[derive(Clone, Copy)]
@@ -935,6 +939,17 @@ fn decode_decimal_cold<D: NativeDecimalType>(
 // Column list input (`vector_input`)
 // ============================================================================
 
+#[inline]
+fn finish_chunks(mut chunks: Vec<ArrayRef>, dtype: &DType) -> Result<ArrayRef, (Atom, usize)> {
+    if chunks.len() == 1 {
+        Ok(chunks.pop().unwrap())
+    } else {
+        ChunkedArray::try_new(chunks, dtype.clone())
+            .map(IntoArray::into_array)
+            .map_err(|_| (atoms::schema_mismatch(), 0))
+    }
+}
+
 pub fn vector_input(
     values: Term,
     dtype: &DType,
@@ -942,277 +957,112 @@ pub fn vector_input(
 ) -> Result<ArrayRef, (Atom, usize)> {
     let env = values.get_env();
     let raw_env = env.as_c_arg();
-    let mut raw_len: u32 = 0;
-    if unsafe { enif_get_list_length(raw_env, values.as_c_arg(), &mut raw_len) } == 0 {
+    let list = values.as_c_arg();
+
+    if unsafe { enif_is_list(raw_env, list) } == 0 {
         return Err((atoms::schema_mismatch(), 0));
     }
-    let len = raw_len as usize;
-    let row_cost = len
-        .checked_mul(16)
-        .ok_or_else(|| (atoms::resource_limit(), 0))?;
-    if len > MAX_INPUT_ROWS || row_cost > *budget {
-        return Err((atoms::resource_limit(), 0));
-    }
-    column_input(env, values.as_c_arg(), len, row_cost, dtype, budget)
-}
 
-/// Decodes a primitive list directly into a pre-allocated `BufferMut<T>` spare capacity with
-/// lazy validity (zero `BitBufferMut` allocation for `NonNullable` or all-valid `Nullable`).
-fn decode_primitive_list<T: NativePType>(
-    raw_env: *mut ErlNifEnv,
-    mut list: ERL_NIF_TERM,
-    len: usize,
-    nullability: Nullability,
-    mut decode_elem: impl FnMut(ERL_NIF_TERM) -> Result<Option<T>, Atom>,
-) -> Result<ArrayRef, (Atom, usize)> {
-    let mut data = BufferMut::<T>::with_capacity(len);
-    let out = &mut data.spare_capacity_mut()[..len];
-    let mut head: ERL_NIF_TERM = 0;
-
-    if !nullability.is_nullable() {
-        for (index, slot) in out.iter_mut().enumerate() {
-            let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-            debug_assert_ne!(ok, 0);
-            match decode_elem(head) {
-                Ok(Some(val)) => {
-                    slot.write(val);
-                }
-                Ok(None) => return Err((atoms::schema_mismatch(), index)),
-                Err(code) => return Err((code, index)),
-            }
-        }
-        // SAFETY: every slot in `0..len` was initialized above.
-        unsafe { data.set_len(len) };
-        return Ok(PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array());
-    }
-
-    let mut valid = LazyValidity::new(true, len);
-    for (index, slot) in out.iter_mut().enumerate() {
-        let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-        debug_assert_ne!(ok, 0);
-        match decode_elem(head) {
-            Ok(Some(val)) => {
-                slot.write(val);
-                valid.push_valid();
-            }
-            Ok(None) => {
-                slot.write(T::default());
-                valid.push_null(index).map_err(|code| (code, index))?;
-            }
-            Err(code) => return Err((code, index)),
-        }
-    }
-    // SAFETY: every slot in `0..len` was initialized above.
-    unsafe { data.set_len(len) };
-    Ok(PrimitiveArray::new(data.freeze(), valid.finish()).into_array())
-}
-
-fn primitive_input(
-    env: Env<'_>,
-    list: ERL_NIF_TERM,
-    len: usize,
-    ptype: PType,
-    nullability: Nullability,
-    raw_atoms: &RawAtoms,
-    temporal: Option<&TemporalMetadata>,
-) -> Result<ArrayRef, (Atom, usize)> {
-    let raw_env = env.as_c_arg();
-    match ptype {
-        PType::I8 => decode_primitive_list::<i8>(raw_env, list, len, nullability, |h| {
-            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::I16 => decode_primitive_list::<i16>(raw_env, list, len, nullability, |h| {
-            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::I32 => decode_primitive_list::<i32>(raw_env, list, len, nullability, |h| {
-            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::I64 => decode_primitive_list::<i64>(raw_env, list, len, nullability, |h| {
-            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::U8 => decode_primitive_list::<u8>(raw_env, list, len, nullability, |h| {
-            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::U16 => decode_primitive_list::<u16>(raw_env, list, len, nullability, |h| {
-            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::U32 => decode_primitive_list::<u32>(raw_env, list, len, nullability, |h| {
-            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::U64 => decode_primitive_list::<u64>(raw_env, list, len, nullability, |h| {
-            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
-        }),
-        PType::F16 => decode_primitive_list::<f16>(raw_env, list, len, nullability, |h| {
-            decode_float_raw(raw_env, h, raw_atoms)
-        }),
-        PType::F32 => decode_primitive_list::<f32>(raw_env, list, len, nullability, |h| {
-            decode_float_raw(raw_env, h, raw_atoms)
-        }),
-        PType::F64 => decode_primitive_list::<f64>(raw_env, list, len, nullability, |h| {
-            decode_float_raw(raw_env, h, raw_atoms)
-        }),
-    }
-}
-
-/// Decodes flat columns straight into their buffers, and other columns value by value.
-fn column_input(
-    env: Env<'_>,
-    mut list: ERL_NIF_TERM,
-    len: usize,
-    row_cost: usize,
-    dtype: &DType,
-    budget: &mut usize,
-) -> Result<ArrayRef, (Atom, usize)> {
-    let raw_env = env.as_c_arg();
     let raw_atoms = RawAtoms::get();
     let nullability = dtype.nullability();
 
     match dtype {
         DType::Primitive(ptype, _) => {
-            *budget -= row_cost;
-            primitive_input(env, list, len, *ptype, nullability, &raw_atoms, None)
+            let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
+            let (chunks, total_rows) = primitive_input_chunked(
+                env,
+                list,
+                *ptype,
+                nullability,
+                max_rows_allowed,
+                &raw_atoms,
+                None,
+            )?;
+            *budget -= total_rows * 16;
+            finish_chunks(chunks, dtype)
         }
         DType::Bool(_) => {
-            *budget -= row_cost;
-            let mut data = BitBufferMut::with_capacity(len);
-            let mut valid = LazyValidity::new(nullability.is_nullable(), len);
-            let mut head: ERL_NIF_TERM = 0;
-            for index in 0..len {
-                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-                debug_assert_ne!(ok, 0);
-                match decode_bool_raw(head, &raw_atoms) {
-                    Ok(Some(val)) => {
-                        data.append(val);
-                        valid.push_valid();
-                    }
-                    Ok(None) => {
-                        valid.push_null(index).map_err(|code| (code, index))?;
-                        data.append_false();
-                    }
-                    Err(code) => return Err((code, index)),
-                }
-            }
-            Ok(BoolArray::new(data.freeze(), valid.finish()).into_array())
+            let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
+            let (chunks, total_rows) =
+                decode_bool_chunked(raw_env, list, nullability, max_rows_allowed, &raw_atoms)?;
+            *budget -= total_rows * 16;
+            finish_chunks(chunks, dtype)
         }
         DType::Decimal(decimal, _) => {
-            *budget -= row_cost;
-            let scale = decimal.scale();
-            let precision = usize::from(decimal.precision());
-            match_each_decimal_value_type!(decimal.canonical_values_type(), |D| {
-                let min_bound = D::MIN_BY_PRECISION[precision];
-                let max_bound = D::MAX_BY_PRECISION[precision];
-                let mut data = BufferMut::<D>::with_capacity(len);
-                let out = &mut data.spare_capacity_mut()[..len];
-                let mut valid = LazyValidity::new(nullability.is_nullable(), len);
-                let mut head: ERL_NIF_TERM = 0;
-                for (index, slot) in out.iter_mut().enumerate() {
-                    let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-                    debug_assert_ne!(ok, 0);
-                    match decode_decimal_raw::<D>(
-                        env, raw_env, head, &raw_atoms, scale, min_bound, max_bound,
-                    ) {
-                        Ok(Some(val)) => {
-                            slot.write(val);
-                            valid.push_valid();
-                        }
-                        Ok(None) => {
-                            slot.write(D::default());
-                            valid.push_null(index).map_err(|code| (code, index))?;
-                        }
-                        Err(code) => return Err((code, index)),
-                    }
-                }
-                // SAFETY: every slot in `0..len` was initialized above.
-                unsafe { data.set_len(len) };
-                // SAFETY: `D` is `decimal.canonical_values_type()`, all valid values were checked
-                // against `min_bound..=max_bound`, and `valid` matches `len`.
-                Ok(unsafe {
-                    DecimalArray::new_unchecked::<D>(data.freeze(), *decimal, valid.finish())
-                }
-                .into_array())
-            })
+            let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
+            let (chunks, total_rows) =
+                match_each_decimal_value_type!(decimal.canonical_values_type(), |D| {
+                    decode_decimal_chunked::<D>(
+                        env,
+                        raw_env,
+                        list,
+                        *decimal,
+                        nullability,
+                        max_rows_allowed,
+                        &raw_atoms,
+                    )?
+                });
+            *budget -= total_rows * 16;
+            finish_chunks(chunks, dtype)
         }
         DType::Extension(ext)
             if ext.metadata_opt::<AnyTemporal>().is_some()
                 && matches!(ext.storage_dtype(), DType::Primitive(..)) =>
         {
-            *budget -= row_cost;
+            let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
             let metadata = ext.metadata_opt::<AnyTemporal>();
             let ptype = ext.storage_dtype().as_ptype();
-            let storage = primitive_input(
+            let (storage_chunks, total_rows) = primitive_input_chunked(
                 env,
                 list,
-                len,
                 ptype,
                 nullability,
+                max_rows_allowed,
                 &raw_atoms,
                 metadata.as_ref(),
             )?;
-            ExtensionArray::try_new(ext.clone(), storage)
-                .map(IntoArray::into_array)
-                .map_err(|_| (atoms::schema_mismatch(), 0))
+            *budget -= total_rows * 16;
+            let chunks = storage_chunks
+                .into_iter()
+                .map(|storage| {
+                    ExtensionArray::try_new(ext.clone(), storage)
+                        .map(IntoArray::into_array)
+                        .map_err(|_| (atoms::schema_mismatch(), 0))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            finish_chunks(chunks, dtype)
         }
         DType::Extension(ext) if is_uuid(ext) => {
-            *budget -= row_cost;
-            let mut data = BufferMut::<u8>::with_capacity(len * UUID_BYTES);
-            let mut valid = LazyValidity::new(nullability.is_nullable(), len);
-            let mut head: ERL_NIF_TERM = 0;
-            for index in 0..len {
-                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-                debug_assert_ne!(ok, 0);
-                match decode_uuid_raw(raw_env, head, &raw_atoms) {
-                    Ok(Some(uuid)) => {
-                        data.extend_from_slice(&uuid);
-                        valid.push_valid();
-                    }
-                    Ok(None) => {
-                        valid.push_null(index).map_err(|code| (code, index))?;
-                        data.extend_from_slice(&[0u8; UUID_BYTES]);
-                    }
-                    Err(code) => return Err((code, index)),
-                }
-            }
-            let bytes = PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array();
-            FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, valid.finish(), len)
-                .and_then(|storage| ExtensionArray::try_new(ext.clone(), storage.into_array()))
-                .map(IntoArray::into_array)
-                .map_err(|_| (atoms::schema_mismatch(), 0))
+            let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
+            let (chunks, total_rows) = decode_uuid_chunked(
+                raw_env,
+                list,
+                ext,
+                nullability,
+                max_rows_allowed,
+                &raw_atoms,
+            )?;
+            *budget -= total_rows * 16;
+            finish_chunks(chunks, dtype)
         }
         DType::Utf8(_) | DType::Binary(_) => {
-            *budget -= row_cost;
-            let text = matches!(dtype, DType::Utf8(_));
-            let nullable = nullability.is_nullable();
-            let mut builder = VarBinViewBuilder::with_capacity_in(
-                dtype.clone(),
-                len,
-                BufferAllocatorRef::statically_allocated().clone(),
-            );
-            let mut payload = 0usize;
-            let mut head: ERL_NIF_TERM = 0;
-            for index in 0..len {
-                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
-                debug_assert_ne!(ok, 0);
-                decode_varbin_raw(
-                    env,
-                    raw_env,
-                    head,
-                    &raw_atoms,
-                    text,
-                    nullable,
-                    &mut payload,
-                    &mut builder,
-                )
-                .map_err(|code| (code, index))?;
-            }
-            // The rows were charged above.
-            *budget = budget
-                .checked_sub(payload)
-                .ok_or_else(|| (atoms::resource_limit(), 0))?;
-            Ok(builder.finish_into_varbinview().into_array())
+            decode_varbin_chunked(env, raw_env, list, dtype, &raw_atoms, budget)
         }
         _ => {
+            let mut raw_len: u32 = 0;
+            if unsafe { enif_get_list_length(raw_env, list, &mut raw_len) } == 0 {
+                return Err((atoms::schema_mismatch(), 0));
+            }
+            let len = raw_len as usize;
+            let row_cost = len
+                .checked_mul(16)
+                .ok_or_else(|| (atoms::resource_limit(), 0))?;
+            if len > MAX_INPUT_ROWS || row_cost > *budget {
+                return Err((atoms::resource_limit(), 0));
+            }
             let mut builder =
                 builder_with_capacity_in(dtype, len, &BufferAllocatorRef::statically_allocated());
+            let mut list = list;
             let mut head: ERL_NIF_TERM = 0;
             for index in 0..len {
                 let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
@@ -1226,6 +1076,634 @@ fn column_input(
             Ok(builder.finish())
         }
     }
+}
+
+/// Decodes a primitive list in a single pass over the BEAM cons cells into chunks of up to
+/// `LIST_CHUNK_ROWS` rows, avoiding `enif_get_list_length` and keeping buffers L2-resident.
+fn decode_primitive_chunked<T: NativePType>(
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    nullability: Nullability,
+    max_rows_allowed: usize,
+    mut decode_elem: impl FnMut(ERL_NIF_TERM) -> Result<Option<T>, Atom>,
+) -> Result<(Vec<ArrayRef>, usize), (Atom, usize)> {
+    let nullable = nullability.is_nullable();
+    if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+        let valid = if nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        return Ok((
+            vec![
+                PrimitiveArray::new(BufferMut::<T>::with_capacity(0).freeze(), valid).into_array(),
+            ],
+            0,
+        ));
+    }
+
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut head: ERL_NIF_TERM = 0;
+
+    loop {
+        if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+            break;
+        }
+        if unsafe { enif_is_list(raw_env, list) } == 0 {
+            return Err((atoms::schema_mismatch(), total_rows));
+        }
+        let remaining = max_rows_allowed - total_rows;
+        if remaining == 0 {
+            return Err((atoms::resource_limit(), 0));
+        }
+
+        let chunk_cap = remaining.min(LIST_CHUNK_ROWS);
+        let chunk_base = total_rows;
+
+        let chunk = if chunks.is_empty() {
+            let init_cap = INITIAL_CHUNK_CAP.min(chunk_cap);
+            let mut data = BufferMut::<T>::with_capacity(init_cap);
+            let mut chunk_len = 0usize;
+            if !nullable {
+                while chunk_len < chunk_cap {
+                    if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                        if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                            return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                        }
+                        break;
+                    }
+                    match decode_elem(head) {
+                        Ok(Some(val)) => data.push(val),
+                        Ok(None) => return Err((atoms::schema_mismatch(), chunk_base + chunk_len)),
+                        Err(code) => return Err((code, chunk_base + chunk_len)),
+                    }
+                    chunk_len += 1;
+                }
+                if (data.capacity() - chunk_len) * std::mem::size_of::<T>() >= 4096 {
+                    data.shrink_to_fit();
+                }
+                total_rows += chunk_len;
+                PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array()
+            } else {
+                let mut valid = LazyValidity::new(true, init_cap);
+                while chunk_len < chunk_cap {
+                    if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                        if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                            return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                        }
+                        break;
+                    }
+                    match decode_elem(head) {
+                        Ok(Some(val)) => {
+                            data.push(val);
+                            valid.push_valid();
+                        }
+                        Ok(None) => {
+                            data.push(T::default());
+                            valid
+                                .push_null(chunk_len)
+                                .map_err(|code| (code, chunk_base + chunk_len))?;
+                        }
+                        Err(code) => return Err((code, chunk_base + chunk_len)),
+                    }
+                    chunk_len += 1;
+                }
+                if (data.capacity() - chunk_len) * std::mem::size_of::<T>() >= 4096 {
+                    data.shrink_to_fit();
+                }
+                total_rows += chunk_len;
+                PrimitiveArray::new(data.freeze(), valid.finish()).into_array()
+            }
+        } else {
+            let mut data = BufferMut::<T>::with_capacity(chunk_cap);
+            let mut chunk_len = 0usize;
+            if !nullable {
+                let out = &mut data.spare_capacity_mut()[..chunk_cap];
+                for slot in out.iter_mut() {
+                    if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                        if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                            return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                        }
+                        break;
+                    }
+                    match decode_elem(head) {
+                        Ok(Some(val)) => {
+                            slot.write(val);
+                        }
+                        Ok(None) => return Err((atoms::schema_mismatch(), chunk_base + chunk_len)),
+                        Err(code) => return Err((code, chunk_base + chunk_len)),
+                    }
+                    chunk_len += 1;
+                }
+                // SAFETY: every slot in `0..chunk_len` was initialized above.
+                unsafe { data.set_len(chunk_len) };
+                if chunk_len < chunk_cap {
+                    data.shrink_to_fit();
+                }
+                total_rows += chunk_len;
+                PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array()
+            } else {
+                let mut valid = LazyValidity::new(true, chunk_cap);
+                let out = &mut data.spare_capacity_mut()[..chunk_cap];
+                for slot in out.iter_mut() {
+                    if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                        if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                            return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                        }
+                        break;
+                    }
+                    match decode_elem(head) {
+                        Ok(Some(val)) => {
+                            slot.write(val);
+                            valid.push_valid();
+                        }
+                        Ok(None) => {
+                            slot.write(T::default());
+                            valid
+                                .push_null(chunk_len)
+                                .map_err(|code| (code, chunk_base + chunk_len))?;
+                        }
+                        Err(code) => return Err((code, chunk_base + chunk_len)),
+                    }
+                    chunk_len += 1;
+                }
+                // SAFETY: every slot in `0..chunk_len` was initialized above.
+                unsafe { data.set_len(chunk_len) };
+                if chunk_len < chunk_cap {
+                    data.shrink_to_fit();
+                }
+                total_rows += chunk_len;
+                PrimitiveArray::new(data.freeze(), valid.finish()).into_array()
+            }
+        };
+
+        chunks.push(chunk);
+    }
+
+    Ok((chunks, total_rows))
+}
+
+fn primitive_input_chunked(
+    env: Env<'_>,
+    list: ERL_NIF_TERM,
+    ptype: PType,
+    nullability: Nullability,
+    max_rows_allowed: usize,
+    raw_atoms: &RawAtoms,
+    temporal: Option<&TemporalMetadata>,
+) -> Result<(Vec<ArrayRef>, usize), (Atom, usize)> {
+    let raw_env = env.as_c_arg();
+    match ptype {
+        PType::I8 => {
+            decode_primitive_chunked::<i8>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::I16 => {
+            decode_primitive_chunked::<i16>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::I32 => {
+            decode_primitive_chunked::<i32>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::I64 => {
+            decode_primitive_chunked::<i64>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::U8 => {
+            decode_primitive_chunked::<u8>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::U16 => {
+            decode_primitive_chunked::<u16>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::U32 => {
+            decode_primitive_chunked::<u32>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::U64 => {
+            decode_primitive_chunked::<u64>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+            })
+        }
+        PType::F16 => {
+            decode_primitive_chunked::<f16>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_float_raw(raw_env, h, raw_atoms)
+            })
+        }
+        PType::F32 => {
+            decode_primitive_chunked::<f32>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_float_raw(raw_env, h, raw_atoms)
+            })
+        }
+        PType::F64 => {
+            decode_primitive_chunked::<f64>(raw_env, list, nullability, max_rows_allowed, |h| {
+                decode_float_raw(raw_env, h, raw_atoms)
+            })
+        }
+    }
+}
+
+fn decode_bool_chunked(
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    nullability: Nullability,
+    max_rows_allowed: usize,
+    raw_atoms: &RawAtoms,
+) -> Result<(Vec<ArrayRef>, usize), (Atom, usize)> {
+    let nullable = nullability.is_nullable();
+    if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+        let valid = if nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        return Ok((
+            vec![BoolArray::new(BitBufferMut::with_capacity(0).freeze(), valid).into_array()],
+            0,
+        ));
+    }
+
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut head: ERL_NIF_TERM = 0;
+
+    loop {
+        if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+            break;
+        }
+        if unsafe { enif_is_list(raw_env, list) } == 0 {
+            return Err((atoms::schema_mismatch(), total_rows));
+        }
+        let remaining = max_rows_allowed - total_rows;
+        if remaining == 0 {
+            return Err((atoms::resource_limit(), 0));
+        }
+
+        let chunk_cap = remaining.min(LIST_CHUNK_ROWS);
+        let init_cap = if chunks.is_empty() {
+            INITIAL_CHUNK_CAP.min(chunk_cap)
+        } else {
+            1024.min(chunk_cap)
+        };
+        let chunk_base = total_rows;
+        let mut data = BitBufferMut::with_capacity(init_cap);
+        let mut valid = LazyValidity::new(nullable, init_cap);
+        let mut chunk_len = 0usize;
+
+        while chunk_len < chunk_cap {
+            if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                    return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                }
+                break;
+            }
+            match decode_bool_raw(head, raw_atoms) {
+                Ok(Some(val)) => {
+                    data.append(val);
+                    valid.push_valid();
+                }
+                Ok(None) => {
+                    valid
+                        .push_null(chunk_len)
+                        .map_err(|code| (code, chunk_base + chunk_len))?;
+                    data.append_false();
+                }
+                Err(code) => return Err((code, chunk_base + chunk_len)),
+            }
+            chunk_len += 1;
+        }
+
+        total_rows += chunk_len;
+        chunks.push(BoolArray::new(data.freeze(), valid.finish()).into_array());
+    }
+
+    Ok((chunks, total_rows))
+}
+
+fn decode_decimal_chunked<D: NativeDecimalType>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    decimal: DecimalDType,
+    nullability: Nullability,
+    max_rows_allowed: usize,
+    raw_atoms: &RawAtoms,
+) -> Result<(Vec<ArrayRef>, usize), (Atom, usize)> {
+    let nullable = nullability.is_nullable();
+    if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+        let valid = if nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        // SAFETY: `D` is `decimal.canonical_values_type()` and the empty buffer matches `valid`.
+        let empty = unsafe {
+            DecimalArray::new_unchecked::<D>(
+                BufferMut::<D>::with_capacity(0).freeze(),
+                decimal,
+                valid,
+            )
+        }
+        .into_array();
+        return Ok((vec![empty], 0));
+    }
+
+    let scale = decimal.scale();
+    let precision = usize::from(decimal.precision());
+    let min_bound = D::MIN_BY_PRECISION[precision];
+    let max_bound = D::MAX_BY_PRECISION[precision];
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut head: ERL_NIF_TERM = 0;
+
+    loop {
+        if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+            break;
+        }
+        if unsafe { enif_is_list(raw_env, list) } == 0 {
+            return Err((atoms::schema_mismatch(), total_rows));
+        }
+        let remaining = max_rows_allowed - total_rows;
+        if remaining == 0 {
+            return Err((atoms::resource_limit(), 0));
+        }
+
+        let chunk_cap = remaining.min(LIST_CHUNK_ROWS);
+        let chunk_base = total_rows;
+
+        let chunk = if chunks.is_empty() {
+            let init_cap = INITIAL_CHUNK_CAP.min(chunk_cap);
+            let mut data = BufferMut::<D>::with_capacity(init_cap);
+            let mut valid = LazyValidity::new(nullable, init_cap);
+            let mut chunk_len = 0usize;
+            while chunk_len < chunk_cap {
+                if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                    if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                        return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                    }
+                    break;
+                }
+                match decode_decimal_raw::<D>(
+                    env, raw_env, head, raw_atoms, scale, min_bound, max_bound,
+                ) {
+                    Ok(Some(val)) => {
+                        data.push(val);
+                        valid.push_valid();
+                    }
+                    Ok(None) => {
+                        data.push(D::default());
+                        valid
+                            .push_null(chunk_len)
+                            .map_err(|code| (code, chunk_base + chunk_len))?;
+                    }
+                    Err(code) => return Err((code, chunk_base + chunk_len)),
+                }
+                chunk_len += 1;
+            }
+            if (data.capacity() - chunk_len) * std::mem::size_of::<D>() >= 4096 {
+                data.shrink_to_fit();
+            }
+            total_rows += chunk_len;
+            // SAFETY: `D` is `decimal.canonical_values_type()`, all valid values were checked
+            // against `min_bound..=max_bound`, and `valid` matches `chunk_len`.
+            unsafe { DecimalArray::new_unchecked::<D>(data.freeze(), decimal, valid.finish()) }
+                .into_array()
+        } else {
+            let mut data = BufferMut::<D>::with_capacity(chunk_cap);
+            let mut valid = LazyValidity::new(nullable, chunk_cap);
+            let mut chunk_len = 0usize;
+            let out = &mut data.spare_capacity_mut()[..chunk_cap];
+            for slot in out.iter_mut() {
+                if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                    if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                        return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                    }
+                    break;
+                }
+                match decode_decimal_raw::<D>(
+                    env, raw_env, head, raw_atoms, scale, min_bound, max_bound,
+                ) {
+                    Ok(Some(val)) => {
+                        slot.write(val);
+                        valid.push_valid();
+                    }
+                    Ok(None) => {
+                        slot.write(D::default());
+                        valid
+                            .push_null(chunk_len)
+                            .map_err(|code| (code, chunk_base + chunk_len))?;
+                    }
+                    Err(code) => return Err((code, chunk_base + chunk_len)),
+                }
+                chunk_len += 1;
+            }
+            // SAFETY: every slot in `0..chunk_len` was initialized above.
+            unsafe { data.set_len(chunk_len) };
+            if chunk_len < chunk_cap {
+                data.shrink_to_fit();
+            }
+            total_rows += chunk_len;
+            // SAFETY: `D` is `decimal.canonical_values_type()`, all valid values were checked
+            // against `min_bound..=max_bound`, and `valid` matches `chunk_len`.
+            unsafe { DecimalArray::new_unchecked::<D>(data.freeze(), decimal, valid.finish()) }
+                .into_array()
+        };
+
+        chunks.push(chunk);
+    }
+
+    Ok((chunks, total_rows))
+}
+
+fn decode_uuid_chunked(
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    ext: &ExtDTypeRef,
+    nullability: Nullability,
+    max_rows_allowed: usize,
+    raw_atoms: &RawAtoms,
+) -> Result<(Vec<ArrayRef>, usize), (Atom, usize)> {
+    let nullable = nullability.is_nullable();
+    if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+        let valid = if nullable {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        let bytes = PrimitiveArray::new(
+            BufferMut::<u8>::with_capacity(0).freeze(),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let empty = FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, valid, 0)
+            .and_then(|storage| ExtensionArray::try_new(ext.clone(), storage.into_array()))
+            .map(IntoArray::into_array)
+            .map_err(|_| (atoms::schema_mismatch(), 0))?;
+        return Ok((vec![empty], 0));
+    }
+
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut head: ERL_NIF_TERM = 0;
+
+    loop {
+        if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+            break;
+        }
+        if unsafe { enif_is_list(raw_env, list) } == 0 {
+            return Err((atoms::schema_mismatch(), total_rows));
+        }
+        let remaining = max_rows_allowed - total_rows;
+        if remaining == 0 {
+            return Err((atoms::resource_limit(), 0));
+        }
+
+        let chunk_cap = remaining.min(LIST_CHUNK_ROWS);
+        let init_cap = if chunks.is_empty() {
+            INITIAL_CHUNK_CAP.min(chunk_cap)
+        } else {
+            chunk_cap
+        };
+        let chunk_base = total_rows;
+        let mut data = BufferMut::<u8>::with_capacity(init_cap * UUID_BYTES);
+        let mut valid = LazyValidity::new(nullable, init_cap);
+        let mut chunk_len = 0usize;
+
+        while chunk_len < chunk_cap {
+            if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                    return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                }
+                break;
+            }
+            match decode_uuid_raw(raw_env, head, raw_atoms) {
+                Ok(Some(uuid)) => {
+                    data.extend_from_slice(&uuid);
+                    valid.push_valid();
+                }
+                Ok(None) => {
+                    valid
+                        .push_null(chunk_len)
+                        .map_err(|code| (code, chunk_base + chunk_len))?;
+                    data.extend_from_slice(&[0u8; UUID_BYTES]);
+                }
+                Err(code) => return Err((code, chunk_base + chunk_len)),
+            }
+            chunk_len += 1;
+        }
+
+        if data.capacity() - chunk_len * UUID_BYTES >= 4096 {
+            data.shrink_to_fit();
+        }
+        total_rows += chunk_len;
+        let bytes = PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array();
+        let chunk =
+            FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, valid.finish(), chunk_len)
+                .and_then(|storage| ExtensionArray::try_new(ext.clone(), storage.into_array()))
+                .map(IntoArray::into_array)
+                .map_err(|_| (atoms::schema_mismatch(), 0))?;
+        chunks.push(chunk);
+    }
+
+    Ok((chunks, total_rows))
+}
+
+fn decode_varbin_chunked(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    dtype: &DType,
+    raw_atoms: &RawAtoms,
+    budget: &mut usize,
+) -> Result<ArrayRef, (Atom, usize)> {
+    if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            dtype.clone(),
+            0,
+            BufferAllocatorRef::statically_allocated().clone(),
+        );
+        return Ok(builder.finish_into_varbinview().into_array());
+    }
+
+    let text = matches!(dtype, DType::Utf8(_));
+    let nullable = dtype.is_nullable();
+    let max_rows_allowed = (*budget / 16).min(MAX_INPUT_ROWS);
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut payload = 0usize;
+    let mut head: ERL_NIF_TERM = 0;
+
+    loop {
+        if unsafe { enif_is_empty_list(raw_env, list) } != 0 {
+            break;
+        }
+        if unsafe { enif_is_list(raw_env, list) } == 0 {
+            return Err((atoms::schema_mismatch(), total_rows));
+        }
+        let remaining = max_rows_allowed - total_rows;
+        if remaining == 0 {
+            return Err((atoms::resource_limit(), 0));
+        }
+
+        let chunk_cap = remaining.min(LIST_CHUNK_ROWS);
+        let init_cap = if chunks.is_empty() {
+            INITIAL_CHUNK_CAP.min(chunk_cap)
+        } else {
+            1024.min(chunk_cap)
+        };
+        let chunk_base = total_rows;
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            dtype.clone(),
+            init_cap,
+            BufferAllocatorRef::statically_allocated().clone(),
+        );
+        let mut chunk_len = 0usize;
+
+        while chunk_len < chunk_cap {
+            if unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } == 0 {
+                if unsafe { enif_is_empty_list(raw_env, list) } == 0 {
+                    return Err((atoms::schema_mismatch(), chunk_base + chunk_len));
+                }
+                break;
+            }
+            decode_varbin_raw(
+                env,
+                raw_env,
+                head,
+                raw_atoms,
+                text,
+                nullable,
+                &mut payload,
+                &mut builder,
+            )
+            .map_err(|code| (code, chunk_base + chunk_len))?;
+            chunk_len += 1;
+        }
+
+        total_rows += chunk_len;
+        if (total_rows * 16).saturating_add(payload) > *budget {
+            return Err((atoms::resource_limit(), 0));
+        }
+        chunks.push(builder.finish_into_varbinview().into_array());
+    }
+
+    let total_cost = (total_rows * 16)
+        .checked_add(payload)
+        .ok_or_else(|| (atoms::resource_limit(), 0))?;
+    *budget = budget
+        .checked_sub(total_cost)
+        .ok_or_else(|| (atoms::resource_limit(), 0))?;
+    finish_chunks(chunks, dtype)
 }
 
 // ============================================================================

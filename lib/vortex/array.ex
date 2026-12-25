@@ -144,11 +144,14 @@ defmodule Vortex.Array do
     end
   end
 
-  defp decode_columns([{_, _, first} | _] = columns) do
+  defp decode_columns(columns) do
     lists = Enum.count(columns, &is_list(elem(&1, 2)))
-    rows = if is_list(first), do: Kernel.length(first), else: 0
 
-    if lists > 1 and lists * rows * 16 > @call_bytes do
+    if lists > 1 and
+         length_exceeds?(
+           Enum.find_value(columns, &(is_list(elem(&1, 2)) && elem(&1, 2))),
+           Kernel.min(@part_rows, div(@call_bytes, lists * 16))
+         ) do
       decode_each(columns)
     else
       case Native.array_from_columns(columns) do
@@ -160,6 +163,10 @@ defmodule Vortex.Array do
       end
     end
   end
+
+  defp length_exceeds?([_ | rest], n) when n > 0, do: length_exceeds?(rest, n - 1)
+  defp length_exceeds?([_ | _], 0), do: true
+  defp length_exceeds?(_, _), do: false
 
   defp decode_each(columns) do
     Enum.reduce_while(columns, [], fn

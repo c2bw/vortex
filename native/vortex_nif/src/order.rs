@@ -1,6 +1,8 @@
 //! Sorting, and the first rows of a query in an order.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
@@ -806,6 +808,285 @@ fn order_u64(columns: &[Column], descending: &[bool], count: usize) -> Result<Ro
     Ok(RowIndices::U64(indices))
 }
 
+/// Compares row `a` of `lcol` against row `b` of `rcol` with nulls last in both directions.
+#[inline]
+fn cmp_col_across(lcol: &Column, a: usize, rcol: &Column, b: usize, descending: bool) -> Ordering {
+    let va = lcol.valid.value(a);
+    let vb = rcol.valid.value(b);
+    match (va, vb) {
+        (false, false) => Ordering::Equal,
+        (false, true) => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        (true, true) => {
+            let ord = match (&lcol.cells, &rcol.cells) {
+                (Cells::Bool(_) | Cells::Primitive(_), Cells::Bool(_) | Cells::Primitive(_)) => {
+                    lcol.cells.fixed_at(a).cmp(&rcol.cells.fixed_at(b))
+                }
+                (Cells::Decimal(_), Cells::Decimal(_)) => {
+                    lcol.cells.wide_at(a).cmp(&rcol.cells.wide_at(b))
+                }
+                (Cells::Uuid(_), Cells::Uuid(_)) => {
+                    lcol.cells.uuid_at(a).cmp(rcol.cells.uuid_at(b))
+                }
+                (Cells::Bytes(ls), Cells::Bytes(rs)) => ls.get(a).cmp(rs.get(b)),
+                _ => Ordering::Equal,
+            };
+            if descending { ord.reverse() } else { ord }
+        }
+    }
+}
+
+/// Compares row `a` of `left` against row `b` of `right` across all key columns (nulls last).
+#[inline]
+fn compare_row_across(
+    left: &[Column],
+    a: usize,
+    right: &[Column],
+    b: usize,
+    descending: &[bool],
+) -> Ordering {
+    for ((lcol, rcol), &desc) in left.iter().zip(right).zip(descending) {
+        let ord = cmp_col_across(lcol, a, rcol, b, desc);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// O(K) merge of two already-sorted single fixed-width key columns into `u32` indices over
+/// `[left, right]`. Ties always pick `left` (earlier rows win). Nulls are always last.
+#[allow(clippy::unnecessary_cast)]
+fn merge_two_sorted_fixed_u32(
+    left: &Column,
+    right: &Column,
+    descending: bool,
+    out_len: usize,
+) -> Vec<u32> {
+    let left_len = left.valid.len();
+    let right_len = right.valid.len();
+    // Both columns are sorted with nulls last, so valid rows occupy `0..valid_count` and
+    // null rows occupy `valid_count..len`.
+    let left_valid = if left.valid.all_true() {
+        left_len
+    } else {
+        left.valid.true_count()
+    };
+    let right_valid = if right.valid.all_true() {
+        right_len
+    } else {
+        right.valid.true_count()
+    };
+    let base = left_len as u32;
+    let flip = if descending { u64::MAX } else { 0 };
+    let mut out = Vec::with_capacity(out_len);
+
+    macro_rules! merge_keys {
+        ($left_get:expr, $right_get:expr) => {{
+            let mut i = 0usize;
+            let mut j = 0usize;
+            if i < left_valid && j < right_valid {
+                let mut lk = $left_get(0) ^ flip;
+                let mut rk = $right_get(0) ^ flip;
+                while out.len() < out_len {
+                    if lk <= rk {
+                        out.push(i as u32);
+                        i += 1;
+                        if i == left_valid {
+                            break;
+                        }
+                        lk = $left_get(i) ^ flip;
+                    } else {
+                        out.push(base + j as u32);
+                        j += 1;
+                        if j == right_valid {
+                            break;
+                        }
+                        rk = $right_get(j) ^ flip;
+                    }
+                }
+            }
+            if out.len() < out_len {
+                let rem = out_len - out.len();
+                if i < left_valid {
+                    let take = rem.min(left_valid - i);
+                    out.extend((i..i + take).map(|idx| idx as u32));
+                } else if j < right_valid {
+                    let take = rem.min(right_valid - j);
+                    out.extend((j..j + take).map(|idx| base + idx as u32));
+                }
+            }
+        }};
+    }
+
+    match (&left.cells, &right.cells) {
+        (Cells::Bool(lb), Cells::Bool(rb)) => {
+            merge_keys!(|i| u64::from(lb.value(i)), |j| u64::from(rb.value(j)));
+        }
+        (Cells::Primitive(lp), Cells::Primitive(rp)) if lp.ptype() == rp.ptype() => {
+            match lp.ptype() {
+                PType::F64 => {
+                    let ls = lp.as_slice::<f64>();
+                    let rs = rp.as_slice::<f64>();
+                    merge_keys!(|i| from_float(ls[i]), |j| from_float(rs[j]));
+                }
+                PType::F32 => {
+                    let ls = lp.as_slice::<f32>();
+                    let rs = rp.as_slice::<f32>();
+                    merge_keys!(|i| from_float(f64::from(ls[i])), |j| from_float(f64::from(
+                        rs[j]
+                    )));
+                }
+                PType::F16 => {
+                    let ls: &[f16] = lp.as_slice::<f16>();
+                    let rs: &[f16] = rp.as_slice::<f16>();
+                    merge_keys!(
+                        |i: usize| from_float(ls[i].to_f64()),
+                        |j: usize| from_float(rs[j].to_f64())
+                    );
+                }
+                ptype if ptype.is_unsigned_int() => {
+                    match_each_unsigned_integer_ptype!(ptype, |T| {
+                        let ls = lp.as_slice::<T>();
+                        let rs = rp.as_slice::<T>();
+                        merge_keys!(|i| ls[i] as u64, |j| rs[j] as u64);
+                    });
+                }
+                ptype => {
+                    match_each_signed_integer_ptype!(ptype, |T| {
+                        let ls = lp.as_slice::<T>();
+                        let rs = rp.as_slice::<T>();
+                        merge_keys!(|i| from_signed(ls[i] as i64), |j| from_signed(rs[j] as i64));
+                    });
+                }
+            }
+        }
+        _ => {
+            merge_keys!(|i| left.cells.fixed_at(i), |j| right.cells.fixed_at(j));
+        }
+    }
+
+    // Drain nulls: `left` nulls strictly precede `right` nulls for tie-breaking.
+    if out.len() < out_len {
+        let take_left = (out_len - out.len()).min(left_len - left_valid);
+        out.extend((left_valid..left_valid + take_left).map(|idx| idx as u32));
+        if out.len() < out_len {
+            let take_right = (out_len - out.len()).min(right_len - right_valid);
+            out.extend((right_valid..right_valid + take_right).map(|idx| base + idx as u32));
+        }
+    }
+    out
+}
+
+/// O(K) two-way merge of two already-sorted key structs, producing up to `count` indices into
+/// the concatenated `[left_keys, right_keys]`. Equal keys always pick `left_keys` first.
+fn merge_two_sorted(
+    left_keys: &ArrayRef,
+    right_keys: &ArrayRef,
+    descending: &[bool],
+    count: usize,
+    ctx: &mut ExecutionCtx,
+) -> Result<RowIndices, Atom> {
+    let left_arrays = fields(left_keys.clone(), ctx)?;
+    let right_arrays = fields(right_keys.clone(), ctx)?;
+    if left_arrays.is_empty()
+        || left_arrays.len() != descending.len()
+        || right_arrays.len() != descending.len()
+    {
+        return Err(atoms::internal());
+    }
+    let left_len = left_keys.len();
+    let right_len = right_keys.len();
+    let total = left_len.saturating_add(right_len);
+    let out_len = count.min(total);
+    if out_len == 0 {
+        return Ok(RowIndices::U32(Vec::new()));
+    }
+    if left_len == 0 || right_len == 0 {
+        return if total <= u32::MAX as usize {
+            Ok(RowIndices::U32((0..out_len as u32).collect()))
+        } else {
+            Ok(RowIndices::U64((0..out_len as u64).collect()))
+        };
+    }
+
+    let left_cols: Vec<Column> = left_arrays
+        .into_iter()
+        .map(|k| Column::read(k, ctx))
+        .collect::<Result<_, _>>()?;
+    let right_cols: Vec<Column> = right_arrays
+        .into_iter()
+        .map(|k| Column::read(k, ctx))
+        .collect::<Result<_, _>>()?;
+
+    if total <= u32::MAX as usize {
+        if descending.len() == 1 && left_cols[0].cells.is_fixed() && right_cols[0].cells.is_fixed()
+        {
+            return Ok(RowIndices::U32(merge_two_sorted_fixed_u32(
+                &left_cols[0],
+                &right_cols[0],
+                descending[0],
+                out_len,
+            )));
+        }
+        let base = left_len as u32;
+        let mut out = Vec::with_capacity(out_len);
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while out.len() < out_len && i < left_len && j < right_len {
+            match compare_row_across(&left_cols, i, &right_cols, j, descending) {
+                Ordering::Less | Ordering::Equal => {
+                    out.push(i as u32);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    out.push(base + j as u32);
+                    j += 1;
+                }
+            }
+        }
+        if out.len() < out_len {
+            let rem = out_len - out.len();
+            if i < left_len {
+                let take = rem.min(left_len - i);
+                out.extend((i..i + take).map(|idx| idx as u32));
+            } else if j < right_len {
+                let take = rem.min(right_len - j);
+                out.extend((j..j + take).map(|idx| base + idx as u32));
+            }
+        }
+        return Ok(RowIndices::U32(out));
+    }
+
+    let base = left_len as u64;
+    let mut out = Vec::with_capacity(out_len);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while out.len() < out_len && i < left_len && j < right_len {
+        match compare_row_across(&left_cols, i, &right_cols, j, descending) {
+            Ordering::Less | Ordering::Equal => {
+                out.push(i as u64);
+                i += 1;
+            }
+            Ordering::Greater => {
+                out.push(base + j as u64);
+                j += 1;
+            }
+        }
+    }
+    if out.len() < out_len {
+        let rem = out_len - out.len();
+        if i < left_len {
+            let take = rem.min(left_len - i);
+            out.extend((i..i + take).map(|idx| idx as u64));
+        } else if j < right_len {
+            let take = rem.min(right_len - j);
+            out.extend((j..j + take).map(|idx| base + idx as u64));
+        }
+    }
+    Ok(RowIndices::U64(out))
+}
+
 /// Cached cutoff value from `held.keys[count - 1]` for O(log N) `wanted()` and O(N) pre-filtering.
 enum Cutoff {
     Fixed { is_null: bool, key: u64 },
@@ -948,6 +1229,7 @@ struct Best {
 struct Part {
     keys: ArrayRef,
     rows: ArrayRef,
+    sorted: bool,
 }
 
 impl Part {
@@ -1048,7 +1330,16 @@ impl Best {
             if let Some(idx) = winning_idx {
                 let keys = pick_rows(keys, idx.clone(), session)?;
                 let rows = pick_rows(rows, idx, session)?;
-                self.add(Part { keys, rows }, watch, session, ctx)?;
+                self.add(
+                    Part {
+                        keys,
+                        rows,
+                        sorted: true,
+                    },
+                    watch,
+                    session,
+                    ctx,
+                )?;
             }
             return Ok(());
         }
@@ -1072,6 +1363,7 @@ impl Best {
                 Part {
                     keys: keys_picked,
                     rows,
+                    sorted: true,
                 },
                 watch,
                 session,
@@ -1079,6 +1371,49 @@ impl Best {
             )?;
         }
         Ok(())
+    }
+
+    /// Filters a sorted later `part` against the current cutoff and adds any surviving prefix.
+    fn add_part(
+        &mut self,
+        part: Part,
+        watch: &Watch,
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let wanted = self.wanted(&part.keys, ctx)?;
+        if wanted == 0 {
+            return Ok(());
+        }
+        let waiting_rows: usize = self.waiting.iter().map(|p| p.keys.len()).sum::<usize>() + wanted;
+        let will_settle = self.held.is_none() || waiting_rows >= self.count;
+        let part = if wanted < part.keys.len() {
+            if will_settle {
+                // `settle` runs immediately and compacts the surviving rows, so avoid an
+                // extra copy of the slice right before settling.
+                Part {
+                    keys: part.keys.slice(0..wanted).map_err(read_error)?,
+                    rows: part.rows.slice(0..wanted).map_err(read_error)?,
+                    sorted: part.sorted,
+                }
+            } else {
+                // A copy, because a slice kept in `waiting` would pin the whole part.
+                let first = |array: &ArrayRef, ctx: &mut ExecutionCtx| {
+                    array
+                        .slice(0..wanted)
+                        .and_then(|array| compact(array, ctx))
+                        .map_err(read_error)
+                };
+                Part {
+                    keys: first(&part.keys, ctx)?,
+                    rows: first(&part.rows, ctx)?,
+                    sorted: part.sorted,
+                }
+            }
+        } else {
+            part
+        };
+        self.add(part, watch, session, ctx)
     }
 
     /// Adds the best rows of a later part of the data.
@@ -1090,38 +1425,7 @@ impl Best {
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
         for part in other.held.into_iter().chain(other.waiting) {
-            let wanted = self.wanted(&part.keys, ctx)?;
-            if wanted == 0 {
-                continue;
-            }
-            let waiting_rows: usize =
-                self.waiting.iter().map(|p| p.keys.len()).sum::<usize>() + wanted;
-            let will_settle = self.held.is_none() || waiting_rows >= self.count;
-            let part = if wanted < part.keys.len() {
-                if will_settle {
-                    // `settle` runs immediately and compacts the surviving rows, so avoid an
-                    // extra copy of the slice right before settling.
-                    Part {
-                        keys: part.keys.slice(0..wanted).map_err(read_error)?,
-                        rows: part.rows.slice(0..wanted).map_err(read_error)?,
-                    }
-                } else {
-                    // A copy, because a slice kept in `waiting` would pin the whole part.
-                    let first = |array: &ArrayRef, ctx: &mut ExecutionCtx| {
-                        array
-                            .slice(0..wanted)
-                            .and_then(|array| compact(array, ctx))
-                            .map_err(read_error)
-                    };
-                    Part {
-                        keys: first(&part.keys, ctx)?,
-                        rows: first(&part.rows, ctx)?,
-                    }
-                }
-            } else {
-                part
-            };
-            self.add(part, watch, session, ctx)?;
+            self.add_part(part, watch, session, ctx)?;
         }
         Ok(())
     }
@@ -1186,17 +1490,34 @@ impl Best {
             let mut parts: Vec<Part> = self.held.take().into_iter().collect();
             parts.append(&mut self.waiting);
             if parts.len() > 1 {
-                let keys = join(parts.iter().map(|part| part.keys.clone()).collect())?;
-                let chosen = order(keys.clone(), &self.descending, self.count, ctx)?;
+                let (keys_opt, chosen) = if parts.len() == 2 && parts[0].sorted && parts[1].sorted {
+                    let chosen = merge_two_sorted(
+                        &parts[0].keys,
+                        &parts[1].keys,
+                        &self.descending,
+                        self.count,
+                        ctx,
+                    )?;
+                    (None, chosen)
+                } else {
+                    let keys = join(parts.iter().map(|part| part.keys.clone()).collect())?;
+                    let chosen = order(keys.clone(), &self.descending, self.count, ctx)?;
+                    (Some(keys), chosen)
+                };
                 watch.check()?;
                 if chosen.all_less_than(known) {
                     parts.truncate(1);
                 } else {
+                    let keys = match keys_opt {
+                        Some(keys) => keys,
+                        None => join(parts.iter().map(|part| part.keys.clone()).collect())?,
+                    };
                     let idx = chosen.into_array();
                     let rows = join(parts.into_iter().map(|part| part.rows).collect())?;
                     parts = vec![Part {
                         keys: pick_rows(&keys, idx.clone(), session)?,
                         rows: pick_rows(&rows, idx, session)?,
+                        sorted: true,
                     }];
                 }
             }
@@ -1236,6 +1557,101 @@ struct Leaders(Slot<Best>);
 #[rustler::resource_impl]
 impl Resource for Leaders {}
 
+fn is_fixed_dtype(dtype: &DType) -> bool {
+    match dtype {
+        DType::Bool(_) | DType::Primitive(..) => true,
+        DType::Extension(ext) => is_fixed_dtype(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+fn is_single_fixed_key(dtype: &DType, descending: &[bool]) -> bool {
+    if descending.len() != 1 {
+        return false;
+    }
+    let Some(keys_dtype) = dtype
+        .as_struct_fields_opt()
+        .and_then(|top| top.field_by_index(0))
+    else {
+        return false;
+    };
+    let Some(key_fields) = keys_dtype.as_struct_fields_opt() else {
+        return false;
+    };
+    key_fields.names().len() == 1
+        && key_fields
+            .field_by_index(0)
+            .is_some_and(|key| is_fixed_dtype(&key))
+}
+
+fn prefilter_fixed_batch(
+    batch: ArrayRef,
+    descending: bool,
+    count: usize,
+    cutoff_active: &AtomicBool,
+    cutoff_key: &AtomicU64,
+    watch: &Watch,
+    session: &VortexSession,
+) -> Result<Option<Part>, Atom> {
+    watch.check()?;
+    if batch.is_empty() {
+        return Ok(None);
+    }
+    let mut ctx = session.create_execution_ctx();
+    let mut parts = fields(batch, &mut ctx)?;
+    if parts.len() != 2 {
+        return Err(atoms::internal());
+    }
+    let rows = parts.pop().ok_or_else(atoms::internal)?;
+    let keys = parts.pop().ok_or_else(atoms::internal)?;
+    let batch_len = keys.len();
+
+    let idx = if batch_len <= u32::MAX as usize && cutoff_active.load(AtomicOrdering::Acquire) {
+        let cut = cutoff_key.load(AtomicOrdering::Relaxed);
+        let winning = {
+            let key_cols = fields(keys.clone(), &mut ctx)?;
+            let [key_arr] = key_cols.as_slice() else {
+                return Err(atoms::internal());
+            };
+            let col = Column::read(key_arr.clone(), &mut ctx)?;
+            let mut winners = collect_fixed_below_cutoff(&col, descending, false, cut);
+            if winners.is_empty() {
+                None
+            } else {
+                if winners.len() > count {
+                    winners.select_nth_unstable(count - 1);
+                    winners.truncate(count);
+                }
+                radix_sort_u64_u32(&mut winners);
+                Some(row_indices_u32(
+                    winners.into_iter().map(|(_, r)| r).collect(),
+                ))
+            }
+        };
+        match winning {
+            Some(idx) => idx,
+            None => return Ok(None),
+        }
+    } else {
+        let first = order(keys.clone(), &[descending], count, &mut ctx)?;
+        if first.is_empty() {
+            return Ok(None);
+        }
+        first.into_array()
+    };
+
+    watch.check()?;
+    let picked_keys = pick_rows(&keys, idx.clone(), session)?;
+    drop(keys);
+    let picked_rows = pick_rows(&rows, idx, session)?;
+    drop(rows);
+    Ok(Some(Part {
+        keys: picked_keys,
+        rows: picked_rows,
+        sorted: true,
+    }))
+}
+
 /// Finds the first `count` rows of a plan in the order of its keys. The projection holds a
 /// struct of keys and the rows.
 #[rustler::nif]
@@ -1249,16 +1665,78 @@ fn scan_top(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let lease = plan.lease()?;
+    let parallel_fixed = count > 0 && is_single_fixed_key(plan.dtype(), &descending);
     let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
     request::submit_watched(env, owner, timeout, |watch| async move {
         let session = lease.session();
         let mut ctx = session.create_execution_ctx();
-        let mut stream = plan.stream(&lease, false, None)?;
-        while let Some(batch) = stream.next().await {
-            watch.begin(Fault::SlowBatch)?;
-            best.update(batch.map_err(read_error)?, &watch, session, &mut ctx)?;
+        let workers = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .max(1);
+        if parallel_fixed && workers > 1 {
+            let watch = Arc::new(watch);
+            let cutoff_active = Arc::new(AtomicBool::new(false));
+            let cutoff_key = Arc::new(AtomicU64::new(u64::MAX));
+            let desc = best.descending[0];
+            let stream = plan.stream(&lease, false, Some(workers))?;
+            let worker_session = session.clone();
+            let watch_map = watch.clone();
+            let active_map = cutoff_active.clone();
+            let key_map = cutoff_key.clone();
+            let mut prepared = stream
+                .map(move |batch| {
+                    let session = worker_session.clone();
+                    let watch = watch_map.clone();
+                    let cutoff_active = active_map.clone();
+                    let cutoff_key = key_map.clone();
+                    async move {
+                        let batch = batch.map_err(read_error)?;
+                        tokio::spawn(async move {
+                            prefilter_fixed_batch(
+                                batch,
+                                desc,
+                                count,
+                                &cutoff_active,
+                                &cutoff_key,
+                                &watch,
+                                &session,
+                            )
+                        })
+                        .await
+                        .map_err(|_| atoms::internal())?
+                    }
+                })
+                .buffered(workers);
+            let mut published_cutoff: Option<u64> = None;
+            while let Some(part) = prepared.next().await {
+                watch.begin(Fault::SlowBatch)?;
+                if let Some(part) = part? {
+                    best.add_part(part, &watch, session, &mut ctx)?;
+                    if let Some(&Cutoff::Fixed {
+                        is_null: false,
+                        key,
+                    }) = best.cutoff.as_ref()
+                        && published_cutoff.is_none_or(|prev| key < prev)
+                    {
+                        cutoff_key.fetch_min(key, AtomicOrdering::Relaxed);
+                        if published_cutoff.is_none() {
+                            cutoff_active.store(true, AtomicOrdering::Release);
+                        }
+                        published_cutoff = Some(key);
+                    }
+                }
+            }
+            drop(prepared);
+            best.settle(&watch, session, &mut ctx)?;
+        } else {
+            let mut stream = plan.stream(&lease, false, None)?;
+            while let Some(batch) = stream.next().await {
+                watch.begin(Fault::SlowBatch)?;
+                best.update(batch.map_err(read_error)?, &watch, session, &mut ctx)?;
+            }
+            best.settle(&watch, session, &mut ctx)?;
         }
-        best.settle(&watch, session, &mut ctx)?;
         let bytes = best.nbytes();
         Ok(ResourceArc::new(Leaders(Slot::new(best, bytes))))
     })

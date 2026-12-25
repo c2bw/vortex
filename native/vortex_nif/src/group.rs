@@ -6,7 +6,8 @@
 
 use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
@@ -50,6 +51,36 @@ const ARENA_SLAB_SIZE: usize = 64 * 1024;
 const DENSE_MAX_RANGE: usize = 262_144;
 const DENSE_UNCONDITIONAL_RANGE: usize = 4096;
 const MOMENTS_TILE: usize = 2048;
+const DISTINCT_SHARDS: usize = 8;
+const DISTINCT_TILE: usize = 16_384;
+const DISTINCT_MERGE_PARALLEL_THRESHOLD: usize = 16_384;
+const LOW_CARD_PARALLEL_MAX_GROUPS: usize = 4096;
+const LOW_CARD_PARALLEL_MAX_SLOTS: usize = 16_384;
+
+static DISTINCT_SEED: OnceLock<u64> = OnceLock::new();
+static DISTINCT_BYTES_HASHER: OnceLock<DefaultHashBuilder> = OnceLock::new();
+
+#[inline(always)]
+fn distinct_seed() -> u64 {
+    *DISTINCT_SEED.get_or_init(|| DefaultHashBuilder::default().hash_one(0u64))
+}
+
+#[inline(always)]
+fn distinct_bytes_hasher() -> &'static DefaultHashBuilder {
+    DISTINCT_BYTES_HASHER.get_or_init(DefaultHashBuilder::default)
+}
+
+#[inline(always)]
+fn mix_u64(k: u64, seed: u64) -> u64 {
+    let mut h = (k ^ seed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline(always)]
+fn distinct_shard(hash: u64) -> usize {
+    ((hash >> 48) as usize) & (DISTINCT_SHARDS - 1)
+}
 
 #[inline]
 pub fn from_signed(value: i64) -> u64 {
@@ -661,8 +692,124 @@ impl SsoBytes {
     }
 }
 
+struct ShardedFixed {
+    shards: Box<[HashTable<u64>; DISTINCT_SHARDS]>,
+}
+
+impl ShardedFixed {
+    fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| HashTable::new())),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(HashTable::len).sum()
+    }
+
+    fn merge(&mut self, other: Self, watch: &Watch) -> Result<i64, Atom> {
+        let seed = distinct_seed();
+        let work: usize = self
+            .shards
+            .iter()
+            .zip(other.shards.iter())
+            .map(|(a, b)| a.len().min(b.len()))
+            .sum();
+        if work < DISTINCT_MERGE_PARALLEL_THRESHOLD {
+            let mut held = 0i64;
+            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
+                held += merge_fixed_shard(into, from, seed, watch)?;
+            }
+            return Ok(held);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, DISTINCT_SHARDS);
+        if threads <= 1 {
+            let mut held = 0i64;
+            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
+                held += merge_fixed_shard(into, from, seed, watch)?;
+            }
+            return Ok(held);
+        }
+        let mut pairs: Vec<(&mut HashTable<u64>, HashTable<u64>)> =
+            self.shards.iter_mut().zip(*other.shards).collect();
+        let chunk_size = DISTINCT_SHARDS.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let mut rest = pairs.split_off(chunk_size.min(pairs.len()));
+            while !rest.is_empty() {
+                let split_at = chunk_size.min(rest.len());
+                let tail = rest.split_off(split_at);
+                let chunk = rest;
+                rest = tail;
+                handles.push(scope.spawn(move || {
+                    let mut local_held = 0i64;
+                    for (into, from) in chunk {
+                        local_held += merge_fixed_shard(into, from, seed, watch)?;
+                    }
+                    Ok::<i64, Atom>(local_held)
+                }));
+            }
+            let mut total_held = 0i64;
+            let mut first_err = None;
+            for (into, from) in pairs {
+                match merge_fixed_shard(into, from, seed, watch) {
+                    Ok(h) => total_held += h,
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(h)) => total_held += h,
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(atoms::internal());
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(total_held),
+            }
+        })
+    }
+}
+
+fn merge_fixed_shard(
+    into: &mut HashTable<u64>,
+    mut other: HashTable<u64>,
+    seed: u64,
+    watch: &Watch,
+) -> Result<i64, Atom> {
+    let before = into.len() as i64;
+    if other.len() > into.len() {
+        std::mem::swap(into, &mut other);
+    }
+    for (idx, val) in other.into_iter().enumerate() {
+        if (idx & 4095) == 0 {
+            watch.check()?;
+        }
+        let h = mix_u64(val, seed);
+        if let Entry::Vacant(slot) = into.entry(h, |&x| x == val, |&x| mix_u64(x, seed)) {
+            slot.insert(val);
+        }
+    }
+    Ok((into.len() as i64 - before) * DISTINCT_FIXED)
+}
+
 enum DistinctFixed {
-    Single(HashSet<u64>),
+    Single(ShardedFixed),
     Grouped(HashSet<(u32, u64)>, Vec<u64>),
 }
 
@@ -672,13 +819,163 @@ struct GroupArenaRef {
     bytes: ArenaRef,
 }
 
+struct BytesShard {
+    table: HashTable<ArenaRef>,
+    arena: ByteArena,
+    bytes_held: i64,
+}
+
+impl BytesShard {
+    fn new() -> Self {
+        Self {
+            table: HashTable::new(),
+            arena: ByteArena::default(),
+            bytes_held: 0,
+        }
+    }
+
+    #[inline]
+    fn insert_with_hash(
+        &mut self,
+        hash: u64,
+        bytes: &[u8],
+        hasher: &DefaultHashBuilder,
+    ) -> Result<i64, Atom> {
+        let arena = &self.arena;
+        match self.table.entry(
+            hash,
+            |&r| arena.get(r) == bytes,
+            |&r| hash_bytes(hasher, arena.get(r)),
+        ) {
+            Entry::Occupied(_) => Ok(0),
+            Entry::Vacant(slot) => {
+                let r = self.arena.push(bytes)?;
+                slot.insert(r);
+                let delta = bytes.len() as i64 + DISTINCT_BYTES;
+                self.bytes_held += delta;
+                Ok(delta)
+            }
+        }
+    }
+
+    fn merge_from(
+        &mut self,
+        mut other: Self,
+        hasher: &DefaultHashBuilder,
+        watch: &Watch,
+    ) -> Result<i64, Atom> {
+        let before = self.bytes_held;
+        if other.table.len() > self.table.len() {
+            std::mem::swap(self, &mut other);
+        }
+        for (idx, r) in other.table.into_iter().enumerate() {
+            if (idx & 4095) == 0 {
+                watch.check()?;
+            }
+            let bytes = other.arena.get(r);
+            let hash = hash_bytes(hasher, bytes);
+            self.insert_with_hash(hash, bytes, hasher)?;
+        }
+        Ok(self.bytes_held - before)
+    }
+}
+
+struct ShardedBytes {
+    shards: Box<[BytesShard; DISTINCT_SHARDS]>,
+}
+
+impl ShardedBytes {
+    fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| BytesShard::new())),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.table.len()).sum()
+    }
+
+    fn merge(&mut self, other: Self, watch: &Watch) -> Result<i64, Atom> {
+        let hasher = distinct_bytes_hasher();
+        let work: usize = self
+            .shards
+            .iter()
+            .zip(other.shards.iter())
+            .map(|(a, b)| a.table.len().min(b.table.len()))
+            .sum();
+        if work < DISTINCT_MERGE_PARALLEL_THRESHOLD {
+            let mut held = 0i64;
+            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
+                held += into.merge_from(from, hasher, watch)?;
+            }
+            return Ok(held);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, DISTINCT_SHARDS);
+        if threads <= 1 {
+            let mut held = 0i64;
+            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
+                held += into.merge_from(from, hasher, watch)?;
+            }
+            return Ok(held);
+        }
+        let mut pairs: Vec<(&mut BytesShard, BytesShard)> =
+            self.shards.iter_mut().zip(*other.shards).collect();
+        let chunk_size = DISTINCT_SHARDS.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let mut rest = pairs.split_off(chunk_size.min(pairs.len()));
+            while !rest.is_empty() {
+                let split_at = chunk_size.min(rest.len());
+                let tail = rest.split_off(split_at);
+                let chunk = rest;
+                rest = tail;
+                handles.push(scope.spawn(move || {
+                    let mut local_held = 0i64;
+                    for (into, from) in chunk {
+                        local_held += into.merge_from(from, hasher, watch)?;
+                    }
+                    Ok::<i64, Atom>(local_held)
+                }));
+            }
+            let mut total_held = 0i64;
+            let mut first_err = None;
+            for (into, from) in pairs {
+                match into.merge_from(from, hasher, watch) {
+                    Ok(h) => total_held += h,
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(h)) => total_held += h,
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(atoms::internal());
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(total_held),
+            }
+        })
+    }
+}
+
 enum DistinctBytes {
-    Single {
-        hasher: DefaultHashBuilder,
-        table: HashTable<ArenaRef>,
-        arena: ByteArena,
-        bytes_held: i64,
-    },
+    Single(ShardedBytes),
     Grouped {
         hasher: DefaultHashBuilder,
         table: HashTable<GroupArenaRef>,
@@ -690,12 +987,7 @@ enum DistinctBytes {
 impl DistinctBytes {
     fn new(single: bool) -> Self {
         if single {
-            Self::Single {
-                hasher: DefaultHashBuilder::default(),
-                table: HashTable::new(),
-                arena: ByteArena::default(),
-                bytes_held: 0,
-            }
+            Self::Single(ShardedBytes::new())
         } else {
             Self::Grouped {
                 hasher: DefaultHashBuilder::default(),
@@ -708,30 +1000,12 @@ impl DistinctBytes {
 
     #[inline]
     fn insert_single(&mut self, bytes: &[u8]) -> Result<i64, Atom> {
-        let Self::Single {
-            hasher,
-            table,
-            arena,
-            bytes_held,
-        } = self
-        else {
+        let Self::Single(sharded) = self else {
             return Err(atoms::internal());
         };
+        let hasher = distinct_bytes_hasher();
         let hash = hash_bytes(hasher, bytes);
-        match table.entry(
-            hash,
-            |&r| arena.get(r) == bytes,
-            |&r| hash_bytes(hasher, arena.get(r)),
-        ) {
-            Entry::Occupied(_) => Ok(0),
-            Entry::Vacant(slot) => {
-                let r = arena.push(bytes)?;
-                slot.insert(r);
-                let delta = bytes.len() as i64 + DISTINCT_BYTES;
-                *bytes_held += delta;
-                Ok(delta)
-            }
-        }
+        sharded.shards[distinct_shard(hash)].insert_with_hash(hash, bytes, hasher)
     }
 
     #[inline]
@@ -1163,13 +1437,13 @@ impl State {
         if operation == atoms::count_distinct() {
             return match dtype {
                 DType::Bool(_) | DType::Primitive(..) => Ok(Self::DistinctFixed(if single {
-                    DistinctFixed::Single(HashSet::new())
+                    DistinctFixed::Single(ShardedFixed::new())
                 } else {
                     DistinctFixed::Grouped(HashSet::new(), Vec::new())
                 })),
                 DType::Extension(ext) if matches!(ext.storage_dtype(), DType::Primitive(..)) => {
                     Ok(Self::DistinctFixed(if single {
-                        DistinctFixed::Single(HashSet::new())
+                        DistinctFixed::Single(ShardedFixed::new())
                     } else {
                         DistinctFixed::Grouped(HashSet::new(), Vec::new())
                     }))
@@ -1235,7 +1509,7 @@ impl State {
             Self::Bytes(best) => best.resize(groups, SsoBytes::None),
             Self::Values(values) => values.resize(groups, None),
             Self::DistinctFixed(DistinctFixed::Single(_))
-            | Self::DistinctBytes(DistinctBytes::Single { .. })
+            | Self::DistinctBytes(DistinctBytes::Single(_))
             | Self::SharedSamples(_) => {}
             Self::DistinctFixed(DistinctFixed::Grouped(_, counts))
             | Self::DistinctBytes(DistinctBytes::Grouped { counts, .. }) => {
@@ -1589,9 +1863,16 @@ fn update_distinct_fixed(
     macro_rules! feed {
         ($encode:expr) => {
             match (distinct, groups) {
-                (DistinctFixed::Single(seen), None) => {
+                (DistinctFixed::Single(sharded), None) => {
+                    let seed = distinct_seed();
                     each_valid_row(valid, rows, |row| {
-                        if seen.insert($encode(row)) {
+                        let k = $encode(row);
+                        let h = mix_u64(k, seed);
+                        let shard = &mut sharded.shards[distinct_shard(h)];
+                        if let Entry::Vacant(slot) =
+                            shard.entry(h, |&x| x == k, |&x| mix_u64(x, seed))
+                        {
+                            slot.insert(k);
                             held += DISTINCT_FIXED;
                         }
                     });
@@ -1639,6 +1920,353 @@ fn update_distinct_fixed(
         _ => return Err(atoms::internal()),
     }
     Ok(held)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_fixed_buckets(
+    buckets: &mut [Vec<(u64, u64)>; DISTINCT_SHARDS],
+    shards: &[Mutex<HashTable<u64>>; DISTINCT_SHARDS],
+    seed: u64,
+    batch_id: usize,
+    watch: &Watch,
+    shared_held: &AtomicI64,
+    max_bytes: u64,
+    failed: &AtomicBool,
+) -> Result<(), Atom> {
+    let max_bytes_i64 = max_bytes.min(i64::MAX as u64) as i64;
+    for i in 0..DISTINCT_SHARDS {
+        watch.check()?;
+        if failed.load(AtomicOrdering::Relaxed) {
+            return Ok(());
+        }
+        let s = (batch_id + i) & (DISTINCT_SHARDS - 1);
+        let bucket = &mut buckets[s];
+        if bucket.is_empty() {
+            continue;
+        }
+        let base_held = shared_held.load(AtomicOrdering::Relaxed);
+        let added = {
+            let mut table = shards[s].lock().unwrap_or_else(PoisonError::into_inner);
+            let mut delta = 0i64;
+            for &(h, k) in bucket.iter() {
+                if let Entry::Vacant(slot) = table.entry(h, |&x| x == k, |&x| mix_u64(x, seed)) {
+                    slot.insert(k);
+                    delta += DISTINCT_FIXED;
+                    if base_held.saturating_add(delta) > max_bytes_i64 {
+                        failed.store(true, AtomicOrdering::Relaxed);
+                        return Err(atoms::resource_limit());
+                    }
+                }
+            }
+            delta
+        };
+        bucket.clear();
+        if added > 0 {
+            let total = shared_held.fetch_add(added, AtomicOrdering::Relaxed) + added;
+            if total < 0 || (total as u64) > max_bytes {
+                failed.store(true, AtomicOrdering::Relaxed);
+                return Err(atoms::resource_limit());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast, clippy::too_many_arguments)]
+fn update_sharded_fixed_parallel(
+    shards: &[Mutex<HashTable<u64>>; DISTINCT_SHARDS],
+    cells: &Cells,
+    valid: &Mask,
+    rows: usize,
+    batch_id: usize,
+    watch: &Watch,
+    shared_held: &AtomicI64,
+    max_bytes: u64,
+    failed: &AtomicBool,
+) -> Result<(), Atom> {
+    if rows == 0 || matches!(valid.bit_buffer(), AllOr::None) {
+        return Ok(());
+    }
+    let seed = distinct_seed();
+    let cap = (rows.min(DISTINCT_TILE) / DISTINCT_SHARDS) + 64;
+    let mut buckets: [Vec<(u64, u64)>; DISTINCT_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(cap));
+
+    macro_rules! scatter_and_flush {
+        ($encode:expr) => {
+            match valid.bit_buffer() {
+                AllOr::None => return Ok(()),
+                AllOr::All => {
+                    for tile_start in (0..rows).step_by(DISTINCT_TILE) {
+                        watch.check()?;
+                        if failed.load(AtomicOrdering::Relaxed) {
+                            return Ok(());
+                        }
+                        let tile_end = (tile_start + DISTINCT_TILE).min(rows);
+                        for row in tile_start..tile_end {
+                            let k = $encode(row);
+                            let h = mix_u64(k, seed);
+                            buckets[distinct_shard(h)].push((h, k));
+                        }
+                        flush_fixed_buckets(
+                            &mut buckets,
+                            shards,
+                            seed,
+                            batch_id,
+                            watch,
+                            shared_held,
+                            max_bytes,
+                            failed,
+                        )?;
+                    }
+                }
+                AllOr::Some(bits) => {
+                    let mut count = 0usize;
+                    for row in bits.set_indices() {
+                        let k = $encode(row);
+                        let h = mix_u64(k, seed);
+                        buckets[distinct_shard(h)].push((h, k));
+                        count += 1;
+                        if count == DISTINCT_TILE {
+                            flush_fixed_buckets(
+                                &mut buckets,
+                                shards,
+                                seed,
+                                batch_id,
+                                watch,
+                                shared_held,
+                                max_bytes,
+                                failed,
+                            )?;
+                            count = 0;
+                            if failed.load(AtomicOrdering::Relaxed) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        flush_fixed_buckets(
+                            &mut buckets,
+                            shards,
+                            seed,
+                            batch_id,
+                            watch,
+                            shared_held,
+                            max_bytes,
+                            failed,
+                        )?;
+                    }
+                }
+            }
+        };
+    }
+
+    match cells {
+        Cells::Bool(bits) => scatter_and_flush!(|row| u64::from(bits.value(row))),
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = &prim.as_slice::<f64>()[..rows];
+                scatter_and_flush!(|row| from_float(slice[row]));
+            }
+            PType::F32 => {
+                let slice = &prim.as_slice::<f32>()[..rows];
+                scatter_and_flush!(|row| from_float(f64::from(slice[row])));
+            }
+            PType::F16 => {
+                let slice = &prim.as_slice::<f16>()[..rows];
+                scatter_and_flush!(|row: usize| from_float(slice[row].to_f64()));
+            }
+            ptype if ptype.is_unsigned_int() => {
+                match_each_unsigned_integer_ptype!(ptype, |T| {
+                    let slice = &prim.as_slice::<T>()[..rows];
+                    scatter_and_flush!(|row| slice[row] as u64);
+                });
+            }
+            ptype => {
+                match_each_signed_integer_ptype!(ptype, |T| {
+                    let slice = &prim.as_slice::<T>()[..rows];
+                    scatter_and_flush!(|row| from_signed(slice[row] as i64));
+                });
+            }
+        },
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_bytes_buckets<B: AsRef<[u8]>>(
+    buckets: &mut [Vec<(u64, usize)>; DISTINCT_SHARDS],
+    shards: &[Mutex<BytesShard>; DISTINCT_SHARDS],
+    hasher: &DefaultHashBuilder,
+    batch_id: usize,
+    watch: &Watch,
+    shared_held: &AtomicI64,
+    max_bytes: u64,
+    failed: &AtomicBool,
+    get_bytes: impl Fn(usize) -> B,
+) -> Result<(), Atom> {
+    let max_bytes_i64 = max_bytes.min(i64::MAX as u64) as i64;
+    for i in 0..DISTINCT_SHARDS {
+        watch.check()?;
+        if failed.load(AtomicOrdering::Relaxed) {
+            return Ok(());
+        }
+        let s = (batch_id + i) & (DISTINCT_SHARDS - 1);
+        let bucket = &mut buckets[s];
+        if bucket.is_empty() {
+            continue;
+        }
+        let base_held = shared_held.load(AtomicOrdering::Relaxed);
+        let added = {
+            let mut shard = shards[s].lock().unwrap_or_else(PoisonError::into_inner);
+            let mut delta = 0i64;
+            for &(h, row) in bucket.iter() {
+                let bytes = get_bytes(row);
+                let d = match shard.insert_with_hash(h, bytes.as_ref(), hasher) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        failed.store(true, AtomicOrdering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                if d > 0 {
+                    delta += d;
+                    if base_held.saturating_add(delta) > max_bytes_i64 {
+                        failed.store(true, AtomicOrdering::Relaxed);
+                        return Err(atoms::resource_limit());
+                    }
+                }
+            }
+            delta
+        };
+        bucket.clear();
+        if added > 0 {
+            let total = shared_held.fetch_add(added, AtomicOrdering::Relaxed) + added;
+            if total < 0 || (total as u64) > max_bytes {
+                failed.store(true, AtomicOrdering::Relaxed);
+                return Err(atoms::resource_limit());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_sharded_bytes_parallel(
+    shards: &[Mutex<BytesShard>; DISTINCT_SHARDS],
+    cells: &Cells,
+    valid: &Mask,
+    rows: usize,
+    batch_id: usize,
+    watch: &Watch,
+    shared_held: &AtomicI64,
+    max_bytes: u64,
+    failed: &AtomicBool,
+) -> Result<(), Atom> {
+    if rows == 0 || matches!(valid.bit_buffer(), AllOr::None) {
+        return Ok(());
+    }
+    let hasher = distinct_bytes_hasher();
+    let cap = (rows.min(DISTINCT_TILE) / DISTINCT_SHARDS) + 64;
+    let mut buckets: [Vec<(u64, usize)>; DISTINCT_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(cap));
+
+    macro_rules! scatter_and_flush {
+        ($get:expr) => {{
+            let get = $get;
+            match valid.bit_buffer() {
+                AllOr::None => return Ok(()),
+                AllOr::All => {
+                    for tile_start in (0..rows).step_by(DISTINCT_TILE) {
+                        watch.check()?;
+                        if failed.load(AtomicOrdering::Relaxed) {
+                            return Ok(());
+                        }
+                        let tile_end = (tile_start + DISTINCT_TILE).min(rows);
+                        for row in tile_start..tile_end {
+                            let bytes = get(row);
+                            let h = hash_bytes(hasher, bytes.as_ref());
+                            buckets[distinct_shard(h)].push((h, row));
+                        }
+                        flush_bytes_buckets(
+                            &mut buckets,
+                            shards,
+                            hasher,
+                            batch_id,
+                            watch,
+                            shared_held,
+                            max_bytes,
+                            failed,
+                            &get,
+                        )?;
+                    }
+                }
+                AllOr::Some(bits) => {
+                    let mut count = 0usize;
+                    for row in bits.set_indices() {
+                        let bytes = get(row);
+                        let h = hash_bytes(hasher, bytes.as_ref());
+                        buckets[distinct_shard(h)].push((h, row));
+                        count += 1;
+                        if count == DISTINCT_TILE {
+                            flush_bytes_buckets(
+                                &mut buckets,
+                                shards,
+                                hasher,
+                                batch_id,
+                                watch,
+                                shared_held,
+                                max_bytes,
+                                failed,
+                                &get,
+                            )?;
+                            count = 0;
+                            if failed.load(AtomicOrdering::Relaxed) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        flush_bytes_buckets(
+                            &mut buckets,
+                            shards,
+                            hasher,
+                            batch_id,
+                            watch,
+                            shared_held,
+                            max_bytes,
+                            failed,
+                            &get,
+                        )?;
+                    }
+                }
+            }
+        }};
+    }
+
+    match cells {
+        Cells::Bytes(strings) => scatter_and_flush!(|row: usize| strings.get(row)),
+        Cells::Uuid(bytes) => {
+            let raw = bytes.as_slice::<u8>();
+            scatter_and_flush!(|row: usize| &raw[row * 16..row * 16 + 16]);
+        }
+        Cells::Decimal(dec) => {
+            match_each_decimal_value_type!(dec.values_type(), |T| {
+                let buf = dec.buffer::<T>();
+                let slice = buf.as_slice();
+                scatter_and_flush!(|row: usize| {
+                    let wide = DecimalValue::from(slice[row])
+                        .cast::<vortex::dtype::i256>()
+                        .map(i256::from)
+                        .unwrap_or(i256::ZERO);
+                    from_decimal(wide)
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -2358,7 +2986,7 @@ impl Aggregate {
 
     /// Adds the state of a later part, whose groups are numbered by `groups` here. Returns by how
     /// many bytes the state grew, as `update` does.
-    fn merge(&mut self, other: Self, groups: &[u32]) -> Result<i64, Atom> {
+    fn merge(&mut self, other: Self, groups: &[u32], watch: &Watch) -> Result<i64, Atom> {
         let mut held = 0i64;
         let maximum = self.operation == atoms::max();
         let last = self.operation == atoms::last();
@@ -2409,15 +3037,10 @@ impl Aggregate {
                 }
             }
             (
-                State::DistinctFixed(DistinctFixed::Single(seen)),
-                State::DistinctFixed(DistinctFixed::Single(mut more)),
+                State::DistinctFixed(DistinctFixed::Single(into)),
+                State::DistinctFixed(DistinctFixed::Single(more)),
             ) => {
-                let before = seen.len() as i64;
-                if more.len() > seen.len() {
-                    std::mem::swap(seen, &mut more);
-                }
-                seen.extend(more);
-                held += (seen.len() as i64 - before) * DISTINCT_FIXED;
+                held += into.merge(more, watch)?;
             }
             (
                 State::DistinctFixed(DistinctFixed::Grouped(seen, counts)),
@@ -2432,43 +3055,10 @@ impl Aggregate {
                 }
             }
             (
-                State::DistinctBytes(DistinctBytes::Single {
-                    hasher,
-                    table,
-                    arena,
-                    bytes_held,
-                }),
-                State::DistinctBytes(DistinctBytes::Single {
-                    hasher: mut other_hasher,
-                    table: mut other_table,
-                    arena: mut other_arena,
-                    bytes_held: mut other_bytes_held,
-                }),
+                State::DistinctBytes(DistinctBytes::Single(into)),
+                State::DistinctBytes(DistinctBytes::Single(more)),
             ) => {
-                let before = *bytes_held;
-                if other_table.len() > table.len() {
-                    std::mem::swap(hasher, &mut other_hasher);
-                    std::mem::swap(table, &mut other_table);
-                    std::mem::swap(arena, &mut other_arena);
-                    std::mem::swap(bytes_held, &mut other_bytes_held);
-                }
-                for r in other_table {
-                    let bytes = other_arena.get(r);
-                    let hash = hash_bytes(hasher, bytes);
-                    match table.entry(
-                        hash,
-                        |&existing| arena.get(existing) == bytes,
-                        |&existing| hash_bytes(hasher, arena.get(existing)),
-                    ) {
-                        Entry::Occupied(_) => {}
-                        Entry::Vacant(slot) => {
-                            let stored = arena.push(bytes)?;
-                            slot.insert(stored);
-                            *bytes_held += bytes.len() as i64 + DISTINCT_BYTES;
-                        }
-                    }
-                }
-                held += *bytes_held - before;
+                held += into.merge(more, watch)?;
             }
             (
                 State::DistinctBytes(dest @ DistinctBytes::Grouped { .. }),
@@ -2517,16 +3107,16 @@ impl Aggregate {
             State::Count(counts) => {
                 Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
             }
-            State::DistinctFixed(DistinctFixed::Single(seen)) => Ok(PrimitiveArray::new(
-                Buffer::from(vec![seen.len() as u64]),
+            State::DistinctFixed(DistinctFixed::Single(sharded)) => Ok(PrimitiveArray::new(
+                Buffer::from(vec![sharded.len() as u64]),
                 Validity::NonNullable,
             )
             .into_array()),
             State::DistinctFixed(DistinctFixed::Grouped(_, counts)) => {
                 Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
             }
-            State::DistinctBytes(DistinctBytes::Single { table, .. }) => Ok(PrimitiveArray::new(
-                Buffer::from(vec![table.len() as u64]),
+            State::DistinctBytes(DistinctBytes::Single(sharded)) => Ok(PrimitiveArray::new(
+                Buffer::from(vec![sharded.len() as u64]),
                 Validity::NonNullable,
             )
             .into_array()),
@@ -3353,21 +3943,67 @@ impl Groups {
         Ok(groups)
     }
 
-    /// Whether ungrouped batch reductions have O(1) order-insensitive state and can run in parallel.
-    fn can_parallel_reduce(&self) -> bool {
-        self.keys == 0
-            && self.aggregates.iter().all(|a| {
-                matches!(
-                    a.state,
-                    State::Count(_)
-                        | State::Integers(_)
-                        | State::Floats(_)
-                        | State::Decimals(..)
-                        | State::Fixed(_)
-                        | State::Wide(_)
-                        | State::Moments(_)
-                )
-            })
+    /// Execution strategy for `scan_group`.
+    fn parallel_mode(&self) -> ParallelMode {
+        if self.keys == 0 {
+            let mut has_distinct = false;
+            for agg in &self.aggregates {
+                if is_o1_order_insensitive(&agg.state) {
+                    continue;
+                }
+                if matches!(
+                    agg.state,
+                    State::DistinctFixed(DistinctFixed::Single(_))
+                        | State::DistinctBytes(DistinctBytes::Single(_))
+                ) {
+                    has_distinct = true;
+                } else {
+                    return ParallelMode::None;
+                }
+            }
+            if has_distinct {
+                ParallelMode::Distinct
+            } else {
+                ParallelMode::Reduce
+            }
+        } else if self.keys == 1
+            && matches!(self.index, Index::Fixed(ref fi) if fi.dense_eligible)
+            && self
+                .aggregates
+                .iter()
+                .all(|a| is_o1_order_insensitive(&a.state))
+        {
+            ParallelMode::LowCardGroupBy
+        } else {
+            ParallelMode::None
+        }
+    }
+
+    fn is_low_card_dense(&self) -> bool {
+        self.len <= LOW_CARD_PARALLEL_MAX_GROUPS
+            && matches!(
+                self.index,
+                Index::Fixed(ref fi)
+                    if matches!(
+                        fi.lookup,
+                        FixedLookup::Dense { ref slots, .. }
+                            if slots.len() <= LOW_CARD_PARALLEL_MAX_SLOTS
+                    )
+            )
+    }
+
+    fn is_low_card_worker_ok(&self) -> bool {
+        self.len <= LOW_CARD_PARALLEL_MAX_GROUPS
+            && matches!(
+                self.index,
+                Index::Fixed(ref fi)
+                    if matches!(fi.lookup, FixedLookup::Empty)
+                        || matches!(
+                            fi.lookup,
+                            FixedLookup::Dense { ref slots, .. }
+                                if slots.len() <= LOW_CARD_PARALLEL_MAX_SLOTS
+                        )
+            )
     }
 
     fn resize(&mut self) {
@@ -3604,7 +4240,7 @@ impl Groups {
         }
         for (aggregate, more) in self.aggregates.iter_mut().zip(other.aggregates) {
             watch.check()?;
-            let held = aggregate.merge(more, &numbers)?;
+            let held = aggregate.merge(more, &numbers, watch)?;
             self.held = self.held.saturating_add_signed(held);
         }
         self.check()
@@ -3770,6 +4406,53 @@ impl Partial {
     }
 }
 
+enum ParallelMode {
+    None,
+    Reduce,
+    Distinct,
+    LowCardGroupBy,
+}
+
+fn is_o1_order_insensitive(state: &State) -> bool {
+    matches!(
+        state,
+        State::Count(_)
+            | State::Integers(_)
+            | State::Floats(_)
+            | State::Decimals(..)
+            | State::Fixed(_)
+            | State::Wide(_)
+            | State::Moments(_)
+    )
+}
+
+enum SharedDistinct {
+    Fixed(Arc<[Mutex<HashTable<u64>>; DISTINCT_SHARDS]>),
+    Bytes(Arc<[Mutex<BytesShard>; DISTINCT_SHARDS]>),
+}
+
+struct DistinctTaskSpec {
+    agg_index: usize,
+    input: usize,
+    filter: Option<usize>,
+    target: SharedDistinct,
+}
+
+struct O1Template {
+    agg_index: usize,
+    operation: Atom,
+    input: Option<(usize, DType)>,
+    filter: Option<usize>,
+    share: f64,
+    needs_column: bool,
+}
+
+enum LowCardWork {
+    Updated,
+    SpilledPart(Groups),
+    SpilledBatch(ArrayRef),
+}
+
 /// Aggregates the rows of a plan whose projection holds `keys` key columns, then the inputs.
 #[rustler::nif]
 fn scan_group(
@@ -3783,52 +4466,395 @@ fn scan_group(
 ) -> Result<ResourceArc<request::Job>, Refusal> {
     let lease = plan.lease()?;
     let mut groups = Groups::new(plan.dtype(), keys, aggregates.clone(), limits)?;
-    let parallel = groups.can_parallel_reduce();
+    let mode = groups.parallel_mode();
     request::submit_watched(env, owner, timeout, |watch| async move {
         let watch = Arc::new(watch);
         let workers = tokio::runtime::Handle::current()
             .metrics()
             .num_workers()
             .max(1);
-        if parallel && workers > 1 {
-            let dtype = plan.dtype().clone();
-            let stream = plan.stream(&lease, false, Some(workers))?;
-            let session = lease.session().clone();
-            let specs = Arc::new(aggregates);
-            let watch_map = watch.clone();
-            let mut partials = stream
-                .map(move |batch| {
-                    let session = session.clone();
-                    let dtype = dtype.clone();
-                    let specs = specs.clone();
-                    let watch = watch_map.clone();
-                    async move {
-                        let batch = batch.map_err(read_error)?;
-                        tokio::spawn(async move {
-                            watch.check()?;
-                            let mut part = Groups::new(&dtype, 0, (*specs).clone(), limits)
-                                .map_err(Refusal::code)?;
-                            let mut ctx = session.create_execution_ctx();
-                            part.update(batch, &mut ctx)?;
-                            Ok::<Groups, Atom>(part)
-                        })
-                        .await
-                        .map_err(|_| atoms::internal())?
-                    }
-                })
-                .buffered(workers);
-            let mut ctx = lease.session().create_execution_ctx();
-            while let Some(partial) = partials.next().await {
-                watch.begin(Fault::SlowBatch)?;
-                let part = partial?;
-                groups.merge(part, &watch, &mut ctx)?;
+        match mode {
+            ParallelMode::Reduce if workers > 1 => {
+                let dtype = plan.dtype().clone();
+                let stream = plan.stream(&lease, false, Some(workers))?;
+                let session = lease.session().clone();
+                let specs = Arc::new(aggregates);
+                let watch_map = watch.clone();
+                let mut partials = stream
+                    .map(move |batch| {
+                        let session = session.clone();
+                        let dtype = dtype.clone();
+                        let specs = specs.clone();
+                        let watch = watch_map.clone();
+                        async move {
+                            let batch = batch.map_err(read_error)?;
+                            tokio::spawn(async move {
+                                watch.check()?;
+                                let mut part = Groups::new(&dtype, 0, (*specs).clone(), limits)
+                                    .map_err(Refusal::code)?;
+                                let mut ctx = session.create_execution_ctx();
+                                part.update(batch, &mut ctx)?;
+                                Ok::<Groups, Atom>(part)
+                            })
+                            .await
+                            .map_err(|_| atoms::internal())?
+                        }
+                    })
+                    .buffered(workers);
+                let mut ctx = lease.session().create_execution_ctx();
+                while let Some(partial) = partials.next().await {
+                    watch.begin(Fault::SlowBatch)?;
+                    let part = partial?;
+                    groups.merge(part, &watch, &mut ctx)?;
+                }
             }
-        } else {
-            let mut ctx = lease.session().create_execution_ctx();
-            let mut stream = plan.stream(&lease, false, None)?;
-            while let Some(batch) = stream.next().await {
-                watch.begin(Fault::SlowBatch)?;
-                groups.update(batch.map_err(read_error)?, &mut ctx)?;
+            ParallelMode::Distinct if workers > 1 => {
+                let mut distinct_specs = Vec::new();
+                let mut o1_templates = Vec::new();
+                for (agg_index, agg) in groups.aggregates.iter_mut().enumerate() {
+                    match &mut agg.state {
+                        State::DistinctFixed(DistinctFixed::Single(sharded)) => {
+                            let (input, _) = agg.input.as_ref().ok_or_else(atoms::internal)?;
+                            let owned = std::mem::replace(sharded, ShardedFixed::new());
+                            let shards = (*owned.shards).map(Mutex::new);
+                            distinct_specs.push(DistinctTaskSpec {
+                                agg_index,
+                                input: *input,
+                                filter: agg.filter,
+                                target: SharedDistinct::Fixed(Arc::new(shards)),
+                            });
+                        }
+                        State::DistinctBytes(DistinctBytes::Single(sharded)) => {
+                            let (input, _) = agg.input.as_ref().ok_or_else(atoms::internal)?;
+                            let owned = std::mem::replace(sharded, ShardedBytes::new());
+                            let shards = (*owned.shards).map(Mutex::new);
+                            distinct_specs.push(DistinctTaskSpec {
+                                agg_index,
+                                input: *input,
+                                filter: agg.filter,
+                                target: SharedDistinct::Bytes(Arc::new(shards)),
+                            });
+                        }
+                        _ => {
+                            o1_templates.push(O1Template {
+                                agg_index,
+                                operation: agg.operation,
+                                input: agg.input.clone(),
+                                filter: agg.filter,
+                                share: agg.share,
+                                needs_column: !matches!(agg.state, State::Count(_)),
+                            });
+                        }
+                    }
+                }
+                let distinct_specs = Arc::new(distinct_specs);
+                let o1_templates = Arc::new(o1_templates);
+                let shared_held = Arc::new(AtomicI64::new(0));
+                let failed = Arc::new(AtomicBool::new(false));
+                let (max_rows, max_bytes) = limits;
+                let stream = plan.stream(&lease, false, Some(workers))?;
+                let session = lease.session().clone();
+                let watch_map = watch.clone();
+                let distinct_map = distinct_specs.clone();
+                let o1_map = o1_templates.clone();
+                let held_map = shared_held.clone();
+                let failed_map = failed.clone();
+                let mut next_batch_id = 0usize;
+                let mut partials = stream
+                    .map(move |batch| {
+                        let batch_id = next_batch_id;
+                        next_batch_id = next_batch_id.wrapping_add(1);
+                        let session = session.clone();
+                        let watch = watch_map.clone();
+                        let distinct_specs = distinct_map.clone();
+                        let o1_templates = o1_map.clone();
+                        let shared_held = held_map.clone();
+                        let failed = failed_map.clone();
+                        async move {
+                            let batch = batch.map_err(read_error)?;
+                            tokio::spawn(async move {
+                                watch.check()?;
+                                let rows = batch.len();
+                                if rows == 0 {
+                                    return Ok::<(bool, Option<Vec<Aggregate>>), Atom>((
+                                        false, None,
+                                    ));
+                                }
+                                if 1u64 > max_rows.min(u64::from(u32::MAX)) {
+                                    failed.store(true, AtomicOrdering::Relaxed);
+                                    return Err(atoms::resource_limit());
+                                }
+                                if failed.load(AtomicOrdering::Relaxed) {
+                                    return Ok((true, None));
+                                }
+                                let mut ctx = session.create_execution_ctx();
+                                let arrays = fields(batch, &mut ctx)?;
+                                let mut columns: Vec<Option<Column>> =
+                                    arrays.iter().map(|_| None).collect();
+                                for spec in distinct_specs.iter() {
+                                    if columns[spec.input].is_none() {
+                                        columns[spec.input] = Some(Column::read(
+                                            arrays[spec.input].clone(),
+                                            &mut ctx,
+                                        )?);
+                                    }
+                                }
+                                for tmpl in o1_templates.iter() {
+                                    if tmpl.needs_column
+                                        && let Some((input, _)) = &tmpl.input
+                                        && columns[*input].is_none()
+                                    {
+                                        columns[*input] =
+                                            Some(Column::read(arrays[*input].clone(), &mut ctx)?);
+                                    }
+                                }
+                                let mut masks: Vec<Option<Mask>> =
+                                    arrays.iter().map(|_| None).collect();
+                                for filter in distinct_specs
+                                    .iter()
+                                    .filter_map(|s| s.filter)
+                                    .chain(o1_templates.iter().filter_map(|t| t.filter))
+                                {
+                                    if masks[filter].is_none() {
+                                        let bits =
+                                            arrays[filter].clone().execute::<BoolArray>(&mut ctx);
+                                        let mask = bits.and_then(|bits| {
+                                            bits.to_mask_fill_null_false(&mut ctx)
+                                        });
+                                        masks[filter] = Some(mask.map_err(read_error)?);
+                                    }
+                                }
+                                for spec in distinct_specs.iter() {
+                                    let column =
+                                        columns[spec.input].as_ref().ok_or_else(atoms::internal)?;
+                                    let filtered_valid;
+                                    let valid: &Mask = match spec.filter {
+                                        Some(f) => {
+                                            let mask =
+                                                masks[f].as_ref().ok_or_else(atoms::internal)?;
+                                            filtered_valid = &column.valid & mask;
+                                            &filtered_valid
+                                        }
+                                        None => &column.valid,
+                                    };
+                                    match &spec.target {
+                                        SharedDistinct::Fixed(shards) => {
+                                            update_sharded_fixed_parallel(
+                                                shards,
+                                                &column.cells,
+                                                valid,
+                                                rows,
+                                                batch_id,
+                                                &watch,
+                                                &shared_held,
+                                                max_bytes,
+                                                &failed,
+                                            )?;
+                                        }
+                                        SharedDistinct::Bytes(shards) => {
+                                            update_sharded_bytes_parallel(
+                                                shards,
+                                                &column.cells,
+                                                valid,
+                                                rows,
+                                                batch_id,
+                                                &watch,
+                                                &shared_held,
+                                                max_bytes,
+                                                &failed,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                if o1_templates.is_empty() || failed.load(AtomicOrdering::Relaxed) {
+                                    return Ok((true, None));
+                                }
+                                let mut o1_aggs = Vec::with_capacity(o1_templates.len());
+                                for tmpl in o1_templates.iter() {
+                                    let mut state = State::new(
+                                        tmpl.operation,
+                                        tmpl.input.as_ref().map(|(_, dt)| dt),
+                                        true,
+                                    )?;
+                                    state.resize(1);
+                                    let mut agg = Aggregate {
+                                        operation: tmpl.operation,
+                                        input: tmpl.input.clone(),
+                                        filter: tmpl.filter,
+                                        share: tmpl.share,
+                                        state,
+                                    };
+                                    agg.update(&columns, &arrays, &masks, None, rows, &mut ctx)?;
+                                    o1_aggs.push(agg);
+                                }
+                                Ok((true, Some(o1_aggs)))
+                            })
+                            .await
+                            .map_err(|_| atoms::internal())?
+                        }
+                    })
+                    .buffer_unordered(workers);
+                let mut saw_non_empty = false;
+                while let Some(res) = partials.next().await {
+                    watch.begin(Fault::SlowBatch)?;
+                    let (non_empty, o1_aggs) = res?;
+                    saw_non_empty |= non_empty;
+                    if let Some(o1_aggs) = o1_aggs {
+                        for (tmpl, o1_agg) in o1_templates.iter().zip(o1_aggs) {
+                            let held =
+                                groups.aggregates[tmpl.agg_index].merge(o1_agg, &[0], &watch)?;
+                            groups.held = groups.held.saturating_add_signed(held);
+                        }
+                    }
+                }
+                drop(partials);
+                let distinct_specs =
+                    Arc::try_unwrap(distinct_specs).map_err(|_| atoms::internal())?;
+                for spec in distinct_specs {
+                    match spec.target {
+                        SharedDistinct::Fixed(arc) => {
+                            let mutexes = Arc::try_unwrap(arc).map_err(|_| atoms::internal())?;
+                            let shards = mutexes
+                                .map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner));
+                            groups.aggregates[spec.agg_index].state =
+                                State::DistinctFixed(DistinctFixed::Single(ShardedFixed {
+                                    shards: Box::new(shards),
+                                }));
+                        }
+                        SharedDistinct::Bytes(arc) => {
+                            let mutexes = Arc::try_unwrap(arc).map_err(|_| atoms::internal())?;
+                            let shards = mutexes
+                                .map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner));
+                            groups.aggregates[spec.agg_index].state =
+                                State::DistinctBytes(DistinctBytes::Single(ShardedBytes {
+                                    shards: Box::new(shards),
+                                }));
+                        }
+                    }
+                }
+                let distinct_held = shared_held.load(AtomicOrdering::Acquire);
+                groups.held = groups.held.saturating_add_signed(distinct_held);
+                if saw_non_empty {
+                    groups.check()?;
+                }
+            }
+            ParallelMode::LowCardGroupBy if workers > 1 => {
+                let mut ctx = lease.session().create_execution_ctx();
+                let mut stream = plan.stream(&lease, false, Some(workers))?;
+                let mut saw_non_empty = false;
+                while let Some(batch) = stream.next().await {
+                    watch.begin(Fault::SlowBatch)?;
+                    let batch = batch.map_err(read_error)?;
+                    let rows = batch.len();
+                    groups.update(batch, &mut ctx)?;
+                    if rows > 0 {
+                        saw_non_empty = true;
+                        break;
+                    }
+                }
+                if saw_non_empty && groups.is_low_card_dense() {
+                    let dtype = plan.dtype().clone();
+                    let session = lease.session().clone();
+                    let specs = Arc::new(aggregates);
+                    let pool: Arc<Mutex<Vec<Groups>>> =
+                        Arc::new(Mutex::new(Vec::with_capacity(workers)));
+                    let spilled = Arc::new(AtomicBool::new(false));
+                    let watch_map = watch.clone();
+                    let pool_map = pool.clone();
+                    let spilled_map = spilled.clone();
+                    let mut tasks = stream
+                        .map(move |batch| {
+                            let session = session.clone();
+                            let dtype = dtype.clone();
+                            let specs = specs.clone();
+                            let watch = watch_map.clone();
+                            let pool = pool_map.clone();
+                            let spilled = spilled_map.clone();
+                            async move {
+                                let batch = batch.map_err(read_error)?;
+                                if batch.is_empty() {
+                                    return Ok::<LowCardWork, Atom>(LowCardWork::Updated);
+                                }
+                                if spilled.load(AtomicOrdering::Acquire) {
+                                    return Ok(LowCardWork::SpilledBatch(batch));
+                                }
+                                tokio::spawn(async move {
+                                    watch.check()?;
+                                    if spilled.load(AtomicOrdering::Acquire) {
+                                        return Ok(LowCardWork::SpilledBatch(batch));
+                                    }
+                                    let mut part = {
+                                        let popped = pool
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .pop();
+                                        match popped {
+                                            Some(existing) => existing,
+                                            None => {
+                                                Groups::new(&dtype, 1, (*specs).clone(), limits)
+                                                    .map_err(Refusal::code)?
+                                            }
+                                        }
+                                    };
+                                    let mut ctx = session.create_execution_ctx();
+                                    part.update(batch, &mut ctx)?;
+                                    if !part.is_low_card_worker_ok() {
+                                        spilled.store(true, AtomicOrdering::Release);
+                                        return Ok(LowCardWork::SpilledPart(part));
+                                    }
+                                    pool.lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .push(part);
+                                    Ok::<LowCardWork, Atom>(LowCardWork::Updated)
+                                })
+                                .await
+                                .map_err(|_| atoms::internal())?
+                            }
+                        })
+                        .buffer_unordered(workers);
+                    while let Some(result) = tasks.next().await {
+                        watch.begin(Fault::SlowBatch)?;
+                        match result? {
+                            LowCardWork::Updated => {}
+                            LowCardWork::SpilledPart(part) => {
+                                groups.merge(part, &watch, &mut ctx)?;
+                            }
+                            LowCardWork::SpilledBatch(batch) => {
+                                groups.update(batch, &mut ctx)?;
+                            }
+                        }
+                        if spilled.load(AtomicOrdering::Acquire) {
+                            let drained = {
+                                let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+                                std::mem::take(&mut *guard)
+                            };
+                            for part in drained {
+                                groups.merge(part, &watch, &mut ctx)?;
+                            }
+                        }
+                    }
+                    drop(tasks);
+                    let remaining = {
+                        let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+                        std::mem::take(&mut *guard)
+                    };
+                    for part in remaining {
+                        groups.merge(part, &watch, &mut ctx)?;
+                    }
+                } else {
+                    while let Some(batch) = stream.next().await {
+                        watch.begin(Fault::SlowBatch)?;
+                        groups.update(batch.map_err(read_error)?, &mut ctx)?;
+                    }
+                }
+            }
+            _ => {
+                let mut ctx = lease.session().create_execution_ctx();
+                let mut stream = plan.stream(&lease, false, None)?;
+                while let Some(batch) = stream.next().await {
+                    watch.begin(Fault::SlowBatch)?;
+                    groups.update(batch.map_err(read_error)?, &mut ctx)?;
+                }
             }
         }
         Ok(Partial::new(groups))
