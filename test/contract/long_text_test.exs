@@ -90,4 +90,26 @@ defmodule Vortex.LongTextTest do
     {_, size} = round_trip(table)
     assert size < 700_000
   end
+
+  test "distinct values of several megabytes share one dictionary" do
+    values = List.to_tuple(for _ <- 1..1_000, do: noise(4_000))
+
+    for compression <- [:default, :compact] do
+      rows = for(i <- 1..4_000, do: elem(values, rem(i * 7, 1_000)))
+      {_, size} = round_trip(Array.from_columns!(t: rows), compression: compression)
+      # A dictionary of 2 MiB is full before anything repeats, which gives 12 MB.
+      assert size < 3_500_000
+    end
+  end
+
+  test "repeated text with nulls, as binaries, and in all editions" do
+    for share <- [20, 300] do
+      values = List.to_tuple(for _ <- 1..share, do: noise(2_000))
+      text = for i <- 1..700, do: if(rem(i, 5) > 0, do: elem(values, rem(i * i, share)))
+      types = [t: {:nullable, :utf8}, b: {:nullable, :binary}, n: :i64]
+      table = Array.from_columns!([t: text, b: text, n: Enum.to_list(1..700)], schema: types)
+      for edition <- @editions, do: round_trip(table, edition: edition)
+      round_trip(table, compression: :compact, chunk_rows: 100)
+    end
+  end
 end

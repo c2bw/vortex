@@ -5,9 +5,11 @@
 //! 8,192 rows of a block. With short text that is little work. With 4,000 bytes a row it
 //! compresses most of the column several times over, and mostly on one thread.
 //!
-//! [`LongText`] looks at the first rows of a column. If they are long and hardly any of them
-//! repeat, it writes blocks of a few megabytes, and picks the encoding of each from pieces of its
-//! rows. Any other column goes through the upstream writer and gives the same bytes as before.
+//! [`LongText`] looks at the first rows of a column. If they are long, it writes blocks of a few
+//! megabytes, and picks the encoding of each from pieces of its rows. If some of them repeat, it
+//! writes dictionaries as upstream does, but finds that out from hashes and compresses only the
+//! distinct values. A column of short text goes through the upstream writer and gives the same
+//! bytes as before.
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -15,7 +17,9 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use futures::StreamExt;
 use hashbrown::{DefaultHashBuilder, HashSet};
-use vortex::array::arrays::{ChunkedArray, VarBinViewArray};
+use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::arrays::{ChunkedArray, DictArray, VarBinViewArray};
+use vortex::array::builders::dict::dict_encode_by_frequency;
 use vortex::array::{ArrayId, ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
@@ -30,6 +34,7 @@ use vortex_btrblocks::{
     ArrayAndStats, BtrBlocksCompressor, BtrBlocksCompressorBuilder, CompressionSession,
     CompressorContext, Encoded, GenerateStatsOptions, Scheme, SchemeExt,
 };
+use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::{
     AncestorExclusion, CompressionEstimate, DeferredEstimate, DescendantExclusion, EstimateVerdict,
 };
@@ -41,7 +46,7 @@ const LONG: usize = 256;
 /// Bytes of long text in a block. An encoding learns a better dictionary from more text, but one
 /// thread writes the whole block.
 pub const BLOCK_BYTES: usize = 6 * 1024 * 1024;
-/// A dictionary can not save more than one value in this many.
+/// Text repeats if a dictionary saves more than one in this many bytes.
 const FEW_REPEATS: usize = 32;
 /// Bytes, and bytes of a row, from which the encoding of a block is picked.
 const SAMPLE_BYTES: usize = 512 * 1024;
@@ -51,19 +56,30 @@ pub fn is_text(dtype: &DType) -> bool {
     matches!(dtype, DType::Utf8(_) | DType::Binary(_))
 }
 
-/// Picks between two writers of a text column.
+/// The long text of a column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Long {
+    /// Hardly any of it repeats. Has the average bytes of a value.
+    Distinct(usize),
+    Repeating,
+    /// A dictionary of `BLOCK_BYTES` saves at least half of it. A larger dictionary makes the
+    /// file smaller, but takes longer to read for a single row, so it has to be worth it.
+    MostlyRepeating,
+}
+
+/// Picks the writer of a text column.
 pub struct LongText {
     /// Writes a column as upstream does.
     short: Arc<dyn LayoutStrategy>,
-    /// Makes the writer of long text, given the average bytes of a value.
+    /// Makes the writer of long text.
     #[allow(clippy::type_complexity)]
-    long: Box<dyn Fn(usize) -> Arc<dyn LayoutStrategy> + Send + Sync>,
+    long: Box<dyn Fn(Long) -> Arc<dyn LayoutStrategy> + Send + Sync>,
 }
 
 impl LongText {
     pub fn new(
         short: Arc<dyn LayoutStrategy>,
-        long: impl Fn(usize) -> Arc<dyn LayoutStrategy> + Send + Sync + 'static,
+        long: impl Fn(Long) -> Arc<dyn LayoutStrategy> + Send + Sync + 'static,
     ) -> Self {
         Self {
             short,
@@ -93,19 +109,20 @@ impl LayoutStrategy for LongText {
             rows += chunk.len();
             first.push((id, chunk));
         }
-        let length = if is_text(&dtype) && rows > 0 {
+        let long = if is_text(&dtype) && rows > 0 {
             let chunks: Vec<_> = first.iter().map(|(_, chunk)| chunk.clone()).collect();
             let probe = ChunkedArray::try_new(chunks, dtype.clone())?
                 .into_array()
                 .slice(0..rows.min(PROBE_ROWS))?;
             let mut ctx = session.create_execution_ctx();
-            Values::new(&probe, &mut ctx)?.long_and_distinct()
+            // A dictionary starts again when it is full.
+            Values::new(&probe, &mut ctx)?.long(BLOCK_BYTES)
         } else {
             None
         };
         let stream = futures::stream::iter(first.into_iter().map(Ok)).chain(stream);
         let stream = SequentialStreamAdapter::new(dtype, stream).sendable();
-        let long = length.map(|length| (self.long)(length));
+        let long = long.map(|long| (self.long)(long));
         long.as_ref()
             .unwrap_or(&self.short)
             .write_stream(ctx, segment_sink, stream, eof, session)
@@ -146,27 +163,35 @@ impl Values {
         }
     }
 
-    /// The average length of long values of which hardly any repeat.
-    fn long_and_distinct(&self) -> Option<usize> {
-        let count = self.valid.len();
-        let length = self.bytes.checked_div(count)?;
+    /// Whether the values are long, and repeat until `limit` bytes of distinct ones.
+    fn long(&self, limit: usize) -> Option<Long> {
+        let length = self.bytes.checked_div(self.valid.len())?;
         if length < LONG {
             return None;
         }
         let build = DefaultHashBuilder::default();
-        let mut seen = HashSet::with_capacity(count);
-        let mut repeats = 0;
+        let mut seen = HashSet::with_capacity(self.valid.len());
+        let (mut distinct, mut repeated) = (0, 0);
         for &row in &self.valid {
+            let value = self.value(row);
             let mut hasher = build.build_hasher();
-            hasher.write(self.value(row));
-            if !seen.insert(hasher.finish()) {
-                repeats += 1;
-                if repeats > count / FEW_REPEATS {
-                    return None;
+            hasher.write(value);
+            if seen.insert(hasher.finish()) {
+                distinct += value.len();
+                if distinct > limit {
+                    break;
                 }
+            } else {
+                repeated += value.len();
             }
         }
-        Some(length)
+        Some(if repeated >= distinct {
+            Long::MostlyRepeating
+        } else if repeated > (distinct + repeated) / FEW_REPEATS {
+            Long::Repeating
+        } else {
+            Long::Distinct(length)
+        })
     }
 
     /// Pieces of values from all over the array.
@@ -267,8 +292,10 @@ static PICKED: LazyLock<Vec<Picked>> = LazyLock::new(|| {
 
 /// Compresses blocks of long text with the encoding that is best for a sample of them.
 pub struct LongTextCompressor {
-    /// Compresses everything else.
+    /// Compresses short text and statistics.
     full: BtrBlocksCompressor,
+    /// Compresses the codes of a dictionary, for which another dictionary is of no use.
+    codes: BtrBlocksCompressor,
     /// Leaves the text as it is.
     plain: BtrBlocksCompressor,
     candidates: Vec<(&'static Picked, BtrBlocksCompressor)>,
@@ -292,6 +319,10 @@ impl LongTextCompressor {
             .exclude_schemes(PICKED.iter().map(SchemeExt::id).chain(dictionaries));
         Self {
             full: builder.clone().build(),
+            codes: builder
+                .clone()
+                .exclude_schemes([IntDictScheme.id()])
+                .build(),
             candidates: PICKED
                 .iter()
                 .map(|scheme| (scheme, plain.clone().with_new_scheme(scheme).build()))
@@ -301,15 +332,14 @@ impl LongTextCompressor {
     }
 }
 
-impl CompressorPlugin for LongTextCompressor {
-    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        if !is_text(chunk.dtype()) {
-            return self.full.compress(chunk, ctx);
-        }
-        let values = Values::new(chunk, ctx)?;
-        if values.long_and_distinct().is_none() {
-            return self.full.compress(chunk, ctx);
-        }
+impl LongTextCompressor {
+    /// Compresses long text of which hardly any repeats.
+    fn distinct(
+        &self,
+        text: &ArrayRef,
+        values: &Values,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let sample = values.sample();
         let mut best = (self.plain.compress(&sample, ctx)?.nbytes(), &self.plain);
         for (scheme, compressor) in &self.candidates {
@@ -320,6 +350,33 @@ impl CompressorPlugin for LongTextCompressor {
                 best = (bytes, compressor);
             }
         }
-        best.1.compress(chunk, ctx)
+        best.1.compress(text, ctx)
     }
+}
+
+impl CompressorPlugin for LongTextCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        match chunk.dtype() {
+            DType::Utf8(_) | DType::Binary(_) => {}
+            DType::Primitive(..) => return self.codes.compress(chunk, ctx),
+            _ => return self.full.compress(chunk, ctx),
+        }
+        let values = Values::new(chunk, ctx)?;
+        match values.long(usize::MAX) {
+            None => self.full.compress(chunk, ctx),
+            Some(Long::Distinct(_)) => self.distinct(chunk, &values, ctx),
+            Some(Long::Repeating | Long::MostlyRepeating) => {
+                let dictionary = dict_encode_by_frequency(chunk, ctx)?;
+                let distinct = Values::new(dictionary.values(), ctx)?;
+                let distinct = self.distinct(dictionary.values(), &distinct, ctx)?;
+                let codes = self.codes.compress(dictionary.codes(), ctx)?;
+                Ok(DictArray::try_new(codes, distinct)?.into_array())
+            }
+        }
+    }
+}
+
+/// Tells the upstream writer to use a dictionary, by giving it one.
+pub fn dictionary(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    Ok(dict_encode_by_frequency(chunk, ctx)?.into_array())
 }

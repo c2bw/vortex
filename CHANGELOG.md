@@ -11,6 +11,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Fixed**: `Vortex.group_by/4` of a file by one integer key gave the groups in a varying order. They now come in the order in which they first appear, as documented.
 - **Improved**: `Vortex.group_by/4` by text, or by several keys, is three to five times faster when there are few groups, as threads now number the keys of each batch. Peak memory can be 10 to 20 MB higher.
 - **Fixed**: On a busy machine, up to 100 MB of free native memory could stay with the library after its work was done. All of its threads now give theirs back.
+- **Improved**: Long text of which some repeats is written three to ten times faster. If at least half of it repeats, the file can also be several times smaller, while reading a single row can take twice as long.
 
 ## 0.1.6 (2026-12-25)
 

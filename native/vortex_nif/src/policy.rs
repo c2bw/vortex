@@ -201,17 +201,35 @@ impl Policy {
         let rows = self.rows;
         // A block has at least half of its bytes, so that small ones are merged.
         let bytes = self.bytes.max(block.unwrap_or(0) as u64 / 2);
+        let codes = self.bytes;
         let session = session.clone();
-        Arc::new(text::LongText::new(short, move |length| {
-            WriteStrategyBuilder::from_session(&session)
-                .with_row_block_size(block.map_or(rows, |block| rows.min(block / length).max(1)))
-                .with_data_block_target_bytes(Some(bytes))
-                .with_compressor(text::LongTextCompressor::new(
-                    &compression.builder(&session),
-                ))
-                // Hardly any value repeats, so there is no dictionary to look for.
-                .with_probe_compressor(|chunk: &ArrayRef, _: &mut ExecutionCtx| Ok(chunk.clone()))
-                .build()
+        Arc::new(text::LongText::new(short, move |long| {
+            let builder = WriteStrategyBuilder::from_session(&session).with_compressor(
+                text::LongTextCompressor::new(&compression.builder(&session)),
+            );
+            match long {
+                text::Long::Distinct(length) => builder
+                    .with_row_block_size(
+                        block.map_or(rows, |block| rows.min(block / length).max(1)),
+                    )
+                    .with_data_block_target_bytes(Some(bytes))
+                    // There is no dictionary to look for.
+                    .with_probe_compressor(|chunk: &ArrayRef, _: &mut ExecutionCtx| {
+                        Ok(chunk.clone())
+                    })
+                    .build(),
+                text::Long::Repeating | text::Long::MostlyRepeating => {
+                    let builder = builder
+                        .with_row_block_size(rows)
+                        .with_data_block_target_bytes(Some(codes))
+                        .with_probe_compressor(text::dictionary);
+                    if long == text::Long::MostlyRepeating {
+                        builder.with_dict_max_bytes(text::BLOCK_BYTES).build()
+                    } else {
+                        builder.build()
+                    }
+                }
+            }
         }))
     }
 
