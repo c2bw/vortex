@@ -819,6 +819,7 @@ fn decode_bool_raw(head: ERL_NIF_TERM, raw_atoms: &RawAtoms) -> Result<Option<bo
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn decode_varbin_raw(
     env: Env<'_>,
     raw_env: *mut ErlNifEnv,
@@ -1940,6 +1941,7 @@ impl ColBuilder {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_term(
         &mut self,
         env: Env<'_>,

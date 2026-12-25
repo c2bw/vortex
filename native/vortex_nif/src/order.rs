@@ -451,9 +451,9 @@ fn extract_primary_u32(
                 vortex::dtype::DecimalType::I8 => {
                     let buf = dec.buffer::<i8>();
                     let slice = buf.as_slice();
-                    for r in 0..rows {
+                    for (r, &value) in slice.iter().enumerate().take(rows) {
                         if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(slice[r])) ^ flip, r as u32));
+                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
                         } else if need_nulls {
                             nulls.push(r as u32);
                         }
@@ -462,9 +462,9 @@ fn extract_primary_u32(
                 vortex::dtype::DecimalType::I16 => {
                     let buf = dec.buffer::<i16>();
                     let slice = buf.as_slice();
-                    for r in 0..rows {
+                    for (r, &value) in slice.iter().enumerate().take(rows) {
                         if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(slice[r])) ^ flip, r as u32));
+                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
                         } else if need_nulls {
                             nulls.push(r as u32);
                         }
@@ -473,9 +473,9 @@ fn extract_primary_u32(
                 vortex::dtype::DecimalType::I32 => {
                     let buf = dec.buffer::<i32>();
                     let slice = buf.as_slice();
-                    for r in 0..rows {
+                    for (r, &value) in slice.iter().enumerate().take(rows) {
                         if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(slice[r])) ^ flip, r as u32));
+                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
                         } else if need_nulls {
                             nulls.push(r as u32);
                         }
@@ -484,9 +484,9 @@ fn extract_primary_u32(
                 vortex::dtype::DecimalType::I64 => {
                     let buf = dec.buffer::<i64>();
                     let slice = buf.as_slice();
-                    for r in 0..rows {
+                    for (r, &value) in slice.iter().enumerate().take(rows) {
                         if all || column.valid.value(r) {
-                            valid_out.push((from_signed(slice[r]) ^ flip, r as u32));
+                            valid_out.push((from_signed(value) ^ flip, r as u32));
                         } else if need_nulls {
                             nulls.push(r as u32);
                         }

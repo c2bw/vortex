@@ -625,6 +625,9 @@ defmodule Vortex.Array do
   @doc """
   Gathers positions in request order, retaining duplicates.
 
+  Positions are a list, a range such as `0..99//10`, or a binary of unsigned 64-bit
+  little-endian integers.
+
   `:max_rows` bounds the number of requested positions. `:max_bytes` bounds the
   index working memory (24 bytes per position), the estimated physical size of the
   gathered rows and the logical decoded size after duplicates are restored. A
@@ -637,7 +640,7 @@ defmodule Vortex.Array do
       when is_list(indices) or is_binary(indices) or is_struct(indices, Range) do
     {limits, _} = Options.limits!(opts)
 
-    case encode_take_indices(indices) do
+    case encode_positions(indices) do
       {:ok, encoded} ->
         case Native.array_take(array.reference, encoded, limits) |> from_native(:take) do
           {:error, %Error{code: :resource_limit}} = error ->
@@ -652,10 +655,11 @@ defmodule Vortex.Array do
     end
   end
 
-  defp encode_take_indices(indices) when is_list(indices) or is_binary(indices),
+  @doc false
+  def encode_positions(indices) when is_list(indices) or is_binary(indices),
     do: {:ok, indices}
 
-  defp encode_take_indices(%Range{first: first, step: step} = range) do
+  def encode_positions(%Range{first: first, step: step} = range) do
     count = Range.size(range)
 
     cond do

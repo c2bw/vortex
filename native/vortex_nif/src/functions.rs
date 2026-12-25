@@ -265,12 +265,12 @@ impl ScalarFnVTable for Call {
                         None => Scalar::null(dtype),
                         Some(text) => {
                             let s = text.as_str();
-                            let out = if *function == Function::Trim {
+
+                            if *function == Function::Trim {
                                 Scalar::utf8(s.trim(), dtype.nullability())
                             } else {
                                 Scalar::utf8(s.to_uppercase(), dtype.nullability())
-                            };
-                            out
+                            }
                         }
                     };
                     return Ok(ConstantArray::new(value, rows).into_array());

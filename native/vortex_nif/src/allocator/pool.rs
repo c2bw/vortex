@@ -26,7 +26,7 @@ const CLASSES: usize = 1 + 4 * (MAX.ilog2() - MIN.ilog2()) as usize;
 /// In steady state, `take()` transitions `ptr -> RESERVED` and `put()` transitions
 /// `RESERVED -> ptr` without ever touching the global `CACHED` counter.
 const UNRESERVED: *mut u8 = null_mut();
-const RESERVED: *mut u8 = 1usize as *mut u8;
+const RESERVED: *mut u8 = std::ptr::dangling_mut::<u8>();
 
 #[repr(align(128))]
 struct AlignedAtomicUsize(AtomicUsize);
@@ -62,12 +62,12 @@ fn is_block(ptr: *mut u8) -> bool {
 #[cold]
 fn reclaim_reserved(skip_class: usize, needed: usize) -> usize {
     let mut reclaimed = 0usize;
-    for index in 0..CLASSES {
+    for (index, bin) in BINS.iter().enumerate() {
         if index == skip_class {
             continue;
         }
         let size = Class(index).layout().size();
-        for slot in &BINS[index].slots {
+        for slot in &bin.slots {
             if slot.0.load(Ordering::Relaxed) == RESERVED
                 && slot
                     .0
@@ -157,12 +157,11 @@ impl Class {
             return false;
         };
         let size = self.layout().size();
-        if CACHED.0.load(Ordering::Relaxed) > BUDGET - size {
-            if reclaim_reserved(self.0, size) == 0
-                && CACHED.0.load(Ordering::Relaxed) > BUDGET - size
-            {
-                return false;
-            }
+        if CACHED.0.load(Ordering::Relaxed) > BUDGET - size
+            && reclaim_reserved(self.0, size) == 0
+            && CACHED.0.load(Ordering::Relaxed) > BUDGET - size
+        {
+            return false;
         }
         let prev = CACHED.0.fetch_add(size, Ordering::Relaxed);
         if prev > BUDGET - size {
@@ -186,9 +185,8 @@ impl Class {
 }
 
 pub(super) fn drain() {
-    for index in 0..CLASSES {
+    for (index, bin) in BINS.iter().enumerate() {
         let class = Class(index);
-        let bin = &BINS[index];
         let layout = class.layout();
         let size = layout.size();
         for slot in &bin.slots {

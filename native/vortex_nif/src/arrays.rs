@@ -126,7 +126,7 @@ fn array_field(array: ResourceArc<Array>, name: String) -> Result<EncodedArray, 
                 return Ok(EncodedArray::new(field.clone()));
             }
             if let Some(chunked) = array.0.as_opt::<Chunked>() {
-                let chunks = ChunkedArraySlotsExt::chunks(&chunked);
+                let chunks = ChunkedArraySlotsExt::chunks(chunked);
                 if chunks.iter().all(|c| c.is::<Struct>()) {
                     let field_dtype = struct_fields
                         .field_by_index(idx)

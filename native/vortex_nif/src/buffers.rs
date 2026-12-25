@@ -71,6 +71,7 @@ fn fill_bytes(dst: &mut [u8], width: usize, fill: Option<&[u8]>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_mask<'a>(
     env: Env<'a>,
     mask: &Mask,
@@ -193,7 +194,7 @@ fn write_column<'a>(
         return Ok(());
     }
     if let Some(chunked) = array.as_opt::<Chunked>() {
-        for chunk in ChunkedArraySlotsExt::chunks(&chunked).iter() {
+        for chunk in ChunkedArraySlotsExt::chunks(chunked).iter() {
             write_column(
                 env, chunk, position, stride, width, per_row, elements, fill, data, validity,
                 row_offset, ctx,

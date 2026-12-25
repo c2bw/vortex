@@ -535,7 +535,7 @@ fn prepend_array_to_list(
         return Err(atoms::resource_limit());
     }
     if let Some(chunked) = array.as_opt::<Chunked>() {
-        let chunks = ChunkedArraySlotsExt::chunks(&chunked);
+        let chunks = ChunkedArraySlotsExt::chunks(chunked);
         for index in (0..chunks.len()).rev() {
             let Some(chunk) = chunks.get(index) else {
                 continue;
@@ -872,7 +872,7 @@ fn append_raw_terms(
         return Err(atoms::resource_limit());
     }
     if let Some(chunked) = array.as_opt::<Chunked>() {
-        for chunk in ChunkedArraySlotsExt::chunks(&chunked).iter() {
+        for chunk in ChunkedArraySlotsExt::chunks(chunked).iter() {
             append_raw_terms(env, chunk, raw, budget, depth, ctx, out)?;
         }
         return Ok(());

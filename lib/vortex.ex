@@ -843,6 +843,9 @@ defmodule Vortex do
   @doc """
   Takes zero-based positions from a file, preserving requested order and duplicates.
 
+  Positions are a list, a range such as `0..99//10`, or a binary of unsigned 64-bit
+  little-endian integers.
+
   Only the sorted unique positions are read upstream. `:max_rows` bounds the number of
   requested positions. `:max_bytes` bounds index working memory, the estimated physical
   size of the gathered unique rows and the logical decoded size after multiplicity is
@@ -858,7 +861,7 @@ defmodule Vortex do
 
     Telemetry.span(:take, file.source, fn ->
       Telemetry.with_storage(file.storage, :take, fn ->
-        case encode_take_indices(indices) do
+        case Array.encode_positions(indices) do
           {:ok, encoded} ->
             do_take(file, encoded, limits, timeout)
             |> Array.from_native(:take)
@@ -892,17 +895,6 @@ defmodule Vortex do
         :timeout,
         file.session
       )
-    end
-  end
-
-  defp encode_take_indices(indices) when is_list(indices) or is_binary(indices),
-    do: {:ok, indices}
-
-  defp encode_take_indices(%Range{first: first, last: last, step: step} = range) do
-    case Range.size(range) do
-      0 -> {:ok, []}
-      count when first >= 0 and last >= 0 -> {:ok, {:range, first, count, step}}
-      _ -> {:error, Error.new(:out_of_bounds, :take)}
     end
   end
 

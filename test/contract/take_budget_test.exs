@@ -82,6 +82,35 @@ defmodule Vortex.TakeBudgetTest do
     assert {:error, %Error{code: :resource_limit}} = Vortex.take(file, indices, max_rows: 7)
   end
 
+  test "ranges and binaries take the same rows as lists", %{opened: file, table: table} do
+    {:ok, session} = Vortex.Session.new()
+    session_file = Vortex.open!({:binary, Array.to_binary!(table)}, session: session)
+
+    takes = [
+      &Array.take(table, &1),
+      &Vortex.take(file, &1),
+      &Vortex.take(session_file, &1)
+    ]
+
+    for take <- takes do
+      for range <- [2..5, 5..1//-2, 0..99//10, 5..1//1, 4..-1//-2, -1..-5//1] do
+        {:ok, expected} = take.(Enum.to_list(range))
+        assert {:ok, taken} = take.(range)
+        assert Array.to_rows!(taken) == Array.to_rows!(expected)
+      end
+
+      {:ok, expected} = take.([7, 0, 7])
+      assert {:ok, taken} = take.(<<7::little-64, 0::little-64, 7::little-64>>)
+      assert Array.to_rows!(taken) == Array.to_rows!(expected)
+
+      for invalid <- [95..100, -1..2, 2..-1//-1, <<100::little-64>>, <<1, 2, 3>>] do
+        assert {:error, %Error{code: :out_of_bounds, operation: :take}} = take.(invalid)
+      end
+
+      assert {:error, %Error{code: :resource_limit}} = take.(0..10_000_000_000)
+    end
+  end
+
   test "M2 logical byte boundary is exact for both public take routes", %{dir: dir} do
     table =
       Array.from_columns!([{"text", ["", @big, nil]}], schema: [{"text", {:nullable, :utf8}}])

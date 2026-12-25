@@ -472,9 +472,9 @@
     "module": "Vortex",
     "name": "take",
     "specs": [
-      "take(Vortex.File.t(), [non_neg_integer()], keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
+      "take(Vortex.File.t(), [non_neg_integer()] | Range.t() | binary(), keyword()) ::\n  {:ok, Vortex.Array.t()} | {:error, Vortex.Error.t()}"
     ],
-    "documentation": "Takes zero-based positions from a file, preserving requested order and duplicates.\n\nOnly the sorted unique positions are read upstream. `:max_rows` bounds the number of\nrequested positions. `:max_bytes` bounds index working memory, the estimated physical\nsize of the gathered unique rows and the logical decoded size after multiplicity is\nrestored, so `take(file, List.duplicate(i, n))` counts row `i` `n` times. Exceeding any\nbound returns `resource_limit` without a partial value.\n",
+    "documentation": "Takes zero-based positions from a file, preserving requested order and duplicates.\n\nPositions are a list, a range such as `0..99//10`, or a binary of unsigned 64-bit\nlittle-endian integers.\n\nOnly the sorted unique positions are read upstream. `:max_rows` bounds the number of\nrequested positions. `:max_bytes` bounds index working memory, the estimated physical\nsize of the gathered unique rows and the logical decoded size after multiplicity is\nrestored, so `take(file, List.duplicate(i, n))` counts row `i` `n` times. Exceeding any\nbound returns `resource_limit` without a partial value.\n",
     "signatures": [
       "take(file, indices, opts \\\\ [])"
     ]
@@ -484,7 +484,7 @@
     "module": "Vortex",
     "name": "take!",
     "specs": [
-      "take!(Vortex.File.t(), [non_neg_integer()], keyword()) :: Vortex.Array.t()"
+      "take!(Vortex.File.t(), [non_neg_integer()] | Range.t() | binary(), keyword()) :: Vortex.Array.t()"
     ],
     "documentation": "Takes positions or raises a typed error. See `take/3`.",
     "signatures": [
@@ -1216,9 +1216,9 @@
     "module": "Vortex.Array",
     "name": "take",
     "specs": [
-      "take(t(), [non_neg_integer()], keyword()) :: {:ok, t()} | {:error, Vortex.Error.t()}"
+      "take(t(), [non_neg_integer()] | Range.t() | binary(), keyword()) ::\n  {:ok, t()} | {:error, Vortex.Error.t()}"
     ],
-    "documentation": "Gathers positions in request order, retaining duplicates.\n\n`:max_rows` bounds the number of requested positions. `:max_bytes` bounds the\nindex working memory (24 bytes per position), the estimated physical size of the\ngathered rows and the logical decoded size after duplicates are restored. A\nrepeated large value therefore counts once per requested position. See the\n\"Budgets\" section of the operations guide.\n",
+    "documentation": "Gathers positions in request order, retaining duplicates.\n\nPositions are a list, a range such as `0..99//10`, or a binary of unsigned 64-bit\nlittle-endian integers.\n\n`:max_rows` bounds the number of requested positions. `:max_bytes` bounds the\nindex working memory (24 bytes per position), the estimated physical size of the\ngathered rows and the logical decoded size after duplicates are restored. A\nrepeated large value therefore counts once per requested position. See the\n\"Budgets\" section of the operations guide.\n",
     "signatures": [
       "take(array, indices, opts \\\\ [])"
     ]
@@ -1228,7 +1228,7 @@
     "module": "Vortex.Array",
     "name": "take!",
     "specs": [
-      "take!(t(), [non_neg_integer()], keyword()) :: t()"
+      "take!(t(), [non_neg_integer()] | Range.t() | binary(), keyword()) :: t()"
     ],
     "documentation": "Gathers positions or raises a typed error.",
     "signatures": [

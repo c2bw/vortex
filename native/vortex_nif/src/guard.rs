@@ -127,7 +127,7 @@ impl ScalarFnVTable for NonZero {
         let has_zero = match_each_integer_ptype!(prim.ptype(), |T| {
             let slice = prim.as_slice::<T>();
             match valid.bit_buffer() {
-                AllOr::All => slice.iter().any(|&v| v == 0),
+                AllOr::All => slice.contains(&0),
                 AllOr::None => false,
                 AllOr::Some(bits) => bits.set_indices().any(|i| slice[i] == 0),
             }
