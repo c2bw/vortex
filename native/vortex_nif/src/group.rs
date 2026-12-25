@@ -19,8 +19,8 @@ use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::{
-    BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray,
-    StructArray, VarBinViewArray,
+    BoolArray, ChunkedArray, DecimalArray, Dict, ExtensionArray, FixedSizeListArray,
+    PrimitiveArray, StructArray, VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
@@ -38,6 +38,7 @@ use vortex::scalar::{DecimalValue, Scalar};
 
 use crate::compact::compact;
 use crate::hooks::Fault;
+use crate::keys::{Numbered, number};
 use crate::local::read_error;
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
@@ -51,11 +52,11 @@ const ARENA_SLAB_SIZE: usize = 64 * 1024;
 const DENSE_MAX_RANGE: usize = 262_144;
 const DENSE_UNCONDITIONAL_RANGE: usize = 4096;
 const MOMENTS_TILE: usize = 2048;
+/// Rows of a batch from which its share of distinct keys counts for the next ones.
+const MANY_KEYS_ROWS: usize = 1024;
 const DISTINCT_SHARDS: usize = 8;
 const DISTINCT_TILE: usize = 16_384;
 const DISTINCT_MERGE_PARALLEL_THRESHOLD: usize = 16_384;
-const LOW_CARD_PARALLEL_MAX_GROUPS: usize = 4096;
-const LOW_CARD_PARALLEL_MAX_SLOTS: usize = 16_384;
 
 static DISTINCT_SEED: OnceLock<u64> = OnceLock::new();
 static DISTINCT_BYTES_HASHER: OnceLock<DefaultHashBuilder> = OnceLock::new();
@@ -3966,44 +3967,9 @@ impl Groups {
             } else {
                 ParallelMode::Reduce
             }
-        } else if self.keys == 1
-            && matches!(self.index, Index::Fixed(ref fi) if fi.dense_eligible)
-            && self
-                .aggregates
-                .iter()
-                .all(|a| is_o1_order_insensitive(&a.state))
-        {
-            ParallelMode::LowCardGroupBy
         } else {
-            ParallelMode::None
+            ParallelMode::Ordered
         }
-    }
-
-    fn is_low_card_dense(&self) -> bool {
-        self.len <= LOW_CARD_PARALLEL_MAX_GROUPS
-            && matches!(
-                self.index,
-                Index::Fixed(ref fi)
-                    if matches!(
-                        fi.lookup,
-                        FixedLookup::Dense { ref slots, .. }
-                            if slots.len() <= LOW_CARD_PARALLEL_MAX_SLOTS
-                    )
-            )
-    }
-
-    fn is_low_card_worker_ok(&self) -> bool {
-        self.len <= LOW_CARD_PARALLEL_MAX_GROUPS
-            && matches!(
-                self.index,
-                Index::Fixed(ref fi)
-                    if matches!(fi.lookup, FixedLookup::Empty)
-                        || matches!(
-                            fi.lookup,
-                            FixedLookup::Dense { ref slots, .. }
-                                if slots.len() <= LOW_CARD_PARALLEL_MAX_SLOTS
-                        )
-            )
     }
 
     fn resize(&mut self) {
@@ -4143,36 +4109,85 @@ impl Groups {
     }
 
     fn update(&mut self, batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<(), Atom> {
-        let rows = batch.len();
-        if rows == 0 {
-            return Ok(());
-        }
-        let arrays = fields(batch, ctx)?;
-        let numbers = self.assign(&arrays[..self.keys], rows, ctx)?;
-        // Columns that several aggregates read are decoded once.
-        let mut columns: Vec<Option<Column>> = arrays.iter().map(|_| None).collect();
+        let batch = self.needs().prepare(batch, ctx)?;
+        self.apply(batch, &Watch::new(None), ctx)
+    }
+
+    /// What the aggregates read of each batch.
+    fn needs(&self) -> Needs {
+        let mut columns = Vec::new();
         for aggregate in &self.aggregates {
             if let Some((input, _)) = aggregate.input
                 && !matches!(
                     aggregate.state,
                     State::Count(_) | State::Values(_) | State::SharedSamples(_)
                 )
-                && columns[input].is_none()
+                && !columns.contains(&input)
             {
-                columns[input] = Some(Column::read(arrays[input].clone(), ctx)?);
+                columns.push(input);
             }
         }
-        let mut masks: Vec<Option<Mask>> = arrays.iter().map(|_| None).collect();
-        for filter in self.aggregates.iter().filter_map(|a| a.filter) {
-            if masks[filter].is_none() {
-                let bits = arrays[filter].clone().execute::<BoolArray>(ctx);
-                let mask = bits.and_then(|bits| bits.to_mask_fill_null_false(ctx));
-                masks[filter] = Some(mask.map_err(read_error)?);
-            }
+        let mut filters: Vec<usize> = self.aggregates.iter().filter_map(|a| a.filter).collect();
+        filters.sort_unstable();
+        filters.dedup();
+        Needs {
+            keys: self.keys,
+            columns,
+            filters,
+            many: AtomicBool::new(false),
+            partial: self.keys > 0
+                && self
+                    .aggregates
+                    .iter()
+                    .all(|aggregate| match aggregate.state {
+                        State::Floats(_) | State::Moments(_) => {
+                            matches!(self.index, Index::Fixed(ref index) if index.dense_eligible)
+                        }
+                        ref state => is_o1_order_insensitive(state),
+                    }),
         }
-        let group_slice = numbers.as_deref();
+    }
+
+    /// Adds a batch. Batches have to come in the order of their rows.
+    fn apply(
+        &mut self,
+        batch: Prepared,
+        watch: &Watch,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let Prepared {
+            rows,
+            arrays,
+            keys,
+            numbers,
+            columns,
+            masks,
+            partial,
+        } = batch;
+        if rows == 0 {
+            return Ok(());
+        }
+        let keyed = keys.first().map_or(rows, ArrayRef::len);
+        let groups = self.assign(&keys, keyed, ctx)?;
+        if let (Some(groups), Some(partial)) = (&groups, partial) {
+            for (aggregate, more) in self.aggregates.iter_mut().zip(partial) {
+                let held = aggregate.merge(more, groups, watch)?;
+                self.held = self.held.saturating_add_signed(held);
+            }
+            return self.check();
+        }
+        let numbers = match (groups, numbers) {
+            (Some(groups), Some(mut numbers)) => {
+                for number in &mut numbers {
+                    *number = groups[*number as usize];
+                }
+                Some(numbers)
+            }
+            (groups, _) => groups,
+        };
         for aggregate in &mut self.aggregates {
-            let held = aggregate.update(&columns, &arrays, &masks, group_slice, rows, ctx)?;
+            let held =
+                aggregate.update(&columns, &arrays, &masks, numbers.as_deref(), rows, ctx)?;
             self.held = self.held.saturating_add_signed(held);
         }
         self.check()
@@ -4361,6 +4376,136 @@ impl Groups {
     }
 }
 
+/// The columns that some aggregates read, and what to do with the keys.
+struct Needs {
+    keys: usize,
+    columns: Vec<usize>,
+    filters: Vec<usize>,
+    /// Whether a batch had so many keys that numbering its rows on their own did not help.
+    many: AtomicBool,
+    /// Whether aggregates can be computed for each batch and merged. The last digits of a sum of
+    /// floats could change, so those are only merged for one integer key, as they always were.
+    partial: bool,
+}
+
+/// A decoded batch, with everything done that does not depend on the batches before it.
+struct Prepared {
+    rows: usize,
+    arrays: Vec<ArrayRef>,
+    /// The keys of each number in `numbers`, or of each row without those.
+    keys: Vec<ArrayRef>,
+    numbers: Option<Vec<u32>>,
+    // Columns that several aggregates read are decoded once.
+    columns: Vec<Option<Column>>,
+    masks: Vec<Option<Mask>>,
+    /// The aggregates of each number, instead of `columns`.
+    partial: Option<Vec<Aggregate>>,
+}
+
+fn decoded(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
+    let canonical = array.clone().execute::<Canonical>(ctx);
+    Ok(canonical.map_err(read_error)?.into_array())
+}
+
+impl Needs {
+    fn prepare(&self, batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Prepared, Atom> {
+        let rows = batch.len();
+        let arrays = if rows == 0 {
+            Vec::new()
+        } else {
+            fields(batch, ctx)?
+        };
+        let mut columns: Vec<Option<Column>> = arrays.iter().map(|_| None).collect();
+        let mut masks: Vec<Option<Mask>> = arrays.iter().map(|_| None).collect();
+        let mut prepared = Prepared {
+            rows,
+            keys: arrays.iter().take(self.keys).cloned().collect(),
+            arrays,
+            numbers: None,
+            columns: Vec::new(),
+            masks: Vec::new(),
+            partial: None,
+        };
+        if rows == 0 {
+            return Ok(prepared);
+        }
+        for &input in &self.columns {
+            columns[input] = Some(Column::read(prepared.arrays[input].clone(), ctx)?);
+        }
+        for &filter in &self.filters {
+            let bits = prepared.arrays[filter].clone().execute::<BoolArray>(ctx);
+            let mask = bits.and_then(|bits| bits.to_mask_fill_null_false(ctx));
+            masks[filter] = Some(mask.map_err(read_error)?);
+        }
+        // Last, so that the keys are still in the cache when their groups are looked up.
+        for key in &mut prepared.keys {
+            // Both the numbers and the groups read the keys. Dictionaries are read as they are.
+            if !key.is::<Dict>() {
+                *key = decoded(key, ctx)?;
+            }
+        }
+        if self.keys > 0 {
+            let numbered = if self.many.load(AtomicOrdering::Relaxed) {
+                None
+            } else {
+                number(&prepared.keys, rows, ctx)?
+            };
+            if let Some(Numbered { numbers, firsts }) = numbered {
+                let firsts = row_indices_u32(firsts);
+                for key in &mut prepared.keys {
+                    let first = key.take(firsts.clone());
+                    *key = first
+                        .and_then(|key| compact(key, ctx))
+                        .map_err(read_error)?;
+                }
+                prepared.numbers = Some(numbers);
+            } else {
+                // A few rows say little about the next batches.
+                if rows >= MANY_KEYS_ROWS {
+                    self.many.store(true, AtomicOrdering::Relaxed);
+                }
+                for key in &mut prepared.keys {
+                    if key.is::<Dict>() {
+                        *key = decoded(key, ctx)?;
+                    }
+                }
+            }
+        }
+        prepared.columns = columns;
+        prepared.masks = masks;
+        Ok(prepared)
+    }
+}
+
+impl Prepared {
+    /// Computes `aggregates` for each number of the batch.
+    fn aggregate(
+        &mut self,
+        mut aggregates: Vec<Aggregate>,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let count = self.keys.first().map_or(0, ArrayRef::len);
+        let numbers = self.numbers.as_deref();
+        for aggregate in &mut aggregates {
+            aggregate.state.resize(count);
+            aggregate.update(
+                &self.columns,
+                &self.arrays,
+                &self.masks,
+                numbers,
+                self.rows,
+                ctx,
+            )?;
+        }
+        self.partial = Some(aggregates);
+        // The columns are not needed any more, and batches wait for the ones before them.
+        self.columns = Vec::new();
+        self.arrays = Vec::new();
+        self.numbers = None;
+        Ok(())
+    }
+}
+
 /// Something that a later step uses up, with its share of the runtime counters.
 pub struct Slot<T>(Mutex<Option<(T, stats::Tracked)>>);
 
@@ -4410,7 +4555,8 @@ enum ParallelMode {
     None,
     Reduce,
     Distinct,
-    LowCardGroupBy,
+    /// Workers decode the batches and number their keys. The groups take them in order.
+    Ordered,
 }
 
 fn is_o1_order_insensitive(state: &State) -> bool {
@@ -4445,12 +4591,6 @@ struct O1Template {
     filter: Option<usize>,
     share: f64,
     needs_column: bool,
-}
-
-enum LowCardWork {
-    Updated,
-    SpilledPart(Groups),
-    SpilledBatch(ArrayRef),
 }
 
 /// Aggregates the rows of a plan whose projection holds `keys` key columns, then the inputs.
@@ -4738,114 +4878,40 @@ fn scan_group(
                     groups.check()?;
                 }
             }
-            ParallelMode::LowCardGroupBy if workers > 1 => {
+            ParallelMode::Ordered if workers > 1 => {
+                let needs = Arc::new(groups.needs());
+                let (specs, dtype) = (Arc::new(aggregates), plan.dtype().clone());
+                let session = lease.session().clone();
+                let watch_map = watch.clone();
+                let mut batches = plan
+                    .stream(&lease, false, Some(workers))?
+                    .map(move |batch| {
+                        let (needs, session) = (needs.clone(), session.clone());
+                        let (specs, dtype) = (specs.clone(), dtype.clone());
+                        let watch = watch_map.clone();
+                        async move {
+                            let batch = batch.map_err(read_error)?;
+                            tokio::spawn(async move {
+                                watch.check()?;
+                                let mut ctx = session.create_execution_ctx();
+                                let mut batch = needs.prepare(batch, &mut ctx)?;
+                                if needs.partial && batch.numbers.is_some() {
+                                    // Without keys, there is nothing to look up.
+                                    let groups = Groups::new(&dtype, 0, (*specs).clone(), limits)
+                                        .map_err(Refusal::code)?;
+                                    batch.aggregate(groups.aggregates, &mut ctx)?;
+                                }
+                                Ok::<Prepared, Atom>(batch)
+                            })
+                            .await
+                            .map_err(|_| atoms::internal())?
+                        }
+                    })
+                    .buffered(workers);
                 let mut ctx = lease.session().create_execution_ctx();
-                let mut stream = plan.stream(&lease, false, Some(workers))?;
-                let mut saw_non_empty = false;
-                while let Some(batch) = stream.next().await {
+                while let Some(batch) = batches.next().await {
                     watch.begin(Fault::SlowBatch)?;
-                    let batch = batch.map_err(read_error)?;
-                    let rows = batch.len();
-                    groups.update(batch, &mut ctx)?;
-                    if rows > 0 {
-                        saw_non_empty = true;
-                        break;
-                    }
-                }
-                if saw_non_empty && groups.is_low_card_dense() {
-                    let dtype = plan.dtype().clone();
-                    let session = lease.session().clone();
-                    let specs = Arc::new(aggregates);
-                    let pool: Arc<Mutex<Vec<Groups>>> =
-                        Arc::new(Mutex::new(Vec::with_capacity(workers)));
-                    let spilled = Arc::new(AtomicBool::new(false));
-                    let watch_map = watch.clone();
-                    let pool_map = pool.clone();
-                    let spilled_map = spilled.clone();
-                    let mut tasks = stream
-                        .map(move |batch| {
-                            let session = session.clone();
-                            let dtype = dtype.clone();
-                            let specs = specs.clone();
-                            let watch = watch_map.clone();
-                            let pool = pool_map.clone();
-                            let spilled = spilled_map.clone();
-                            async move {
-                                let batch = batch.map_err(read_error)?;
-                                if batch.is_empty() {
-                                    return Ok::<LowCardWork, Atom>(LowCardWork::Updated);
-                                }
-                                if spilled.load(AtomicOrdering::Acquire) {
-                                    return Ok(LowCardWork::SpilledBatch(batch));
-                                }
-                                tokio::spawn(async move {
-                                    watch.check()?;
-                                    if spilled.load(AtomicOrdering::Acquire) {
-                                        return Ok(LowCardWork::SpilledBatch(batch));
-                                    }
-                                    let mut part = {
-                                        let popped = pool
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner)
-                                            .pop();
-                                        match popped {
-                                            Some(existing) => existing,
-                                            None => {
-                                                Groups::new(&dtype, 1, (*specs).clone(), limits)
-                                                    .map_err(Refusal::code)?
-                                            }
-                                        }
-                                    };
-                                    let mut ctx = session.create_execution_ctx();
-                                    part.update(batch, &mut ctx)?;
-                                    if !part.is_low_card_worker_ok() {
-                                        spilled.store(true, AtomicOrdering::Release);
-                                        return Ok(LowCardWork::SpilledPart(part));
-                                    }
-                                    pool.lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .push(part);
-                                    Ok::<LowCardWork, Atom>(LowCardWork::Updated)
-                                })
-                                .await
-                                .map_err(|_| atoms::internal())?
-                            }
-                        })
-                        .buffer_unordered(workers);
-                    while let Some(result) = tasks.next().await {
-                        watch.begin(Fault::SlowBatch)?;
-                        match result? {
-                            LowCardWork::Updated => {}
-                            LowCardWork::SpilledPart(part) => {
-                                groups.merge(part, &watch, &mut ctx)?;
-                            }
-                            LowCardWork::SpilledBatch(batch) => {
-                                groups.update(batch, &mut ctx)?;
-                            }
-                        }
-                        if spilled.load(AtomicOrdering::Acquire) {
-                            let drained = {
-                                let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-                                std::mem::take(&mut *guard)
-                            };
-                            for part in drained {
-                                groups.merge(part, &watch, &mut ctx)?;
-                            }
-                        }
-                    }
-                    drop(tasks);
-                    let remaining = {
-                        let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-                        std::mem::take(&mut *guard)
-                    };
-                    for part in remaining {
-                        groups.merge(part, &watch, &mut ctx)?;
-                    }
-                } else {
-                    while let Some(batch) = stream.next().await {
-                        watch.begin(Fault::SlowBatch)?;
-                        groups.update(batch.map_err(read_error)?, &mut ctx)?;
-                    }
+                    groups.apply(batch?, &watch, &mut ctx)?;
                 }
             }
             _ => {

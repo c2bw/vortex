@@ -14,6 +14,7 @@ mod functions;
 mod group;
 mod guard;
 mod hooks;
+mod keys;
 mod layout;
 mod local;
 mod native_ipc;

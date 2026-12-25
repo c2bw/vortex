@@ -136,17 +136,19 @@ defmodule Vortex.BlocksTest do
     end
 
     test "that covers most of it is copied only to meet the budget", %{opened: file, text: text} do
-      whole = file |> Vortex.row_range(0, @rows) |> Vortex.collect!()
+      # A block holds about 6 MiB of this text, see `text.rs`. Its encoded bytes are fewer than
+      # those of the rows.
       query = Vortex.row_range(file, 100, 6_000)
       rows = Vortex.collect!(query)
-      assert rows.nbytes > 0.9 * whole.nbytes
+      assert rows.nbytes < 5_500_000
       assert Array.to_columns!(rows)["t"] == Enum.slice(text, 100, 6_000)
 
-      budget = 6_300_000
-      assert rows.nbytes > budget or whole.nbytes < budget
-      rows = Vortex.collect!(query, max_bytes: budget)
-      assert rows.nbytes <= budget
-      assert Array.to_columns!(rows)["t"] == Enum.slice(text, 100, 6_000)
+      # Three fifths of a single block.
+      query = [t: Enum.take(text, 5_000)] |> open() |> Vortex.row_range(100, 3_000)
+      assert Vortex.collect!(query).nbytes > 3_500_000
+      rows = Vortex.collect!(query, max_bytes: 3_100_000)
+      assert rows.nbytes <= 3_100_000
+      assert Array.to_columns!(rows)["t"] == Enum.slice(text, 100, 3_000)
     end
 
     test "of numbers is compact too" do

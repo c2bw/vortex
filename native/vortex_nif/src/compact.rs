@@ -102,7 +102,9 @@ pub(crate) fn compact_cut(
     let mut ctx = session.create_execution_ctx();
     let compacted = compact_inner(array.clone(), &mut ctx, true)?;
     let bytes = compacted.nbytes();
-    Ok((bytes.saturating_mul(MIN_REDUCTION) <= retained).then_some((compacted, bytes)))
+    // Text can be larger decoded, such as a whole block of it in a range of several.
+    let smaller = bytes <= array.nbytes() && bytes.saturating_mul(MIN_REDUCTION) <= retained;
+    Ok(smaller.then_some((compacted, bytes)))
 }
 
 /// Whether compaction can release enough memory to be worth trying.
