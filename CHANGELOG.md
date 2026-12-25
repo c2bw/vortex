@@ -2,6 +2,12 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## 0.1.6 (2026-12-25)
+
+- **Improved**: much of the native engine was reworked for speed and memory: reading, converting to and from Elixir terms, `Vortex.take/3`, `Vortex.top/4`, `Vortex.group_by/4`, distinct counts, sorting and writing. Distinct counts, grouping by columns with few values, and `Vortex.top/4` now also use several threads within a single file.
+- **Added**: `Vortex.take/3` and `Vortex.Array.take/3` also accept positions as a range, such as `0..99//10`, or as a binary of unsigned 64-bit little-endian integers.
+- **Changed**: `Vortex.Arrow.to_ipc_stream!/2` of a query puts up to 65,536 rows in a batch instead of 8,192, and reads two batches ahead. If wide rows now exceed `:max_bytes`, pass `batch_size: 8192`.
+
 ## 0.1.5 (2026-12-24)
 
 - **Changed** Linux workers now share up to 32 MiB of freed buffers. In a write and grouping benchmark, median peak native memory fell from 251–261 MiB to 62–82 MiB. Some workloads with twelve concurrent callers were slower, including sorting and grouping.
