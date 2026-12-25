@@ -231,7 +231,7 @@ fn open_writer(
     let destination = PathBuf::from(destination);
     let parent = parent_dir(&destination);
     // Validate the full policy against the schema before creating the staging file.
-    let options = Policy::decode(policy)?.options(Some(&dtype))?;
+    let options = Policy::decode(policy)?.options(&dtype)?;
     let executor = request::executor()?;
     let _entered = executor.runtime.enter();
     let temp = staging_builder()
@@ -419,7 +419,7 @@ fn array_to_binary(
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let policy = Policy::decode(policy)?;
     request::submit(env, owner, timeout, async move {
-        let options = policy.options(Some(array.0.dtype()))?;
+        let options = policy.options(array.0.dtype())?;
         if array.nbytes() > convert::MAX_INPUT_BYTES as u64 {
             return Err(atoms::resource_limit());
         }

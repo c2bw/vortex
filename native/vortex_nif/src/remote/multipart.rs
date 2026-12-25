@@ -565,7 +565,7 @@ fn storage_write(
     let options = WriteOptions::decode(settings)?;
     let policy = Policy::decode(policy)?;
     request::submit_publication(env, owner, timeout, |publishing| async move {
-        let write_options = policy.options(Some(array.0.dtype()))?;
+        let write_options = policy.options(array.0.dtype())?;
         let staging_dir = options.staging_dir.clone();
         let (stage_dir, temp) = tokio::task::spawn_blocking(move || -> Result<_, Atom> {
             let dir = OwnedStageDir::create(staging_dir.as_deref())?;

@@ -26,6 +26,7 @@ mod request;
 mod scan;
 pub mod selection;
 mod stats;
+mod text;
 mod writer;
 
 use std::path::Path;

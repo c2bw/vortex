@@ -145,7 +145,8 @@ defmodule Vortex.Writer do
   Opens a writer with a dtype or an ordered table schema.
 
   Options: `:edition`, `:compression`, `:column_compression` (a map or keyword of
-  top-level field name to preset), `:chunk_rows` and `:chunk_bytes` (see `options/0`);
+  top-level field name to preset), `:chunk_rows` and `:chunk_bytes` (see `options/0`; blocks
+  of long text hold fewer rows);
   `:allow_unknown_extensions` (default `false`) to write extension dtypes the edition does
   not list, such as custom logical types built with `Vortex.Array.from_storage/2`;
   `:metadata` (a map or keyword of names to binaries that `Vortex.metadata/2` reads back);

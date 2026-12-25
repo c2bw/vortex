@@ -4,20 +4,22 @@
 //! because every compressor scheme is filtered by the session's enabled editions. The
 //! compression preset and block sizes only influence layout and size within that set.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustler::{Atom, Binary, Decoder, Encoder, Env, Term};
+use vortex::array::{ArrayRef, ExecutionCtx};
 use vortex::buffer::ByteBuffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
-use vortex::dtype::{DType, FieldPath};
+use vortex::dtype::{DType, Field, FieldPath};
 use vortex::editions::{
     CORE_2025_05_0, CORE_2025_06_0, CORE_2025_10_0, CORE_2026_08_0, CORE_2026_08_1, CORE_2026_08_2,
     CORE_2026_08_3, EditionId, EditionSessionExt,
 };
 use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 
-use crate::{atoms, engine, request};
+use crate::{atoms, engine, request, text};
 
 pub const DEFAULT_EDITION: EditionId = CORE_2026_08_3;
 const EDITIONS: [EditionId; 7] = [
@@ -172,10 +174,51 @@ impl Policy {
             .with_btrblocks_builder(compression.builder(session))
     }
 
-    /// Builds write options under this policy. With `dtype`, rejects a schema the edition
+    /// Writes a column of `dtype`, and the columns of text in it as `text` describes.
+    fn column(
+        &self,
+        session: &VortexSession,
+        compression: Compression,
+        dtype: &DType,
+    ) -> Arc<dyn LayoutStrategy> {
+        if text::is_text(dtype) {
+            return self.text(session, compression);
+        }
+        let mut builder = self.strategy(session, compression);
+        for path in text_fields(dtype) {
+            builder = builder.with_field_writer(path, self.text(session, compression));
+        }
+        builder.build()
+    }
+
+    fn text(&self, session: &VortexSession, compression: Compression) -> Arc<dyn LayoutStrategy> {
+        let short = self.strategy(session, compression).build();
+        if compression == Compression::None {
+            return short;
+        }
+        // Whole blocks give smaller files, which the compact preset is for.
+        let block = (compression == Compression::Default).then_some(text::BLOCK_BYTES);
+        let rows = self.rows;
+        // A block has at least half of its bytes, so that small ones are merged.
+        let bytes = self.bytes.max(block.unwrap_or(0) as u64 / 2);
+        let session = session.clone();
+        Arc::new(text::LongText::new(short, move |length| {
+            WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(block.map_or(rows, |block| rows.min(block / length).max(1)))
+                .with_data_block_target_bytes(Some(bytes))
+                .with_compressor(text::LongTextCompressor::new(
+                    &compression.builder(&session),
+                ))
+                // Hardly any value repeats, so there is no dictionary to look for.
+                .with_probe_compressor(|chunk: &ArrayRef, _: &mut ExecutionCtx| Ok(chunk.clone()))
+                .build()
+        }))
+    }
+
+    /// Builds write options under this policy. Rejects a schema `dtype` the edition
     /// cannot represent, or a column override naming no top-level field, before any output
     /// is created.
-    pub fn options(&self, dtype: Option<&DType>) -> Result<VortexWriteOptions, Atom> {
+    pub fn options(&self, dtype: &DType) -> Result<VortexWriteOptions, Atom> {
         let session = edition_session(self.edition)?;
         let mut options = session.write_options();
         if self.unknown_extensions {
@@ -189,31 +232,56 @@ impl Policy {
         options
             .validate_metadata()
             .map_err(|_| atoms::resource_limit())?;
-        if let Some(dtype) = dtype {
-            options
-                .validate_dtype(dtype)
-                .map_err(|_| atoms::unsupported_type())?;
-            let names: Vec<&str> = engine::schema_fields(dtype)
-                .map(|fields| fields.map(|(name, _)| name).collect())
-                .unwrap_or_default();
-            if self
-                .columns
-                .iter()
-                .any(|(name, _)| !names.contains(&name.as_str()))
-            {
-                return Err(atoms::schema_mismatch());
-            }
+        options
+            .validate_dtype(dtype)
+            .map_err(|_| atoms::unsupported_type())?;
+        let fields: Vec<(&str, DType)> = engine::schema_fields(dtype)
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (name, compression) in &self.columns {
+            let field = fields.iter().find(|(field, _)| field == name);
+            let (name, dtype) = field.ok_or_else(atoms::schema_mismatch)?;
+            columns.push((*name, self.column(&session, *compression, dtype)));
         }
-        if self.is_default() {
+        if text::is_text(dtype) {
+            return Ok(options.with_strategy(self.text(&session, self.compression)));
+        }
+        let mut text = text_fields(dtype);
+        text.retain(|path| {
+            !columns
+                .iter()
+                .any(|(name, _)| path.starts_with_field(&Field::from(*name)))
+        });
+        if self.is_default() && text.is_empty() {
             return Ok(options);
         }
         let mut builder = self.strategy(&session, self.compression);
-        for (name, compression) in &self.columns {
-            let field = self.strategy(&session, *compression).build();
-            builder = builder.with_field_writer(FieldPath::from_name(name.as_str()), field);
+        for path in text {
+            builder = builder.with_field_writer(path, self.text(&session, self.compression));
+        }
+        for (name, writer) in columns {
+            builder = builder.with_field_writer(FieldPath::from_name(name), writer);
         }
         Ok(options.with_strategy(builder.build()))
     }
+}
+
+/// Paths of the text columns in a struct, also those in structs within it.
+fn text_fields(dtype: &DType) -> Vec<FieldPath> {
+    let mut found = Vec::new();
+    let mut open = vec![(FieldPath::root(), dtype.clone())];
+    while let Some((path, dtype)) = open.pop() {
+        for (name, field) in engine::schema_fields(&dtype).into_iter().flatten() {
+            let path = path.clone().push(name);
+            if text::is_text(&field) {
+                found.push(path);
+            } else {
+                open.push((path, field));
+            }
+        }
+    }
+    found
 }
 
 /// Returns `{editions, default_edition, compression_presets}` supported by this build.

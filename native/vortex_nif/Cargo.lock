@@ -3974,6 +3974,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "vortex",
+ "vortex-btrblocks",
+ "vortex-compressor",
 ]
 
 [[package]]

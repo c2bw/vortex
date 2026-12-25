@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rustler = { version = "=0.38.0", default-features = false, features = ["nif_version_2_16"] }
 vortex = { version = "=0.97.0", default-features = false, features = ["files", "tokio", "zstd", "parquet-variant"] }
+vortex-btrblocks = "=0.97.0"
+vortex-compressor = "=0.97.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 futures = "0.3"
 hashbrown = "0.17.2"
