@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{Stream, StreamExt};
 use vortex::VortexSessionDefault;
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::stream::{ArrayStream, ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
@@ -20,7 +20,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact_sparse, is_sparse};
+use crate::compact::{compact_sparse_with_bytes, is_sparse_with_bytes};
 use crate::selection::Selection;
 
 #[derive(Debug)]
@@ -80,10 +80,10 @@ pub fn reference_scan(file: &VortexFile) -> VortexResult<SendableArrayStream> {
     ))
 }
 
-pub async fn to_bytes(options: VortexWriteOptions, data: ArrayRef) -> VortexResult<Vec<u8>> {
+pub async fn to_bytes(options: VortexWriteOptions, data: ArrayRef) -> VortexResult<ByteBuffer> {
     let mut bytes = ByteBufferMut::empty();
     options.write(&mut bytes, data.to_array_stream()).await?;
-    Ok(bytes.as_slice().to_vec())
+    Ok(bytes.freeze())
 }
 
 pub fn schema_fields(dtype: &DType) -> Option<impl Iterator<Item = (&str, DType)>> {
@@ -107,33 +107,97 @@ pub async fn collect_bounded(
     max_bytes: u64,
     sparse: Option<&VortexSession>,
 ) -> Result<ArrayRef, EngineError> {
+    collect_bounded_with_nbytes(stream, max_rows, max_bytes, sparse)
+        .await
+        .map(|(array, _)| array)
+}
+
+/// Like [`collect_bounded`], also returning the exact retained `nbytes()` of the collected array.
+pub async fn collect_bounded_with_nbytes(
+    mut stream: SendableArrayStream,
+    max_rows: u64,
+    max_bytes: u64,
+    sparse: Option<&VortexSession>,
+) -> Result<(ArrayRef, u64), EngineError> {
+    let dtype = stream.dtype().clone();
+    if let Some(session) = sparse {
+        let mut stream = compact_batches(stream, session.clone());
+        let mut rows = 0u64;
+        let mut bytes = 0u64;
+        let mut retained_bytes = 0u64;
+        let mut chunks = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let (batch, batch_bytes) = batch?;
+            rows = rows.saturating_add(batch.len() as u64);
+            bytes = bytes.saturating_add(batch_bytes);
+            if rows > max_rows || bytes > max_bytes || chunks.len() >= 65_536 {
+                return Err(EngineError::ResourceLimit);
+            }
+            if !batch.is_empty() {
+                retained_bytes = retained_bytes.saturating_add(batch_bytes);
+                chunks.push(batch);
+            }
+        }
+        return finish_chunks(chunks, dtype, retained_bytes);
+    }
     let mut rows = 0u64;
     let mut bytes = 0u64;
+    let mut retained_bytes = 0u64;
     let mut chunks = Vec::new();
-    let dtype = stream.dtype().clone();
-    let mut stream = match sparse {
-        Some(session) => compact_batches(stream, session.clone()),
-        None => stream
-            .map(|batch| batch.map_err(EngineError::Vortex))
-            .boxed(),
-    };
     while let Some(batch) = stream.next().await {
-        let batch = batch?;
+        let batch = batch.map_err(EngineError::Vortex)?;
+        let batch_bytes = batch.nbytes();
         rows = rows.saturating_add(batch.len() as u64);
-        bytes = bytes.saturating_add(batch.nbytes());
+        bytes = bytes.saturating_add(batch_bytes);
         if rows > max_rows || bytes > max_bytes || chunks.len() >= 65_536 {
             return Err(EngineError::ResourceLimit);
         }
         if !batch.is_empty() {
+            retained_bytes = retained_bytes.saturating_add(batch_bytes);
             chunks.push(batch);
         }
     }
-    if chunks.len() == 1 {
-        return chunks.pop().ok_or(EngineError::Internal);
+    finish_chunks(chunks, dtype, retained_bytes)
+}
+
+async fn collect_sized_stream(
+    stream: impl Stream<Item = VortexResult<(ArrayRef, u64)>>,
+    dtype: DType,
+    max_rows: u64,
+    max_bytes: u64,
+) -> Result<(ArrayRef, u64), EngineError> {
+    let mut stream = std::pin::pin!(stream);
+    let mut rows = 0u64;
+    let mut bytes = 0u64;
+    let mut retained_bytes = 0u64;
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+        let (batch, batch_bytes) = item.map_err(EngineError::Vortex)?;
+        rows = rows.saturating_add(batch.len() as u64);
+        bytes = bytes.saturating_add(batch_bytes);
+        if rows > max_rows || bytes > max_bytes || chunks.len() >= 65_536 {
+            return Err(EngineError::ResourceLimit);
+        }
+        if !batch.is_empty() {
+            retained_bytes = retained_bytes.saturating_add(batch_bytes);
+            chunks.push(batch);
+        }
     }
-    ChunkedArray::try_new(chunks, dtype)
+    finish_chunks(chunks, dtype, retained_bytes)
+}
+
+fn finish_chunks(
+    mut chunks: Vec<ArrayRef>,
+    dtype: DType,
+    retained_bytes: u64,
+) -> Result<(ArrayRef, u64), EngineError> {
+    if chunks.len() == 1 {
+        return Ok((chunks.pop().ok_or(EngineError::Internal)?, retained_bytes));
+    }
+    let array = ChunkedArray::try_new(chunks, dtype)
         .map(IntoArray::into_array)
-        .map_err(EngineError::Vortex)
+        .map_err(EngineError::Vortex)?;
+    Ok((array, retained_bytes))
 }
 
 /// Compacts sparse batches on the runtime's workers, in order. One at a time would undo the
@@ -141,17 +205,18 @@ pub async fn collect_bounded(
 fn compact_batches(
     stream: SendableArrayStream,
     session: VortexSession,
-) -> BoxStream<'static, Result<ArrayRef, EngineError>> {
+) -> BoxStream<'static, Result<(ArrayRef, u64), EngineError>> {
     let workers = tokio::runtime::Handle::current().metrics().num_workers();
     stream
         .map(move |batch| {
             let session = session.clone();
             async move {
                 let batch = batch.map_err(EngineError::Vortex)?;
-                if !is_sparse(&batch) {
-                    return Ok(batch);
+                let retained = batch.nbytes();
+                if !is_sparse_with_bytes(&batch, retained) {
+                    return Ok((batch, retained));
                 }
-                tokio::spawn(async move { compact_sparse(&session, batch) })
+                tokio::spawn(async move { compact_sparse_with_bytes(&session, batch) })
                     .await
                     .map_err(|_| EngineError::Internal)?
                     .map_err(EngineError::Vortex)
@@ -232,9 +297,55 @@ pub async fn scan_collect(
     limit: Option<u64>,
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
-    let stream = scan_stream(file, filter, projection, range, limit, false, None)?;
-    let sparse = filter.map(|_| file.session());
-    collect_bounded(stream, limits.0, limits.1, sparse).await
+    scan_collect_with_nbytes(file, filter, projection, range, limit, limits)
+        .await
+        .map(|(array, _)| array)
+}
+
+/// Like [`scan_collect`], also returning the exact retained `nbytes()` of the collected array.
+/// Fuses sparse compaction and `nbytes()` calculation directly into `ScanBuilder::map` so both
+/// run in parallel on the scan's split worker tasks.
+pub async fn scan_collect_with_nbytes(
+    file: &VortexFile,
+    filter: Option<&BoundExpression>,
+    projection: &BoundExpression,
+    range: Option<&Range<u64>>,
+    limit: Option<u64>,
+    limits: (u64, u64),
+) -> Result<(ArrayRef, u64), EngineError> {
+    let dtype = projection.dtype().clone();
+    if limit == Some(0) || range.is_some_and(Range::is_empty) || file.row_count() == 0 {
+        let empty = ChunkedArray::try_new(Vec::new(), dtype)
+            .map(IntoArray::into_array)
+            .map_err(EngineError::Vortex)?;
+        return Ok((empty, 0));
+    }
+    let mut builder = file
+        .scan()
+        .map_err(EngineError::Vortex)?
+        .with_projection(projection.clone())
+        .with_some_filter(filter.cloned())
+        .with_some_limit(limit);
+    if let Some(range) = range {
+        builder = builder.with_row_range(range.clone());
+    }
+    if filter.is_some() {
+        let session = file.session().clone();
+        let stream = builder
+            .map(move |batch| compact_sparse_with_bytes(&session, batch))
+            .into_stream()
+            .map_err(EngineError::Vortex)?;
+        collect_sized_stream(stream, dtype, limits.0, limits.1).await
+    } else {
+        let stream = builder
+            .map(|batch| {
+                let bytes = batch.nbytes();
+                Ok((batch, bytes))
+            })
+            .into_stream()
+            .map_err(EngineError::Vortex)?;
+        collect_sized_stream(stream, dtype, limits.0, limits.1).await
+    }
 }
 
 /// Shared production scan count used by both `scan_count` NIF and Layer B.
@@ -244,19 +355,36 @@ pub async fn scan_count(
     range: Option<&Range<u64>>,
     limit: Option<u64>,
 ) -> Result<u64, EngineError> {
+    if limit == Some(0) || range.is_some_and(Range::is_empty) || file.row_count() == 0 {
+        return Ok(0);
+    }
     if filter.is_none() {
         let rows = range.map_or_else(|| file.row_count(), |r| r.end - r.start);
         return Ok(rows.min(limit.unwrap_or(u64::MAX)));
     }
-    let dummy_proj = bound_pack(
+    let empty_pack = bound_pack(
         std::iter::empty::<(String, BoundExpression)>(),
         Nullability::NonNullable,
     );
-    let mut stream = scan_stream(file, filter, &dummy_proj, range, limit, true, None)?;
+    let mut builder = file
+        .scan()
+        .map_err(EngineError::Vortex)?
+        .with_projection(empty_pack)
+        .with_some_filter(filter.cloned())
+        .with_some_limit(limit)
+        .with_ordered(false);
+    if let Some(range) = range {
+        builder = builder.with_row_range(range.clone());
+    }
+    let stream = builder
+        .map(|batch| Ok(batch.len() as u64))
+        .into_stream()
+        .map_err(EngineError::Vortex)?;
+    let mut stream = std::pin::pin!(stream);
     let mut rows = 0u64;
-    while let Some(batch) = stream.next().await {
+    while let Some(count) = stream.next().await {
         rows = rows
-            .checked_add(batch.map_err(EngineError::Vortex)?.len() as u64)
+            .checked_add(count.map_err(EngineError::Vortex)?)
             .ok_or(EngineError::Overflow)?;
     }
     Ok(rows)
@@ -287,23 +415,48 @@ pub async fn file_take_with_cancel(
     max_splits_in_flight: Option<usize>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ArrayRef, EngineError> {
+    file_take_with_cancel_with_nbytes(
+        session,
+        file,
+        selection,
+        limits,
+        max_splits_in_flight,
+        cancelled,
+    )
+    .await
+    .map(|(array, _)| array)
+}
+
+/// Like [`file_take_with_cancel`], fusing sparse compaction into `ScanBuilder::map` and returning
+/// the exact retained `nbytes()` of the restored array.
+pub async fn file_take_with_cancel_with_nbytes(
+    session: &VortexSession,
+    file: &VortexFile,
+    selection: &Selection,
+    limits: (u64, u64),
+    max_splits_in_flight: Option<usize>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(ArrayRef, u64), EngineError> {
+    let dtype = file.dtype().clone();
     if selection.sorted.is_empty() {
-        let stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
-            file.dtype().clone(),
-            futures::stream::empty(),
-        ));
-        return collect_bounded(stream, limits.0, limits.1, None).await;
+        let empty = ChunkedArray::try_new(Vec::new(), dtype)
+            .map(IntoArray::into_array)
+            .map_err(EngineError::Vortex)?;
+        return Ok((empty, 0));
     }
     let sorted_buffer =
         StrictSortedBuffer::try_new(selection.sorted.clone()).map_err(|_| EngineError::Internal)?;
-    let builder = file
+    let compact_session = session.clone();
+    let stream = file
         .scan()
         .map_err(EngineError::Vortex)?
         .with_row_indices(sorted_buffer)
-        .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new));
-    let stream = ArrayStreamExt::boxed(builder.into_array_stream().map_err(EngineError::Vortex)?);
-    let unique = collect_bounded(stream, limits.0, limits.1, Some(session)).await?;
-    selection.restore_with_cancel(session, unique, limits.1, cancelled)
+        .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new))
+        .map(move |batch| compact_sparse_with_bytes(&compact_session, batch))
+        .into_stream()
+        .map_err(EngineError::Vortex)?;
+    let (unique, unique_bytes) = collect_sized_stream(stream, dtype, limits.0, limits.1).await?;
+    selection.restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, cancelled)
 }
 
 /// Shared production in-memory array take used by both `array_take` NIF and Layer B.
@@ -314,9 +467,11 @@ pub fn array_take(
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
     let selection = Selection::new(indices, array.len() as u64, limits)?;
-    let unique = array
+    let (unique, unique_bytes) = array
         .take(selection.sorted_array())
-        .and_then(|unique| compact_sparse(session, unique))
+        .and_then(|unique| compact_sparse_with_bytes(session, unique))
         .map_err(EngineError::Vortex)?;
-    selection.restore(session, unique, limits.1)
+    selection
+        .restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, None)
+        .map(|(restored, _)| restored)
 }

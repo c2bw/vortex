@@ -1,21 +1,22 @@
 use crate::request::{caught, guarded, guarded_term};
-use std::io::{Cursor, ErrorKind, Write};
+use std::io::{BufWriter, Cursor, ErrorKind};
 use std::path::Path;
 use std::sync::Mutex;
 
 use arrow_array::{RecordBatch, StructArray};
 use arrow_buffer::Buffer;
 use arrow_ipc::reader::{FileReader, StreamDecoder};
-use arrow_ipc::writer::{FileWriter, StreamWriter};
+use arrow_ipc::writer::{FileWriter, StreamEncoder};
 use arrow_ipc::{MessageHeader, root_as_message};
 use arrow_schema::{DataType, Field, Fields, Schema};
-use rustler::{Atom, Binary, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
+use bytes::BytesMut;
+use rustler::{Atom, Binary, Encoder, Env, LocalPid, NewBinary, Resource, ResourceArc, Term};
 use vortex::array::arrays::ChunkedArray;
-use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::dtype::DType;
 
-use crate::{Array, atoms, convert, engine, request, scan::Plan};
+use crate::{Array, EncodedArray, atoms, convert, engine, request, scan::Plan};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
@@ -30,7 +31,7 @@ struct IpcDecoder {
 
 struct Decoding {
     decoder: StreamDecoder,
-    pending: Vec<u8>,
+    pending: BytesMut,
     end: bool,
     strict: bool,
     dictionary_bytes: usize,
@@ -46,7 +47,7 @@ fn ipc_decoder_open(env: Env<'_>, strict: bool) -> Term<'_> {
         owner: env.pid(),
         state: Mutex::new(Some(Decoding {
             decoder: StreamDecoder::new(),
-            pending: Vec::new(),
+            pending: BytesMut::new(),
             end: false,
             strict,
             dictionary_bytes: 0,
@@ -71,7 +72,7 @@ fn feed(
     owner: LocalPid,
     handle: ResourceArc<IpcDecoder>,
     data: &[u8],
-) -> Result<Vec<ResourceArc<Array>>, Atom> {
+) -> Result<Vec<EncodedArray>, Atom> {
     if handle.owner != owner {
         return Err(atoms::not_owner());
     }
@@ -85,57 +86,93 @@ fn feed(
 }
 
 impl Decoding {
-    fn feed(&mut self, data: &[u8]) -> Result<Vec<ResourceArc<Array>>, Atom> {
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<EncodedArray>, Atom> {
         if self.pending.len().saturating_add(data.len()) > MAX_MESSAGE_BYTES + MAX_METADATA_BYTES {
             return Err(atoms::resource_limit());
         }
-        self.pending.extend_from_slice(data);
-        let mut consumed = 0usize;
         let mut batches = Vec::new();
         let session = &request::executor()?.session;
-        while consumed < self.pending.len() {
+
+        // Fast path: when no partial bytes are buffered, decode complete frames directly from
+        // `data` with one copy per frame and buffer only any trailing partial frame.
+        if self.pending.is_empty() {
+            let mut pos = 0usize;
+            while pos < data.len() {
+                if self.end {
+                    return Err(atoms::invalid_format());
+                }
+                let remaining = &data[pos..];
+                let Some(frame) = frame(remaining)? else {
+                    break;
+                };
+                let frame_bytes = frame.bytes;
+                let mut buffer = Buffer::from(&remaining[..frame_bytes]);
+                self.decode_frame(frame, &mut buffer, session, &mut batches)?;
+                pos += frame_bytes;
+            }
+            if pos < data.len() {
+                self.pending.extend_from_slice(&data[pos..]);
+            }
+            return Ok(batches);
+        }
+
+        self.pending.extend_from_slice(data);
+        while !self.pending.is_empty() {
             if self.end {
                 return Err(atoms::invalid_format());
             }
-            let remaining = &self.pending[consumed..];
-            let Some(frame) = frame(remaining)? else {
+            let Some(frame) = frame(&self.pending)? else {
                 break;
             };
-            let mut buffer = Buffer::from(remaining[..frame.bytes].to_vec());
-            self.end = frame.end;
-            if frame.dictionary {
-                self.dictionary_bytes = self.dictionary_bytes.saturating_add(frame.bytes);
-                if self.dictionary_bytes > MAX_MESSAGE_BYTES {
-                    return Err(atoms::resource_limit());
-                }
-            }
-            let batch = self
-                .decoder
-                .decode(&mut buffer)
-                .map_err(|_| atoms::invalid_format())?;
-            if !buffer.is_empty() {
-                return Err(atoms::invalid_format());
-            }
-            consumed += frame.bytes;
-            if self.dtype.is_none()
-                && let Some(schema) = self.decoder.schema()
-            {
-                self.dtype = Some(checked_dtype(&schema, self.strict)?);
-            }
-            if let Some(batch) = batch {
-                if batches.len() >= MAX_BATCHES_PER_CHUNK || batch.num_rows() > 1_000_000 {
-                    return Err(atoms::resource_limit());
-                }
-                let schema = batch.schema();
-                let array = session
-                    .arrow()
-                    .from_arrow_record_batch(batch, &schema)
-                    .map_err(|_| atoms::unsupported_type())?;
-                batches.push(ResourceArc::new(Array::new(array)));
+            let bytes = self.pending.split_to(frame.bytes).freeze();
+            let mut buffer = Buffer::from(bytes);
+            self.decode_frame(frame, &mut buffer, session, &mut batches)?;
+        }
+        // Release oversized backing storage once all buffered bytes have been consumed.
+        if self.pending.is_empty() && self.pending.capacity() > 64 * 1024 {
+            self.pending = BytesMut::new();
+        }
+        Ok(batches)
+    }
+
+    fn decode_frame(
+        &mut self,
+        frame: Frame,
+        buffer: &mut Buffer,
+        session: &vortex::session::VortexSession,
+        batches: &mut Vec<EncodedArray>,
+    ) -> Result<(), Atom> {
+        self.end = frame.end;
+        if frame.dictionary {
+            self.dictionary_bytes = self.dictionary_bytes.saturating_add(frame.bytes);
+            if self.dictionary_bytes > MAX_MESSAGE_BYTES {
+                return Err(atoms::resource_limit());
             }
         }
-        self.pending.drain(..consumed);
-        Ok(batches)
+        let batch = self
+            .decoder
+            .decode(buffer)
+            .map_err(|_| atoms::invalid_format())?;
+        if !buffer.is_empty() {
+            return Err(atoms::invalid_format());
+        }
+        if self.dtype.is_none()
+            && let Some(schema) = self.decoder.schema()
+        {
+            self.dtype = Some(checked_dtype(&schema, self.strict)?);
+        }
+        if let Some(batch) = batch {
+            if batches.len() >= MAX_BATCHES_PER_CHUNK || batch.num_rows() > 1_000_000 {
+                return Err(atoms::resource_limit());
+            }
+            let schema = batch.schema();
+            let array = session
+                .arrow()
+                .from_arrow_record_batch(batch, &schema)
+                .map_err(|_| atoms::unsupported_type())?;
+            batches.push(EncodedArray::new(array));
+        }
+        Ok(())
     }
 }
 
@@ -304,22 +341,22 @@ fn concat(
     schema: ResourceArc<Array>,
     chunks: Vec<ResourceArc<Array>>,
     limits: (u64, u64),
-) -> Result<ResourceArc<Array>, Atom> {
+) -> Result<EncodedArray, Atom> {
     let mut rows = 0u64;
     let mut bytes = 0u64;
     let mut arrays = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         rows = rows.saturating_add(chunk.0.len() as u64);
-        bytes = bytes.saturating_add(chunk.0.nbytes());
+        bytes = bytes.saturating_add(chunk.nbytes());
         if rows > limits.0 || bytes > limits.1 {
             return Err(atoms::resource_limit());
         }
         arrays.push(chunk.0.clone());
     }
-    Ok(ResourceArc::new(Array::new(combine(
+    Ok(EncodedArray::new(combine(
         schema.0.dtype().clone(),
         arrays,
-    )?)))
+    )?))
 }
 
 fn checked_dtype(schema: &Schema, strict: bool) -> Result<DType, Atom> {
@@ -453,43 +490,12 @@ fn field_difference(field: &Field, other: &Field, path: String) -> Option<(Strin
     }
 }
 
-#[derive(Default)]
-struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl BoundedBytes {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-
-    fn drain(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.bytes)
-    }
-}
-
-impl Write for BoundedBytes {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(data.len()) > self.limit {
-            return Err(std::io::Error::from(ErrorKind::FileTooLarge));
-        }
-        self.bytes.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 struct IpcEncoder {
     owner: LocalPid,
     dtype: DType,
-    state: Mutex<Option<StreamWriter<BoundedBytes>>>,
+    struct_field: Field,
+    max_bytes: usize,
+    state: Mutex<Option<StreamEncoder>>,
 }
 
 #[rustler::resource_impl]
@@ -538,17 +544,39 @@ fn open_encoder(
         _ => return Err(atoms::schema_mismatch()),
     };
     let schema = export_schema(&dtype)?;
-    let state = StreamWriter::try_new_with_options(
-        BoundedBytes::new(max_bytes),
-        &schema,
-        write_options(compression)?,
-    )
-    .map_err(ipc_write_error)?;
+    let struct_field = Field::new("", DataType::Struct(schema.fields().clone()), false);
+    let state = StreamEncoder::try_new_with_options(&schema, write_options(compression)?)
+        .map_err(ipc_write_error)?;
     Ok(ResourceArc::new(IpcEncoder {
         owner,
         dtype,
+        struct_field,
+        max_bytes,
         state: Mutex::new(Some(state)),
     }))
+}
+
+fn buffers_to_binary<'a>(
+    env: Env<'a>,
+    buffers: &[Buffer],
+    max_bytes: usize,
+) -> Result<Term<'a>, Atom> {
+    let mut total = 0usize;
+    for buf in buffers {
+        total = total
+            .checked_add(buf.len())
+            .filter(|&len| len <= max_bytes)
+            .ok_or_else(atoms::resource_limit)?;
+    }
+    let mut out = NewBinary::new(env, total);
+    let dst = out.as_mut_slice();
+    let mut offset = 0usize;
+    for buf in buffers {
+        let slice = buf.as_slice();
+        dst[offset..offset + slice.len()].copy_from_slice(slice);
+        offset += slice.len();
+    }
+    Ok(out.into())
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -557,7 +585,7 @@ fn ipc_encoder_push(
     handle: ResourceArc<IpcEncoder>,
     array: ResourceArc<Array>,
 ) -> Term<'_> {
-    let result = (|| {
+    guarded(env, || {
         if handle.owner != env.pid() {
             return Err(atoms::not_owner());
         }
@@ -565,40 +593,46 @@ fn ipc_encoder_push(
             return Err(atoms::schema_mismatch());
         }
         let mut state = handle.state.lock().map_err(|_| atoms::internal())?;
-        let mut writer = state.take().ok_or_else(atoms::closed)?;
-        let schema = export_schema(&handle.dtype)?;
+        let mut encoder = state.take().ok_or_else(atoms::closed)?;
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        let mut buffers = Vec::new();
+        let mut total = 0usize;
         for chunk in array.0.to_array_iterator() {
             let chunk = chunk.map_err(crate::local::read_error)?;
-            if chunk.nbytes() > writer.get_mut().limit as u64 {
+            if chunk.nbytes() > handle.max_bytes as u64 {
                 return Err(atoms::resource_limit());
             }
-            writer
-                .write(&record_batch(chunk, &schema)?)
-                .map_err(ipc_write_error)?;
+            let batch = record_batch(chunk, &handle.struct_field, &mut ctx)?;
+            let encoded = encoder.encode(&batch).map_err(ipc_write_error)?;
+            for buf in encoded {
+                total = total
+                    .checked_add(buf.len())
+                    .filter(|&len| len <= handle.max_bytes)
+                    .ok_or_else(atoms::resource_limit)?;
+                buffers.push(buf);
+            }
         }
-        let bytes = writer.get_mut().drain();
-        *state = Some(writer);
-        Ok(convert::binary(env, &bytes))
-    })();
-    guarded(env, || result)
+        let binary = buffers_to_binary(env, &buffers, handle.max_bytes)?;
+        *state = Some(encoder);
+        Ok(binary)
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn ipc_encoder_finish(env: Env<'_>, handle: ResourceArc<IpcEncoder>) -> Term<'_> {
-    let result = (|| {
+    guarded(env, || {
         if handle.owner != env.pid() {
             return Err(atoms::not_owner());
         }
-        let mut writer = handle
+        let encoder = handle
             .state
             .lock()
             .map_err(|_| atoms::internal())?
             .take()
             .ok_or_else(atoms::closed)?;
-        writer.finish().map_err(ipc_write_error)?;
-        Ok(convert::binary(env, &writer.get_mut().drain()))
-    })();
-    guarded(env, || result)
+        let buffers = encoder.finish().map_err(ipc_write_error)?;
+        buffers_to_binary(env, &buffers, handle.max_bytes)
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -613,7 +647,7 @@ fn ipc_file_decode<'a>(
     })
 }
 
-fn decode_file(bytes: &[u8], strict: bool, limits: (u64, u64)) -> Result<ResourceArc<Array>, Atom> {
+fn decode_file(bytes: &[u8], strict: bool, limits: (u64, u64)) -> Result<EncodedArray, Atom> {
     if bytes.len() as u64 > limits.1 {
         return Err(atoms::resource_limit());
     }
@@ -641,7 +675,7 @@ fn decode_file(bytes: &[u8], strict: bool, limits: (u64, u64)) -> Result<Resourc
         }
         chunks.push(array);
     }
-    Ok(ResourceArc::new(Array::new(combine(dtype, chunks)?)))
+    Ok(EncodedArray::new(combine(dtype, chunks)?))
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
@@ -665,7 +699,10 @@ fn ipc_file_write(
             .tempfile_in(directory)
             .map_err(|error| crate::local::io_error(&error))?;
         {
-            let mut writer = FileWriter::try_new_with_options(temp.as_file_mut(), &schema, options)
+            let struct_field = Field::new("", DataType::Struct(schema.fields().clone()), false);
+            let mut ctx = request::executor()?.session.create_execution_ctx();
+            let buffered = BufWriter::new(temp.as_file_mut());
+            let mut writer = FileWriter::try_new_with_options(buffered, &schema, options)
                 .map_err(ipc_write_error)?;
             for chunk in array.0.to_array_iterator() {
                 let chunk = chunk.map_err(crate::local::read_error)?;
@@ -673,7 +710,7 @@ fn ipc_file_write(
                     return Err(atoms::resource_limit());
                 }
                 writer
-                    .write(&record_batch(chunk, &schema)?)
+                    .write(&record_batch(chunk, &struct_field, &mut ctx)?)
                     .map_err(ipc_write_error)?;
             }
             writer.finish().map_err(ipc_write_error)?;
@@ -706,11 +743,13 @@ fn export_schema(dtype: &DType) -> Result<Schema, Atom> {
         .map_err(|_| atoms::unsupported_type())
 }
 
-fn record_batch(array: ArrayRef, schema: &Schema) -> Result<RecordBatch, Atom> {
-    let mut ctx = request::executor()?.session.create_execution_ctx();
-    let field = Field::new("", DataType::Struct(schema.fields().clone()), false);
+fn record_batch(
+    array: ArrayRef,
+    struct_field: &Field,
+    ctx: &mut ExecutionCtx,
+) -> Result<RecordBatch, Atom> {
     let arrow = array
-        .execute_arrow(Some(&field), &mut ctx)
+        .execute_arrow(Some(struct_field), ctx)
         .map_err(|_| atoms::unsupported_type())?;
     let structure = arrow
         .as_any()

@@ -1,15 +1,15 @@
 use crate::request::{caught, guarded};
 use rustler::{Atom, Encoder, Env, ResourceArc, Term};
 use vortex::array::aggregate_fn::NumericalAggregateOpts;
-use vortex::array::builtins::ArrayBuiltins;
+use vortex::array::arrays::BoolArray;
+use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::stats::{Precision, Stat, StatsProvider};
 use vortex::array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex::compressor::BtrBlocksCompressor;
 use vortex::expr::ArrayExprExt;
-use vortex::mask::Mask;
 
 use crate::{
-    Array, atoms, convert, engine,
+    Array, EncodedArray, atoms, convert, engine,
     expr::{Compiler, Failure},
     local::engine_error,
     local::read_error,
@@ -21,7 +21,7 @@ fn array_transform(env: Env<'_>, array: ResourceArc<Array>, operation: Atom) -> 
     guarded(env, || transform(array, operation))
 }
 
-fn transform(array: ResourceArc<Array>, operation: Atom) -> Result<ResourceArc<Array>, Atom> {
+fn transform(array: ResourceArc<Array>, operation: Atom) -> Result<EncodedArray, Atom> {
     let session = &request::executor()?.session;
     let mut ctx = session.create_execution_ctx();
     let result = if operation == atoms::compress() {
@@ -37,9 +37,7 @@ fn transform(array: ResourceArc<Array>, operation: Atom) -> Result<ResourceArc<A
     } else {
         return Err(atoms::unsupported_operation());
     };
-    result
-        .map(|array| ResourceArc::new(Array::new(array)))
-        .map_err(read_error)
+    result.map(EncodedArray::new).map_err(read_error)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -47,7 +45,7 @@ fn array_compute<'a>(env: Env<'a>, array: ResourceArc<Array>, expression: Term<'
     guarded(env, || evaluate(array, expression))
 }
 
-fn evaluate(array: ResourceArc<Array>, expression: Term) -> Result<ResourceArc<Array>, Failure> {
+fn evaluate(array: ResourceArc<Array>, expression: Term) -> Result<EncodedArray, Failure> {
     let expression = Compiler::new(array.0.dtype()).compile(expression)?;
     let result = array
         .0
@@ -57,10 +55,10 @@ fn evaluate(array: ResourceArc<Array>, expression: Term) -> Result<ResourceArc<A
     let mut ctx = request::executor()?.session.create_execution_ctx();
     // Evaluate the top operation. A returned column can retain its original encoding.
     let result = result.execute::<ArrayRef>(&mut ctx).map_err(read_error)?;
-    Ok(ResourceArc::new(Array::new(result)))
+    Ok(EncodedArray::new(result))
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn array_slice(env: Env<'_>, array: ResourceArc<Array>, offset: usize, count: usize) -> Term<'_> {
     let length = array.0.len();
     let start = offset.min(length);
@@ -69,7 +67,7 @@ fn array_slice(env: Env<'_>, array: ResourceArc<Array>, offset: usize, count: us
         array
             .0
             .slice(start..end)
-            .map(|result| ResourceArc::new(Array::new(result)))
+            .map(EncodedArray::new)
             .map_err(read_error)
     })
 }
@@ -88,11 +86,11 @@ fn take(
     array: ResourceArc<Array>,
     indices: Term,
     limits: (u64, u64),
-) -> Result<ResourceArc<Array>, Atom> {
+) -> Result<EncodedArray, Atom> {
     let indices = crate::scan::decode_indices_fast(indices, limits)?;
     let session = &request::executor()?.session;
     engine::array_take(session, &array.0, indices, limits)
-        .map(|result| ResourceArc::new(Array::new(result)))
+        .map(EncodedArray::new)
         .map_err(engine_error)
 }
 
@@ -101,21 +99,21 @@ fn array_filter(env: Env<'_>, array: ResourceArc<Array>, mask: ResourceArc<Array
     guarded(env, || filter(array, mask))
 }
 
-fn filter(array: ResourceArc<Array>, mask: ResourceArc<Array>) -> Result<ResourceArc<Array>, Atom> {
+fn filter(array: ResourceArc<Array>, mask: ResourceArc<Array>) -> Result<EncodedArray, Atom> {
     if mask.0.len() != array.0.len() || !mask.0.dtype().is_boolean() {
         return Err(atoms::schema_mismatch());
     }
     let mut ctx = request::executor()?.session.create_execution_ctx();
-    let mask = if mask.0.dtype().is_nullable() {
-        mask.0.fill_null(false).map_err(read_error)?
-    } else {
-        mask.0.clone()
-    };
-    let mask = mask.execute::<Mask>(&mut ctx).map_err(read_error)?;
+    let mask = mask
+        .0
+        .clone()
+        .execute::<BoolArray>(&mut ctx)
+        .and_then(|bools| bools.to_mask_fill_null_false(&mut ctx))
+        .map_err(read_error)?;
     array
         .0
         .filter(mask)
-        .map(|result| ResourceArc::new(Array::new(result)))
+        .map(EncodedArray::new)
         .map_err(read_error)
 }
 
@@ -147,13 +145,24 @@ fn array_reduce(
             if !null && !crate::aggregate::has_sum(array.dtype()) {
                 return Err(atoms::unsupported_operation());
             }
-            if null || !crate::aggregate::has_number(array, &mut ctx)? {
+            if null || array.is_empty() {
                 return Ok(atoms::nil().encode(env));
             }
             let sum = vortex::aggregates::sum_v2::sum_v2(array, &mut ctx)
                 .map_err(|_| atoms::unsupported_operation())?;
             if sum.is_null() {
+                if !crate::aggregate::has_number(array, &mut ctx)? {
+                    return Ok(atoms::nil().encode(env));
+                }
                 return Err(atoms::overflow());
+            }
+            // Float sum_v2 skips NaNs but treats an all-NaN input as non-empty with sum 0.0.
+            // Skip `has_number` completely whenever the float sum is non-zero.
+            if array.dtype().is_float()
+                && sum.as_primitive().as_::<f64>().is_none_or(|v| v == 0.0)
+                && !crate::aggregate::has_number(array, &mut ctx)?
+            {
+                return Ok(atoms::nil().encode(env));
             }
             return convert::scalar_output(env, &sum, &mut budget, 0);
         }
@@ -279,7 +288,7 @@ fn array_extension_storage(env: Env<'_>, array: ResourceArc<Array>) -> Term<'_> 
     guarded(env, || extension_storage(array))
 }
 
-fn extension_storage(array: ResourceArc<Array>) -> Result<ResourceArc<Array>, Atom> {
+fn extension_storage(array: ResourceArc<Array>) -> Result<EncodedArray, Atom> {
     use vortex::array::arrays::extension::ExtensionArrayExt;
     if !matches!(array.0.dtype(), vortex::dtype::DType::Extension(_)) {
         return Err(atoms::unsupported_type());
@@ -291,20 +300,18 @@ fn extension_storage(array: ResourceArc<Array>) -> Result<ResourceArc<Array>, At
         .execute::<Canonical>(&mut ctx)
         .map_err(read_error)?
     {
-        Canonical::Extension(extension) => Ok(ResourceArc::new(Array::new(
-            extension.storage_array().clone(),
-        ))),
+        Canonical::Extension(extension) => Ok(EncodedArray::new(extension.storage_array().clone())),
         _ => Err(atoms::internal()),
     }
 }
 
 /// Wraps a storage array in an extension dtype whose storage dtype matches it exactly.
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn array_extension_wrap<'a>(env: Env<'a>, array: ResourceArc<Array>, dtype: Term<'a>) -> Term<'a> {
     guarded(env, || extension_wrap(array, dtype))
 }
 
-fn extension_wrap(array: ResourceArc<Array>, dtype: Term) -> Result<ResourceArc<Array>, Atom> {
+fn extension_wrap(array: ResourceArc<Array>, dtype: Term) -> Result<EncodedArray, Atom> {
     let vortex::dtype::DType::Extension(ext) = convert::dtype(dtype)? else {
         return Err(atoms::unsupported_type());
     };
@@ -312,7 +319,7 @@ fn extension_wrap(array: ResourceArc<Array>, dtype: Term) -> Result<ResourceArc<
         return Err(atoms::schema_mismatch());
     }
     vortex::array::arrays::ExtensionArray::try_new(ext, array.0.clone())
-        .map(|extension| ResourceArc::new(Array::new(extension.into_array())))
+        .map(|extension| EncodedArray::new(extension.into_array()))
         .map_err(|_| atoms::schema_mismatch())
 }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::path::PathBuf;
@@ -821,7 +822,10 @@ fn storage_list(
             let encoded = page.encoding.as_deref() == Some("url");
             for object in page.contents {
                 let key = if encoded {
-                    form_decoded(&object.key).ok_or(atoms::io())?
+                    match form_decoded(&object.key).ok_or(atoms::io())? {
+                        Cow::Borrowed(_) => object.key,
+                        Cow::Owned(decoded) => decoded,
+                    }
                 } else {
                     object.key
                 };
@@ -869,10 +873,17 @@ struct Listed {
 }
 
 /// A key as servers encode it for `encoding-type=url`, where `+` is a space.
-fn form_decoded(key: &str) -> Option<String> {
-    let key = key.replace('+', " ");
-    let decoded = percent_decode_str(&key).decode_utf8().ok()?;
-    Some(decoded.into_owned())
+fn form_decoded(key: &str) -> Option<Cow<'_, str>> {
+    if !key.as_bytes().iter().any(|&b| b == b'+' || b == b'%') {
+        return Some(Cow::Borrowed(key));
+    }
+    let replaced = if key.as_bytes().contains(&b'+') {
+        Cow::Owned(key.replace('+', " "))
+    } else {
+        Cow::Borrowed(key)
+    };
+    let decoded = percent_decode_str(&replaced).decode_utf8().ok()?;
+    Some(Cow::Owned(decoded.into_owned()))
 }
 
 impl S3 {

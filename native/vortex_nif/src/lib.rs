@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
-use rustler::{Atom, Env, LocalPid, Resource, ResourceArc};
+use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
 use vortex::array::stream::ArrayStreamExt;
@@ -62,21 +62,55 @@ mod atoms {
         __struct__, calendar, year, month, day, hour, minute, second, microsecond, utc_offset, std_offset, sign, coef, exp,
         iso = "Elixir.Calendar.ISO", date_module = "Elixir.Date", time_module = "Elixir.Time",
         naive_module = "Elixir.NaiveDateTime", datetime_module = "Elixir.DateTime", decimal_module = "Elixir.Decimal",
-        queue_expired, permit, queued, dtype_mismatch, reason, name, rows, metadata, segments, segment_count, segment_bytes, footer_bytes, statistics, layout, edition, unavailable, busy, cancelled, timeout, internal, invalid_format, io,
+        queue_expired, permit, queued, dtype_mismatch, reason, name, rows, metadata, segments, segment_count, segment_bytes, footer_bytes, statistics, layout, edition, unavailable, busy, cancelled, timeout, internal, invalid_format, io, sent, range,
     }
 }
 
-struct Array(ArrayRef, u64, #[allow(dead_code)] stats::Tracked);
+pub(crate) struct Array(pub(crate) ArrayRef, u64, #[allow(dead_code)] stats::Tracked);
 
 impl Array {
     fn new(array: ArrayRef) -> Self {
         let nbytes = array.nbytes();
+        Self::with_nbytes(array, nbytes)
+    }
+
+    pub(crate) fn with_nbytes(array: ArrayRef, nbytes: u64) -> Self {
         let tracked = stats::Tracked::array(nbytes);
         Self(array, nbytes, tracked)
     }
 
     fn nbytes(&self) -> u64 {
         self.1
+    }
+}
+
+pub(crate) struct EncodedArray(pub(crate) ResourceArc<Array>);
+
+impl std::panic::UnwindSafe for EncodedArray {}
+impl std::panic::RefUnwindSafe for EncodedArray {}
+
+impl EncodedArray {
+    pub(crate) fn new(array: ArrayRef) -> Self {
+        Self(ResourceArc::new(Array::new(array)))
+    }
+
+    pub(crate) fn with_nbytes(array: ArrayRef, nbytes: u64) -> Self {
+        Self(ResourceArc::new(Array::with_nbytes(array, nbytes)))
+    }
+}
+
+impl Encoder for EncodedArray {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let encoding_id = self.0.0.encoding_id();
+        let encoding: &str = encoding_id.as_ref();
+        (
+            self.0.clone(),
+            self.0.0.len(),
+            convert::schema(env, self.0.0.dtype(), 0),
+            encoding,
+            self.0.nbytes(),
+        )
+            .encode(env)
     }
 }
 

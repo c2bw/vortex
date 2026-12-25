@@ -1,15 +1,92 @@
+use std::io::{BufWriter, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rustler::{Atom, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tempfile::{NamedTempFile, TempPath};
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::file::Writer as VortexWriter;
+use vortex::io::{IoBuf, VortexWrite};
 
 use crate::hooks::{self, Fault, Stage};
 use crate::policy::{self, Policy};
 use crate::{Array, atoms, convert, engine, local::io_error, request, stats};
+
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Buffered `VortexWrite` over `std::fs::File`.
+///
+/// Small writes append directly into the 64 KiB `BufWriter` in memory without entering the
+/// blocking thread pool; larger writes and flushes run on `spawn_blocking` directly from the
+/// caller's `IoBuf`, avoiding `tokio::fs::File`'s per-segment copies and unbuffered syscalls.
+struct BufferedFileWrite {
+    writer: Option<BufWriter<std::fs::File>>,
+}
+
+impl BufferedFileWrite {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            writer: Some(BufWriter::with_capacity(WRITE_BUFFER_BYTES, file)),
+        }
+    }
+}
+
+impl VortexWrite for BufferedFileWrite {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> std::io::Result<B> {
+        let slice = buffer.as_slice();
+        if slice.is_empty() {
+            return Ok(buffer);
+        }
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer closed"))?;
+        if slice.len() <= writer.capacity() - writer.buffer().len() {
+            writer.write_all(slice)?;
+            return Ok(buffer);
+        }
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer closed"))?;
+        let (writer, result) = tokio::task::spawn_blocking(move || {
+            let result = writer.write_all(buffer.as_slice()).map(|()| buffer);
+            (writer, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        self.writer = Some(writer);
+        result
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.buffer().is_empty())
+        {
+            return Ok(());
+        }
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer closed"))?;
+        let (writer, result) = tokio::task::spawn_blocking(move || {
+            let result = writer.flush();
+            (writer, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        self.writer = Some(writer);
+        result
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.flush().await
+    }
+}
 
 struct Staging {
     writer: VortexWriter<'static>,
@@ -162,7 +239,7 @@ fn open_writer(
         .tempfile_in(parent)
         .map_err(|error| io_error(&error))?;
     let (file, path) = NamedTempFile::into_parts(temp);
-    let writer = options.writer(tokio::fs::File::from_std(file), dtype.clone());
+    let writer = options.spawn_writer(BufferedFileWrite::new(file), dtype.clone());
     let owner = env.pid();
     let writer = ResourceArc::new(Writer {
         _tracked: stats::Tracked::new(stats::Kind::Writer),
@@ -193,7 +270,7 @@ fn writer_append(
         if array.0.dtype() != &writer.dtype {
             return Err(atoms::schema_mismatch());
         }
-        if array.0.nbytes() > writer.max_batch_bytes {
+        if array.nbytes() > writer.max_batch_bytes {
             return Err(atoms::resource_limit());
         }
         let mut lease = writer.begin()?;
@@ -324,11 +401,11 @@ fn writer_abort(env: Env, writer: ResourceArc<Writer>) -> Result<Atom, Atom> {
     Ok(atoms::ok())
 }
 
-struct Bytes(Vec<u8>);
+struct Bytes(ByteBuffer);
 
 impl rustler::Encoder for Bytes {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        convert::binary(env, &self.0)
+        convert::binary(env, self.0.as_slice())
     }
 }
 
@@ -343,7 +420,7 @@ fn array_to_binary(
     let policy = Policy::decode(policy)?;
     request::submit(env, owner, timeout, async move {
         let options = policy.options(Some(array.0.dtype()))?;
-        if array.0.nbytes() > convert::MAX_INPUT_BYTES as u64 {
+        if array.nbytes() > convert::MAX_INPUT_BYTES as u64 {
             return Err(atoms::resource_limit());
         }
         let bytes = engine::to_bytes(options, array.0.clone())

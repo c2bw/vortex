@@ -20,7 +20,7 @@ defmodule Vortex.Scan do
             projection: [{String.t(), term()}] | nil,
             range: {non_neg_integer(), non_neg_integer()} | nil,
             limit: non_neg_integer() | nil,
-            prepared: {t(), reference()} | nil
+            prepared: reference() | nil
           }
 
   @doc "Validates a plan and returns its output dtype or ordered table schema."
@@ -88,6 +88,20 @@ defmodule Vortex.Scan do
   end
 
   @doc false
+  def count_rows(
+        %__MODULE__{
+          file: %File{session: nil} = file,
+          predicate: nil,
+          projection: projection,
+          prepared: prepared
+        } = plan,
+        _timeout
+      )
+      when is_nil(projection) or not is_nil(prepared) do
+    Native.file_count_unfiltered(file.reference, plan.range, plan.limit)
+    |> Error.translate(:count)
+  end
+
   def count_rows(%__MODULE__{file: file} = plan, timeout) do
     Vortex.Telemetry.with_storage(file.storage, :count, fn ->
       with {:ok, compiled} <- compile(plan) do
@@ -187,10 +201,9 @@ defmodule Vortex.Scan do
   @doc false
   def prepare(%__MODULE__{} = plan) do
     single_file!(plan, "prepare/1")
-    original = %{plan | prepared: nil}
 
-    with {:ok, compiled} <- compile(original),
-         do: {:ok, %{original | prepared: {original, compiled}}}
+    with {:ok, compiled} <- compile(%{plan | prepared: nil}),
+         do: {:ok, %{plan | prepared: compiled}}
   end
 
   @doc false
@@ -225,10 +238,8 @@ defmodule Vortex.Scan do
   # The timeout is for opening a file of a dataset; nothing else here waits.
   def compile(plan, timeout \\ 30_000)
 
-  def compile(%__MODULE__{prepared: {original, resource}} = plan, timeout) do
-    current = %{plan | prepared: nil}
-    if current === original, do: {:ok, resource}, else: compile(current, timeout)
-  end
+  def compile(%__MODULE__{prepared: compiled}, _timeout) when is_reference(compiled),
+    do: {:ok, compiled}
 
   # The files of a dataset share one schema, so the first one answers for all.
   def compile(%__MODULE__{file: %Dataset{}} = plan, timeout) do

@@ -22,16 +22,24 @@ pub enum Kind {
 }
 
 const KINDS: usize = 8;
-const NAMES: [&str; KINDS] = [
-    "files",
-    "arrays",
-    "plans",
-    "cursors",
-    "writers",
-    "storage_clients",
-    "jobs",
-    "stages",
-];
+
+mod stat_atoms {
+    rustler::atoms! {
+        files,
+        arrays,
+        plans,
+        cursors,
+        writers,
+        storage_clients,
+        jobs,
+        stages,
+        array_bytes,
+        pending_cleanup,
+        cancellations,
+        timeouts,
+        busy_rejections,
+    }
+}
 
 static LIVE: [AtomicI64; KINDS] = [const { AtomicI64::new(0) }; KINDS];
 static ARRAY_BYTES: AtomicI64 = AtomicI64::new(0);
@@ -69,8 +77,15 @@ impl Drop for Tracked {
         if self.bytes != 0 {
             ARRAY_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
         }
-        // This runs before the resource drops its data, well within the allocator's delay.
-        crate::allocator::freed();
+        let holds_native_data = match self.kind {
+            Kind::Job | Kind::Plan => false,
+            Kind::Array => self.bytes != 0,
+            Kind::File | Kind::Cursor | Kind::Writer | Kind::Storage | Kind::Stage => true,
+        };
+        if holds_native_data {
+            // This runs before the resource drops its data, well within the allocator's delay.
+            crate::allocator::freed();
+        }
     }
 }
 
@@ -92,38 +107,73 @@ impl Drop for PendingCleanup {
 
 #[rustler::nif]
 fn runtime_stats(env: Env<'_>) -> Term<'_> {
-    let mut pairs: Vec<(Term, Term)> = NAMES
-        .iter()
-        .zip(LIVE.iter())
-        .map(|(name, value)| {
-            (
-                rustler::types::atom::Atom::from_str(env, name)
-                    .expect("static atom")
-                    .encode(env),
-                value.load(Ordering::Relaxed).encode(env),
-            )
-        })
-        .collect();
-    let extra: [(&str, i64); 5] = [
-        ("array_bytes", ARRAY_BYTES.load(Ordering::Relaxed)),
-        ("pending_cleanup", PENDING_CLEANUP.load(Ordering::Relaxed)),
+    let pairs = [
         (
-            "cancellations",
-            CANCELLATIONS.load(Ordering::Relaxed) as i64,
+            stat_atoms::files().encode(env),
+            LIVE[Kind::File as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
         ),
-        ("timeouts", TIMEOUTS.load(Ordering::Relaxed) as i64),
         (
-            "busy_rejections",
-            BUSY_REJECTIONS.load(Ordering::Relaxed) as i64,
+            stat_atoms::arrays().encode(env),
+            LIVE[Kind::Array as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::plans().encode(env),
+            LIVE[Kind::Plan as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::cursors().encode(env),
+            LIVE[Kind::Cursor as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::writers().encode(env),
+            LIVE[Kind::Writer as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::storage_clients().encode(env),
+            LIVE[Kind::Storage as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::jobs().encode(env),
+            LIVE[Kind::Job as usize].load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            stat_atoms::stages().encode(env),
+            LIVE[Kind::Stage as usize]
+                .load(Ordering::Relaxed)
+                .encode(env),
+        ),
+        (
+            stat_atoms::array_bytes().encode(env),
+            ARRAY_BYTES.load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            stat_atoms::pending_cleanup().encode(env),
+            PENDING_CLEANUP.load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            stat_atoms::cancellations().encode(env),
+            (CANCELLATIONS.load(Ordering::Relaxed) as i64).encode(env),
+        ),
+        (
+            stat_atoms::timeouts().encode(env),
+            (TIMEOUTS.load(Ordering::Relaxed) as i64).encode(env),
+        ),
+        (
+            stat_atoms::busy_rejections().encode(env),
+            (BUSY_REJECTIONS.load(Ordering::Relaxed) as i64).encode(env),
         ),
     ];
-    for (name, value) in extra {
-        pairs.push((
-            rustler::types::atom::Atom::from_str(env, name)
-                .expect("static atom")
-                .encode(env),
-            value.encode(env),
-        ));
-    }
     Term::map_from_pairs(env, &pairs).expect("unique keys")
 }

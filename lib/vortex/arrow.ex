@@ -99,7 +99,7 @@ defmodule Vortex.Arrow do
   def to_ipc_stream!(source, opts \\ []) do
     opts =
       Options.validate!(opts,
-        batch_size: 8192,
+        batch_size: 65_536,
         max_bytes: 64 * 1024 * 1024,
         timeout: 30_000,
         compression: :none
@@ -115,7 +115,14 @@ defmodule Vortex.Arrow do
            fn -> Native.ipc_encoder_open(array.reference, nil, max_bytes, compression) end}
 
         %Scan{} = plan ->
-          batches = Vortex.stream!(plan, Keyword.take(opts, [:batch_size, :max_bytes, :timeout]))
+          stream_opts = [
+            batch_size: opts[:batch_size],
+            max_bytes: max_bytes,
+            timeout: opts[:timeout],
+            prefetch: 2
+          ]
+
+          batches = Vortex.stream!(plan, stream_opts)
 
           {batches,
            fn ->

@@ -50,6 +50,12 @@ defmodule Vortex.Request do
   def call(operation, :expired, _submit, fallback, _session),
     do: Error.translate({:error, fallback}, operation)
 
+  def call(operation, timeout, submit, fallback, nil) do
+    result = run(operation, submit, self(), timeout, fallback)
+    if result == {:error, :cancelled}, do: Vortex.Telemetry.cancelled(operation, :native)
+    Error.translate(result, operation)
+  end
+
   def call(operation, timeout, submit, fallback, session) do
     owner = self()
     deadline = deadline(timeout)
@@ -122,7 +128,19 @@ defmodule Vortex.Request do
           {:vortex_reply, ^job, {:error, :cancelled}} -> {:error, :timeout}
           {:vortex_reply, ^job, result} -> result
         after
-          @grace -> {:error, fallback}
+          @grace ->
+            case Vortex.Native.job_abandon(job) do
+              :sent ->
+                receive do
+                  {:vortex_reply, ^job, {:error, :cancelled}} -> {:error, :timeout}
+                  {:vortex_reply, ^job, result} -> result
+                after
+                  50 -> {:error, fallback}
+                end
+
+              _ ->
+                {:error, fallback}
+            end
         end
     end
   end

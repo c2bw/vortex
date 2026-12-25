@@ -7,20 +7,25 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use regex::bytes::{Regex, RegexBuilder};
+use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
-use vortex::array::arrays::{BoolArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
+use vortex::array::arrays::{
+    BoolArray, ConstantArray, Dict, DictArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+};
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex::array::kernel::SupportsFn;
 use vortex::array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef, ExecutionCtx, IntoArray, match_each_float_ptype, match_each_integer_ptype,
+    ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype, match_each_signed_integer_ptype,
 };
-use vortex::buffer::{BitBuffer, Buffer};
+use vortex::buffer::{BitBuffer, Buffer, ByteBuffer};
+use vortex::dtype::half::f16;
 use vortex::dtype::{DType, NativePType, Nullability, PType};
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::expr::{Expression, ScalarFnExprExt};
 use vortex::mask::Mask;
+use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 use vortex::temporal::datetime::{AnyTemporal, Date, TemporalMetadata, TimeUnit};
@@ -219,6 +224,71 @@ impl ScalarFnVTable for Call {
         let dtypes: Vec<DType> = inputs.iter().map(|input| input.dtype().clone()).collect();
         let dtype = self.return_dtype(function, &dtypes)?;
         let rows = args.row_count();
+
+        // O(1) identity for unsigned integer Abs — avoid even computing validity mask.
+        if *function == Function::Abs
+            && matches!(dtype, DType::Primitive(ptype, _) if ptype.is_unsigned_int())
+        {
+            return inputs
+                .into_iter()
+                .next()
+                .ok_or_else(|| vortex_err!("missing input"));
+        }
+
+        // Fast paths for constant and Dict-encoded text/regex functions before computing full validity.
+        match function {
+            Function::Matches(pattern) => {
+                if let Some(scalar) = inputs[0].as_constant() {
+                    let value = match scalar.as_utf8().value() {
+                        None => Scalar::null(dtype),
+                        Some(text) => Scalar::bool(
+                            pattern.0.is_match(text.as_str().as_bytes()),
+                            dtype.nullability(),
+                        ),
+                    };
+                    return Ok(ConstantArray::new(value, rows).into_array());
+                }
+                if let Some(dict) = inputs[0].as_opt::<Dict>()
+                    && dict.values().len() < rows
+                {
+                    let values = dict.values().clone();
+                    let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
+                    let val_dtype = DType::Bool(values.dtype().nullability());
+                    let matched = matches_varbinview(values, pattern, &val_valid, val_dtype, ctx)?;
+                    return DictArray::try_new(dict.codes().clone(), matched)
+                        .map(IntoArray::into_array);
+                }
+            }
+            Function::Upper | Function::Trim => {
+                if let Some(scalar) = inputs[0].as_constant() {
+                    let value = match scalar.as_utf8().value() {
+                        None => Scalar::null(dtype),
+                        Some(text) => {
+                            let s = text.as_str();
+                            let out = if *function == Function::Trim {
+                                Scalar::utf8(s.trim(), dtype.nullability())
+                            } else {
+                                Scalar::utf8(s.to_uppercase(), dtype.nullability())
+                            };
+                            out
+                        }
+                    };
+                    return Ok(ConstantArray::new(value, rows).into_array());
+                }
+                if let Some(dict) = inputs[0].as_opt::<Dict>()
+                    && dict.values().len() < rows
+                {
+                    let values = dict.values().clone();
+                    let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
+                    let val_dtype = values.dtype().clone();
+                    let transformed = text_single(function, values, val_dtype, &val_valid, ctx)?;
+                    return DictArray::try_new(dict.codes().clone(), transformed)
+                        .map(IntoArray::into_array);
+                }
+            }
+            _ => {}
+        }
+
         let mut valid = Mask::new_true(rows);
         for input in &inputs {
             if input.dtype().is_nullable() {
@@ -226,33 +296,34 @@ impl ScalarFnVTable for Call {
             }
         }
         match function {
-            Function::Upper | Function::Trim | Function::Concat => {
-                text(function, inputs, dtype, &valid, ctx)
+            Function::Upper | Function::Trim => {
+                let input = inputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing input"))?;
+                text_single(function, input, dtype, &valid, ctx)
             }
+            Function::Concat => concat_text(inputs, dtype, &valid, ctx),
             Function::Matches(pattern) => {
-                let input = inputs[0].clone().execute::<VarBinViewArray>(ctx)?;
-                let views = input.resolved_views();
-                let bits = BitBuffer::collect_bool(rows, |row| {
-                    valid.value(row) && pattern.0.is_match(views.bytes(row))
-                });
-                BoolArray::try_new(bits, Validity::from_mask(valid, dtype.nullability()))
-                    .map(IntoArray::into_array)
+                let input = inputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing input"))?;
+                matches_varbinview(input, pattern, &valid, dtype, ctx)
             }
             Function::Bucket(seconds) => bucket(*seconds, inputs, &dtype, valid, ctx),
             Function::Part(part) => {
-                let days_or_units = match temporal(&dtypes[0]) {
-                    Some(TemporalMetadata::Time(unit)) => units_per_second(*unit),
-                    _ => 1,
+                let unit = match temporal(&dtypes[0]) {
+                    Some(TemporalMetadata::Time(unit)) => *unit,
+                    _ => TimeUnit::Seconds,
                 };
                 let input = storage(inputs[0].clone(), ctx)?;
-                let part = *part;
-                let values = integers(&input, &valid, |value| part.of(value, days_or_units));
+                let values = part_values(&input, &valid, *part, unit);
                 Ok(primitive(values, valid, &dtype))
             }
             Function::StartOf(period) => {
                 let input = storage(inputs[0].clone(), ctx)?;
-                let period = *period;
-                let values = integers(&input, &valid, |days| period.start(days) as i32);
+                let values = start_of_values(&input, &valid, *period);
                 let ext = dtype
                     .as_extension_opt()
                     .ok_or_else(|| vortex_err!("expected a date"))?;
@@ -263,73 +334,43 @@ impl ScalarFnVTable for Call {
                 if dtype.is_float() =>
             {
                 let input = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
-                match_each_float_ptype!(input.ptype(), |T| {
-                    let values: Buffer<T> = input
-                        .as_slice::<T>()
-                        .iter()
-                        .map(|value| {
-                            let value = <T as FromFloat>::widen(*value);
-                            <T as FromFloat>::from_float(match function {
-                                Function::Floor => value.floor(),
-                                Function::Ceil => value.ceil(),
-                                Function::Abs => value.abs(),
-                                Function::Round(digits) => <T as FromFloat>::round(value, *digits),
-                                _ => value,
-                            })
-                        })
-                        .collect();
-                    Ok(primitive(values, valid, &dtype))
-                })
+                float_unary(&input, function, valid, &dtype)
             }
             Function::Abs => {
                 let input = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
-                match_each_integer_ptype!(input.ptype(), |T| {
+                let all = valid.all_true();
+                match_each_signed_integer_ptype!(input.ptype(), |T| {
                     let mut overflow = false;
-                    let values: Buffer<T> = input
-                        .as_slice::<T>()
-                        .iter()
-                        .enumerate()
-                        .map(|(row, value)| {
-                            if *value > 0 {
-                                return *value;
-                            }
-                            (0 as T).checked_sub(*value).unwrap_or_else(|| {
-                                overflow |= valid.value(row);
-                                0
+                    let slice = input.as_slice::<T>();
+                    let values: Buffer<T> = if all {
+                        slice
+                            .iter()
+                            .map(|&value| {
+                                value.checked_abs().unwrap_or_else(|| {
+                                    overflow = true;
+                                    0
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    } else {
+                        slice
+                            .iter()
+                            .enumerate()
+                            .map(|(row, &value)| {
+                                value.checked_abs().unwrap_or_else(|| {
+                                    overflow |= valid.value(row);
+                                    0
+                                })
+                            })
+                            .collect()
+                    };
                     if overflow {
                         vortex_bail!("{OVERFLOW}");
                     }
                     Ok(primitive(values, valid, &dtype))
                 })
             }
-            Function::Remainder => {
-                let left = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
-                let right = inputs[1].clone().execute::<PrimitiveArray>(ctx)?;
-                match_each_integer_ptype!(left.ptype(), |T| {
-                    let mut zero = false;
-                    let values: Buffer<T> = left
-                        .as_slice::<T>()
-                        .iter()
-                        .zip(right.as_slice::<T>())
-                        .enumerate()
-                        .map(|(row, (left, right))| {
-                            if *right == 0 {
-                                zero |= valid.value(row);
-                                return 0;
-                            }
-                            // MIN rem -1 is zero.
-                            left.wrapping_rem(*right)
-                        })
-                        .collect();
-                    if zero {
-                        vortex_bail!("{}", crate::guard::MESSAGE);
-                    }
-                    Ok(primitive(values, valid, &dtype))
-                })
-            }
+            Function::Remainder => remainder(inputs, &dtype, valid, ctx),
             _ => vortex_bail!("unsupported input"),
         }
     }
@@ -339,74 +380,268 @@ impl ScalarFnVTable for Call {
     }
 }
 
-trait FromFloat {
-    fn widen(self) -> f64;
-    fn from_float(value: f64) -> Self;
-    /// Rounds a value of this type, widened to `f64`, to some decimal digits.
-    fn round(value: f64, digits: u8) -> f64;
+fn matches_varbinview(
+    input: ArrayRef,
+    pattern: &Pattern,
+    valid: &Mask,
+    dtype: DType,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let rows = valid.len();
+    let input = input.execute::<VarBinViewArray>(ctx)?;
+    let views = input.resolved_views();
+    let bits = if valid.all_true() {
+        BitBuffer::collect_bool(rows, |row| pattern.0.is_match(views.bytes(row)))
+    } else {
+        BitBuffer::collect_bool(rows, |row| {
+            valid.value(row) && pattern.0.is_match(views.bytes(row))
+        })
+    };
+    BoolArray::try_new(
+        bits,
+        Validity::from_mask(valid.clone(), dtype.nullability()),
+    )
+    .map(IntoArray::into_array)
 }
 
-impl FromFloat for f64 {
-    fn widen(self) -> f64 {
-        self
-    }
-
-    fn from_float(value: f64) -> Self {
-        value
-    }
-
-    /// Rounds the exact value of a float half away from zero, as `Float.round/2` does.
-    fn round(value: f64, digits: u8) -> f64 {
-        if digits == 0 {
-            return value.round();
+fn float_unary(
+    input: &PrimitiveArray,
+    function: &Function,
+    valid: Mask,
+    dtype: &DType,
+) -> VortexResult<ArrayRef> {
+    match input.ptype() {
+        PType::F64 => {
+            let slice = input.as_slice::<f64>();
+            let values: Buffer<f64> = match *function {
+                Function::Floor => slice.iter().map(|&v| v.floor()).collect(),
+                Function::Ceil => slice.iter().map(|&v| v.ceil()).collect(),
+                Function::Abs => slice.iter().map(|&v| v.abs()).collect(),
+                Function::Round(0) => slice.iter().map(|&v| v.round()).collect(),
+                Function::Round(digits) => {
+                    let power = 10f64.powi(i32::from(digits));
+                    slice.iter().map(|&v| round_with_power(v, power)).collect()
+                }
+                _ => slice.iter().copied().collect(),
+            };
+            Ok(primitive(values, valid, dtype))
         }
-        let power = 10f64.powi(i32::from(digits));
-        let scaled = value * power;
-        // Beyond 2^52 a float has no fraction left.
-        if !scaled.is_finite() || scaled.abs() >= 4_503_599_627_370_496.0 {
-            return value;
+        PType::F32 => {
+            let slice = input.as_slice::<f32>();
+            let values: Buffer<f32> = match *function {
+                Function::Floor => slice.iter().map(|&v| v.floor()).collect(),
+                Function::Ceil => slice.iter().map(|&v| v.ceil()).collect(),
+                Function::Abs => slice.iter().map(|&v| v.abs()).collect(),
+                Function::Round(0) => slice.iter().map(|&v| v.round()).collect(),
+                Function::Round(digits) => {
+                    let power = 10f64.powi(i32::from(digits));
+                    slice
+                        .iter()
+                        .map(|&v| round_with_power(f64::from(v), power) as f32)
+                        .collect()
+                }
+                _ => slice.iter().copied().collect(),
+            };
+            Ok(primitive(values, valid, dtype))
         }
-        let rounded = if (scaled - scaled.trunc()).abs() == 0.5 {
-            // The product may itself be rounded to a tie; its error tells which side it is on.
-            let error = value.mul_add(power, -scaled) * scaled.signum();
-            if error < 0.0 {
-                scaled.trunc()
-            } else {
-                scaled.round()
+        PType::F16 => {
+            let slice = input.as_slice::<f16>();
+            let values: Buffer<f16> = match *function {
+                Function::Floor => slice
+                    .iter()
+                    .map(|&v| f16::from_f64(v.to_f64().floor()))
+                    .collect(),
+                Function::Ceil => slice
+                    .iter()
+                    .map(|&v| f16::from_f64(v.to_f64().ceil()))
+                    .collect(),
+                Function::Abs => slice
+                    .iter()
+                    .map(|&v| f16::from_f64(v.to_f64().abs()))
+                    .collect(),
+                Function::Round(0) => slice
+                    .iter()
+                    .map(|&v| f16::from_f64(v.to_f64().round()))
+                    .collect(),
+                Function::Round(digits) => {
+                    let power = 10f64.powi(i32::from(digits));
+                    slice
+                        .iter()
+                        .map(|&v| f16::from_f64(round_with_power(v.to_f64(), power)))
+                        .collect()
+                }
+                _ => slice.iter().copied().collect(),
+            };
+            Ok(primitive(values, valid, dtype))
+        }
+        _ => vortex_bail!("expected a float array"),
+    }
+}
+
+fn remainder(
+    inputs: Vec<ArrayRef>,
+    dtype: &DType,
+    valid: Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let rows = valid.len();
+    let DType::Primitive(ptype, _) = dtype else {
+        vortex_bail!("expected an integer array");
+    };
+    if valid.all_false() {
+        return Ok(ConstantArray::new(Scalar::null(dtype.clone()), rows).into_array());
+    }
+    let lhs_const = inputs[0].as_constant();
+    let rhs_const = inputs[1].as_constant();
+    if let Some(rhs_scalar) = rhs_const {
+        if let Some(lhs_scalar) = lhs_const {
+            return match_each_integer_ptype!(*ptype, |T| {
+                let r = rhs_scalar
+                    .as_primitive()
+                    .typed_value::<T>()
+                    .ok_or_else(|| vortex_err!("missing scalar"))?;
+                if r == 0 {
+                    vortex_bail!("{}", crate::guard::MESSAGE);
+                }
+                let l = lhs_scalar
+                    .as_primitive()
+                    .typed_value::<T>()
+                    .ok_or_else(|| vortex_err!("missing scalar"))?;
+                let out = Scalar::primitive(l.wrapping_rem(r), dtype.nullability());
+                Ok(ConstantArray::new(out, rows).into_array())
+            });
+        }
+        let left = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
+        return match_each_integer_ptype!(left.ptype(), |T| {
+            let r = rhs_scalar
+                .as_primitive()
+                .typed_value::<T>()
+                .ok_or_else(|| vortex_err!("missing scalar"))?;
+            if r == 0 {
+                // `valid` is not all_false (checked above), so at least one row divides by zero.
+                vortex_bail!("{}", crate::guard::MESSAGE);
             }
+            let values: Buffer<T> = left
+                .as_slice::<T>()
+                .iter()
+                .map(|&l| l.wrapping_rem(r))
+                .collect();
+            Ok(primitive(values, valid, dtype))
+        });
+    }
+    if let Some(lhs_scalar) = lhs_const {
+        let right = inputs[1].clone().execute::<PrimitiveArray>(ctx)?;
+        let all = valid.all_true();
+        return match_each_integer_ptype!(right.ptype(), |T| {
+            let l = lhs_scalar
+                .as_primitive()
+                .typed_value::<T>()
+                .ok_or_else(|| vortex_err!("missing scalar"))?;
+            let mut zero = false;
+            let slice = right.as_slice::<T>();
+            let values: Buffer<T> = if all {
+                slice
+                    .iter()
+                    .map(|&r| {
+                        if r == 0 {
+                            zero = true;
+                            0
+                        } else {
+                            l.wrapping_rem(r)
+                        }
+                    })
+                    .collect()
+            } else {
+                slice
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &r)| {
+                        if r == 0 {
+                            zero |= valid.value(row);
+                            0
+                        } else {
+                            l.wrapping_rem(r)
+                        }
+                    })
+                    .collect()
+            };
+            if zero {
+                vortex_bail!("{}", crate::guard::MESSAGE);
+            }
+            Ok(primitive(values, valid, dtype))
+        });
+    }
+    let left = inputs[0].clone().execute::<PrimitiveArray>(ctx)?;
+    let right = inputs[1].clone().execute::<PrimitiveArray>(ctx)?;
+    let all = valid.all_true();
+    match_each_integer_ptype!(left.ptype(), |T| {
+        let mut zero = false;
+        let lslice = left.as_slice::<T>();
+        let rslice = right.as_slice::<T>();
+        let values: Buffer<T> = if all {
+            lslice
+                .iter()
+                .zip(rslice)
+                .map(|(&l, &r)| {
+                    if r == 0 {
+                        zero = true;
+                        0
+                    } else {
+                        // MIN rem -1 is zero.
+                        l.wrapping_rem(r)
+                    }
+                })
+                .collect()
+        } else {
+            lslice
+                .iter()
+                .zip(rslice)
+                .enumerate()
+                .map(|(row, (&l, &r))| {
+                    if r == 0 {
+                        zero |= valid.value(row);
+                        0
+                    } else {
+                        l.wrapping_rem(r)
+                    }
+                })
+                .collect()
+        };
+        if zero {
+            vortex_bail!("{}", crate::guard::MESSAGE);
+        }
+        Ok(primitive(values, valid, dtype))
+    })
+}
+
+/// Rounds the exact value of a float half away from zero using precomputed `power = 10^digits`.
+#[inline]
+fn round_with_power(value: f64, power: f64) -> f64 {
+    let scaled = value * power;
+    // Beyond 2^52 a float has no fraction left.
+    if !scaled.is_finite() || scaled.abs() >= 4_503_599_627_370_496.0 {
+        return value;
+    }
+    let rounded = if (scaled - scaled.trunc()).abs() == 0.5 {
+        // The product may itself be rounded to a tie; its error tells which side it is on.
+        let error = value.mul_add(power, -scaled) * scaled.signum();
+        if error < 0.0 {
+            scaled.trunc()
         } else {
             scaled.round()
-        };
-        rounded / power
-    }
+        }
+    } else {
+        scaled.round()
+    };
+    rounded / power
 }
 
-impl FromFloat for f32 {
-    fn widen(self) -> f64 {
-        f64::from(self)
+#[cfg(test)]
+fn round_exact(value: f64, digits: u8) -> f64 {
+    if digits == 0 {
+        return value.round();
     }
-
-    fn from_float(value: f64) -> Self {
-        value as f32
-    }
-
-    fn round(value: f64, digits: u8) -> f64 {
-        <f64 as FromFloat>::round(value, digits)
-    }
-}
-
-impl FromFloat for vortex::dtype::half::f16 {
-    fn widen(self) -> f64 {
-        self.to_f64()
-    }
-
-    fn from_float(value: f64) -> Self {
-        Self::from_f64(value)
-    }
-
-    fn round(value: f64, digits: u8) -> f64 {
-        <f64 as FromFloat>::round(value, digits)
-    }
+    round_with_power(value, 10f64.powi(i32::from(digits)))
 }
 
 fn primitive<T: NativePType>(values: Buffer<T>, valid: Mask, dtype: &DType) -> ArrayRef {
@@ -425,21 +660,70 @@ fn storage(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<PrimitiveArr
 /// Maps the valid values; a value under a null may be anything.
 #[allow(clippy::unnecessary_cast)]
 fn integers<T: Default>(array: &PrimitiveArray, valid: &Mask, map: impl Fn(i64) -> T) -> Buffer<T> {
-    let all = valid.all_true();
-    match_each_integer_ptype!(array.ptype(), |S| {
-        array
-            .as_slice::<S>()
-            .iter()
-            .enumerate()
-            .map(|(row, value)| {
-                if all || valid.value(row) {
-                    map(*value as i64)
-                } else {
-                    T::default()
-                }
-            })
-            .collect()
-    })
+    if valid.all_true() {
+        match_each_integer_ptype!(array.ptype(), |S| {
+            array
+                .as_slice::<S>()
+                .iter()
+                .map(|&value| map(value as i64))
+                .collect()
+        })
+    } else {
+        match_each_integer_ptype!(array.ptype(), |S| {
+            array
+                .as_slice::<S>()
+                .iter()
+                .enumerate()
+                .map(|(row, &value)| {
+                    if valid.value(row) {
+                        map(value as i64)
+                    } else {
+                        T::default()
+                    }
+                })
+                .collect()
+        })
+    }
+}
+
+fn part_values(input: &PrimitiveArray, valid: &Mask, part: Part, unit: TimeUnit) -> Buffer<i64> {
+    match part {
+        Part::Year => integers(input, valid, |v| civil(v).0),
+        Part::Quarter => integers(input, valid, |v| (civil(v).1 + 2) / 3),
+        Part::Month => integers(input, valid, |v| civil(v).1),
+        Part::Day => integers(input, valid, |v| civil(v).2),
+        Part::Weekday => integers(input, valid, |v| weekday(v) + 1),
+        Part::Hour => match unit {
+            TimeUnit::Nanoseconds => integers(input, valid, |v| v / 3_600_000_000_000),
+            TimeUnit::Microseconds => integers(input, valid, |v| v / 3_600_000_000),
+            TimeUnit::Milliseconds => integers(input, valid, |v| v / 3_600_000),
+            TimeUnit::Seconds | TimeUnit::Days => integers(input, valid, |v| v / 3_600),
+        },
+        Part::Minute => match unit {
+            TimeUnit::Nanoseconds => integers(input, valid, |v| (v / 60_000_000_000) % 60),
+            TimeUnit::Microseconds => integers(input, valid, |v| (v / 60_000_000) % 60),
+            TimeUnit::Milliseconds => integers(input, valid, |v| (v / 60_000) % 60),
+            TimeUnit::Seconds | TimeUnit::Days => integers(input, valid, |v| (v / 60) % 60),
+        },
+        Part::Second => match unit {
+            TimeUnit::Nanoseconds => integers(input, valid, |v| (v / 1_000_000_000) % 60),
+            TimeUnit::Microseconds => integers(input, valid, |v| (v / 1_000_000) % 60),
+            TimeUnit::Milliseconds => integers(input, valid, |v| (v / 1_000) % 60),
+            TimeUnit::Seconds | TimeUnit::Days => integers(input, valid, |v| v % 60),
+        },
+    }
+}
+
+fn start_of_values(input: &PrimitiveArray, valid: &Mask, period: Period) -> Buffer<i32> {
+    match period {
+        Period::Week => integers(input, valid, |days| (days - weekday(days)) as i32),
+        Period::Month => integers(input, valid, |days| {
+            let (_, _, day) = civil(days);
+            (days - (day - 1)) as i32
+        }),
+        Period::Quarter => integers(input, valid, |days| Period::Quarter.start(days) as i32),
+        Period::Year => integers(input, valid, |days| Period::Year.start(days) as i32),
+    }
 }
 
 fn units_per_second(unit: TimeUnit) -> i64 {
@@ -486,6 +770,7 @@ fn bucket(
 }
 
 /// Year, month and day of a day count from 1970-01-01 in the proleptic Gregorian calendar.
+#[inline]
 fn civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
@@ -506,6 +791,7 @@ fn civil(days: i64) -> (i64, i64, i64) {
 }
 
 /// The day of the year of the first of a month.
+#[inline]
 fn days_before(year: i64, month: i64) -> i64 {
     const DAYS: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
@@ -513,27 +799,13 @@ fn days_before(year: i64, month: i64) -> i64 {
 }
 
 /// Days since the last Monday; 1970-01-01 was a Thursday.
+#[inline]
 fn weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7)
 }
 
-impl Part {
-    /// `value` is a day count, or a time of day in units of which a second has `per_second`.
-    fn of(self, value: i64, per_second: i64) -> i64 {
-        match self {
-            Self::Year => civil(value).0,
-            Self::Quarter => (civil(value).1 + 2) / 3,
-            Self::Month => civil(value).1,
-            Self::Day => civil(value).2,
-            Self::Weekday => weekday(value) + 1,
-            Self::Hour => value / per_second / 3600,
-            Self::Minute => value / per_second / 60 % 60,
-            Self::Second => value / per_second % 60,
-        }
-    }
-}
-
 impl Period {
+    #[inline]
     fn start(self, days: i64) -> i64 {
         if self == Self::Week {
             return days - weekday(days);
@@ -548,50 +820,133 @@ impl Period {
     }
 }
 
-fn text(
+fn text_single(
     function: &Function,
+    input: ArrayRef,
+    dtype: DType,
+    valid: &Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let rows = valid.len();
+    let input = input.execute::<VarBinViewArray>(ctx)?;
+    let views = input.resolved_views();
+    let mut builder = VarBinViewBuilder::with_capacity_in(dtype, rows, ctx.allocator().clone());
+    let all = valid.all_true();
+    match function {
+        Function::Trim => {
+            for row in 0..rows {
+                if !all && !valid.value(row) {
+                    builder.append_null();
+                    continue;
+                }
+                let text = std::str::from_utf8(views.bytes(row))
+                    .map_err(|_| vortex_err!("the text is not UTF-8"))?;
+                builder.append_value(text.trim());
+            }
+        }
+        Function::Upper => {
+            let mut ascii_buf = Vec::new();
+            let mut scratch = String::new();
+            for row in 0..rows {
+                if !all && !valid.value(row) {
+                    builder.append_null();
+                    continue;
+                }
+                let bytes = views.bytes(row);
+                if bytes.is_ascii() {
+                    ascii_buf.clear();
+                    ascii_buf.extend(bytes.iter().map(u8::to_ascii_uppercase));
+                    builder.append_value(&ascii_buf);
+                } else {
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| vortex_err!("the text is not UTF-8"))?;
+                    scratch.clear();
+                    for ch in text.chars() {
+                        for upper in ch.to_uppercase() {
+                            scratch.push(upper);
+                        }
+                    }
+                    builder.append_value(&scratch);
+                }
+            }
+        }
+        _ => vortex_bail!("expected single-input text function"),
+    }
+    Ok(builder.finish())
+}
+
+enum ConcatInput {
+    Const(ByteBuffer),
+    Array(VarBinViewArray),
+}
+
+fn concat_text(
     inputs: Vec<ArrayRef>,
     dtype: DType,
     valid: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let rows = valid.len();
-    let inputs = inputs
-        .into_iter()
-        .map(|input| input.execute::<VarBinViewArray>(ctx))
-        .collect::<VortexResult<Vec<_>>>()?;
-    let views: Vec<_> = inputs.iter().map(|input| input.resolved_views()).collect();
+    if valid.all_false() {
+        return Ok(ConstantArray::new(Scalar::null(dtype), rows).into_array());
+    }
+    let mut all_const = true;
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if let Some(scalar) = input.as_constant() {
+            match scalar.as_utf8().value() {
+                None => {
+                    return Ok(ConstantArray::new(Scalar::null(dtype), rows).into_array());
+                }
+                Some(text) => {
+                    resolved.push(ConcatInput::Const(text.inner().clone()));
+                }
+            }
+        } else {
+            all_const = false;
+            resolved.push(ConcatInput::Array(input.execute::<VarBinViewArray>(ctx)?));
+        }
+    }
+    if all_const {
+        let mut joined = String::new();
+        for part in &resolved {
+            if let ConcatInput::Const(bytes) = part {
+                let s = std::str::from_utf8(bytes.as_slice())
+                    .map_err(|_| vortex_err!("the text is not UTF-8"))?;
+                joined.push_str(s);
+            }
+        }
+        return Ok(
+            ConstantArray::new(Scalar::utf8(joined, dtype.nullability()), rows).into_array(),
+        );
+    }
+    enum PartView<'a> {
+        Const(&'a [u8]),
+        Views(vortex::array::arrays::varbinview::ResolvedViews<'a>),
+    }
+    let parts: Vec<PartView<'_>> = resolved
+        .iter()
+        .map(|item| match item {
+            ConcatInput::Const(bytes) => PartView::Const(bytes.as_slice()),
+            ConcatInput::Array(array) => PartView::Views(array.resolved_views()),
+        })
+        .collect();
     let mut builder = VarBinViewBuilder::with_capacity_in(dtype, rows, ctx.allocator().clone());
     let mut joined = Vec::new();
+    let all = valid.all_true();
     for row in 0..rows {
-        if !valid.value(row) {
+        if !all && !valid.value(row) {
             builder.append_null();
             continue;
         }
-        let bytes = views[0].bytes(row);
-        match function {
-            Function::Concat => {
-                joined.clear();
-                for view in &views {
-                    joined.extend_from_slice(view.bytes(row));
-                }
-                builder.append_value(&joined);
-            }
-            Function::Upper if bytes.is_ascii() => {
-                joined.clear();
-                joined.extend(bytes.iter().map(u8::to_ascii_uppercase));
-                builder.append_value(&joined);
-            }
-            _ => {
-                let text =
-                    std::str::from_utf8(bytes).map_err(|_| vortex_err!("the text is not UTF-8"))?;
-                if *function == Function::Trim {
-                    builder.append_value(text.trim());
-                } else {
-                    builder.append_value(text.to_uppercase());
-                }
+        joined.clear();
+        for part in &parts {
+            match part {
+                PartView::Const(bytes) => joined.extend_from_slice(bytes),
+                PartView::Views(views) => joined.extend_from_slice(views.bytes(row)),
             }
         }
+        builder.append_value(&joined);
     }
     Ok(builder.finish())
 }
@@ -629,7 +984,6 @@ mod tests {
 
     #[test]
     fn rounding_uses_the_exact_value() {
-        let round = <f64 as FromFloat>::round;
         for (value, digits, expected) in [
             (2.675, 2, 2.67),
             (1.115, 2, 1.11),
@@ -638,8 +992,8 @@ mod tests {
             (2.5, 0, 3.0),
             (1e300, 3, 1e300),
         ] {
-            assert_eq!(round(value, digits), expected, "{value}");
+            assert_eq!(round_exact(value, digits), expected, "{value}");
         }
-        assert!(round(f64::NAN, 2).is_nan());
+        assert!(round_exact(f64::NAN, 2).is_nan());
     }
 }

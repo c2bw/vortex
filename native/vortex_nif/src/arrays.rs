@@ -1,10 +1,13 @@
-use crate::request::caught;
+use crate::request::{caught, guarded};
 use rustler::{Atom, Encoder, Env, ResourceArc, Term};
-use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute, arrays::StructArray};
-use vortex::dtype::Nullability;
+use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
+use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::{Chunked, ChunkedArray, Struct, StructArray};
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex::dtype::{DType, Nullability};
 use vortex::expr::{self, ArrayExprExt};
 
-use crate::{Array, atoms, convert, engine, request};
+use crate::{Array, EncodedArray, atoms, convert, engine, request};
 
 type InputError = (Atom, Option<String>, usize);
 
@@ -15,10 +18,53 @@ fn array_from_list<'a>(env: Env<'a>, values: Term<'a>, dtype: Term<'a>) -> Term<
         .and_then(|dtype| {
             let mut budget = convert::MAX_INPUT_BYTES;
             convert::vector_input(values, &dtype, &mut budget)
-                .map(|array| ResourceArc::new(Array::new(array)))
+                .map(EncodedArray::new)
                 .map_err(|(code, index)| (code, None, index))
         });
     result.encode(env)
+}
+
+fn decode_row_schema(schema: Term) -> Result<Vec<(String, DType)>, InputError> {
+    if schema.is_list() {
+        let len = schema
+            .list_length()
+            .map_err(|_| (atoms::schema_mismatch(), None, 0))?;
+        if len > convert::MAX_FIELDS {
+            return Err((atoms::resource_limit(), None, 0));
+        }
+        let entries: Vec<(String, Term)> = schema
+            .decode()
+            .map_err(|_| (atoms::schema_mismatch(), None, 0))?;
+        let mut fields = Vec::with_capacity(entries.len());
+        for (name, dtype_term) in entries {
+            let dtype = convert::dtype(dtype_term).map_err(|code| (code, Some(name.clone()), 0))?;
+            fields.push((name, dtype));
+        }
+        Ok(fields)
+    } else {
+        let dtype = convert::dtype(schema).map_err(|code| (code, None, 0))?;
+        let Some(fields) = engine::schema_fields(&dtype) else {
+            return Err((atoms::schema_mismatch(), None, 0));
+        };
+        Ok(fields
+            .map(|(name, child)| (name.to_string(), child))
+            .collect())
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_from_rows<'a>(
+    env: Env<'a>,
+    rows: Term<'a>,
+    schema: Term<'a>,
+    missing_nil: bool,
+) -> Term<'a> {
+    guarded(env, || {
+        let fields = decode_row_schema(schema)?;
+        let mut budget = convert::MAX_INPUT_BYTES;
+        convert::rows_input(env, rows, fields, missing_nil, &mut budget, 1_000_000)
+            .map(EncodedArray::new)
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -26,7 +72,7 @@ fn array_from_columns<'a>(env: Env<'a>, columns: Vec<(String, Term<'a>, Term<'a>
     from_columns(columns).encode(env)
 }
 
-fn from_columns(columns: Vec<(String, Term, Term)>) -> Result<ResourceArc<Array>, InputError> {
+fn from_columns(columns: Vec<(String, Term, Term)>) -> Result<EncodedArray, InputError> {
     let mut budget = convert::MAX_INPUT_BYTES;
     let mut fields = Vec::with_capacity(columns.len());
     let mut names = std::collections::HashSet::with_capacity(columns.len());
@@ -59,15 +105,74 @@ fn from_columns(columns: Vec<(String, Term, Term)>) -> Result<ResourceArc<Array>
         )
         .map_err(|_| (atoms::schema_mismatch(), None, 0))?
     };
-    Ok(ResourceArc::new(Array::new(array.into_array())))
+    Ok(EncodedArray::new(array.into_array()))
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
-fn array_info(env: Env<'_>, array: ResourceArc<Array>) -> (usize, Term<'_>, String, u64) {
+#[rustler::nif]
+fn array_field(array: ResourceArc<Array>, name: String) -> Result<EncodedArray, Atom> {
+    caught(|| {
+        let dtype = array.0.dtype();
+        let Some(struct_fields) = dtype.as_struct_fields_opt() else {
+            return Err(atoms::invalid_expression());
+        };
+        let Some(idx) = struct_fields.find(name.as_str()) else {
+            return Err(atoms::invalid_expression());
+        };
+
+        if !dtype.is_nullable() {
+            if let Some(struct_arr) = array.0.as_opt::<Struct>()
+                && let Some(field) = struct_arr.unmasked_field_opt(idx)
+            {
+                return Ok(EncodedArray::new(field.clone()));
+            }
+            if let Some(chunked) = array.0.as_opt::<Chunked>() {
+                let chunks = ChunkedArraySlotsExt::chunks(&chunked);
+                if chunks.iter().all(|c| c.is::<Struct>()) {
+                    let field_dtype = struct_fields
+                        .field_by_index(idx)
+                        .ok_or_else(atoms::invalid_expression)?;
+                    if chunks.len() == 1
+                        && let Some(s) = chunks[0].as_opt::<Struct>()
+                        && let Some(f) = s.unmasked_field_opt(idx)
+                    {
+                        return Ok(EncodedArray::new(f.clone()));
+                    }
+                    let mut field_chunks = Vec::with_capacity(chunks.len());
+                    for chunk in chunks.iter() {
+                        let s = chunk.as_opt::<Struct>().ok_or_else(atoms::internal)?;
+                        let f = s.unmasked_field_opt(idx).ok_or_else(atoms::internal)?;
+                        field_chunks.push(f.clone());
+                    }
+                    let combined = ChunkedArray::try_new(field_chunks, field_dtype)
+                        .map(IntoArray::into_array)
+                        .map_err(crate::local::read_error)?;
+                    return Ok(EncodedArray::new(combined));
+                }
+            }
+        }
+
+        let expression = expr::get_item(name.as_str(), expr::root())
+            .bind(dtype)
+            .map_err(|_| atoms::invalid_expression())?;
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        let child = array
+            .0
+            .clone()
+            .apply_bound(&expression)
+            .and_then(|child| child.execute::<ArrayRef>(&mut ctx))
+            .map_err(crate::local::read_error)?;
+        Ok(EncodedArray::new(child))
+    })
+}
+
+#[rustler::nif]
+fn array_info(env: Env<'_>, array: ResourceArc<Array>) -> (usize, Term<'_>, Term<'_>, u64) {
+    let encoding_id = array.0.encoding_id();
+    let encoding: &str = encoding_id.as_ref();
     (
         array.0.len(),
         convert::schema(env, array.0.dtype(), 0),
-        array.0.encoding_id().to_string(),
+        encoding.encode(env),
         array.nbytes(),
     )
 }
@@ -117,14 +222,14 @@ fn values<'a>(
 ) -> Result<Term<'a>, Atom> {
     let array = resolve_lazy(array, ctx)?;
     let mut remaining = *budget;
-    match crate::output::terms(env, array.clone(), &mut remaining, 0, ctx) {
-        Ok(terms) => {
+    match crate::output::list_term(env, &array, ctx, &mut remaining) {
+        Ok(list) => {
             *budget = remaining;
-            Ok(terms.encode(env))
+            Ok(list)
         }
         // The columnar pass also charges values below null parents, so the exact pass decides.
         Err(code) if code == atoms::resource_limit() => {
-            Ok(crate::output::probe(env, &array, budget, 0, ctx)?.encode(env))
+            crate::output::probe_list(env, &array, budget, 0, ctx)
         }
         Err(code) => Err(code),
     }
@@ -141,17 +246,16 @@ fn array_columns<'a>(
     limits: (usize, usize),
 ) -> Result<Term<'a>, Atom> {
     caught(|| {
-        let available: Vec<String> = engine::schema_fields(array.0.dtype())
-            .ok_or_else(atoms::unsupported_type)?
-            .map(|(name, _)| name.to_string())
-            .collect();
-        let names = match selected {
-            None => available,
+        let fields = engine::schema_fields(array.0.dtype()).ok_or_else(atoms::unsupported_type)?;
+        let names: Vec<String> = match selected {
+            None => fields.map(|(name, _)| name.to_string()).collect(),
             Some(names) => {
+                let available: std::collections::HashSet<&str> =
+                    fields.map(|(name, _)| name).collect();
                 let mut seen = std::collections::HashSet::with_capacity(names.len());
                 if names
                     .iter()
-                    .any(|name| !available.contains(name) || !seen.insert(name))
+                    .any(|name| !available.contains(name.as_str()) || !seen.insert(name.as_str()))
                 {
                     return Err(atoms::schema_mismatch());
                 }

@@ -45,8 +45,8 @@ use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex::array::arrays::{
-    Chunked, Constant, Dict, Extension, FixedSizeList, List, ListView, Masked, PrimitiveArray,
-    Slice, Struct, VarBin, VarBinView,
+    Chunked, Constant, ConstantArray, Dict, Extension, FixedSizeList, List, ListView, Masked,
+    PrimitiveArray, Slice, Struct, VarBin, VarBinView,
 };
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -54,6 +54,7 @@ use vortex::buffer::Buffer;
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::mask::{AllOr, Mask};
+use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
 use crate::engine::EngineError;
@@ -128,19 +129,21 @@ impl<'a> Weights<'a> {
 pub struct Selection {
     pub requested_len: usize,
     pub sorted: Buffer<u64>,
-    /// `None` when input was already strictly sorted and unique (identity permutation, unit weights).
+    /// `None` when every requested row is unique (unit weights).
     multiplicity: Option<Vec<u64>>,
-    /// Precomputed inverse position map built during the single normalization sort (`None` for identity).
-    inverse: Option<Buffer<u64>>,
+    /// Precomputed narrowed inverse codes (`None` for identity).
+    inverse: Option<ArrayRef>,
+    /// Exact `nbytes()` of `inverse` (0 for identity or `ConstantArray`).
+    inverse_bytes: u64,
 }
 
 impl Selection {
     /// Validates positions and working memory before building the sorted unique set.
     ///
-    /// Strictly sorted unique inputs are detected in one bounds-checked pass with zero
-    /// cloning, sorting, deduplication, binary search, or inverse allocation.
-    /// Unsorted or duplicate inputs sort a permutation and reuse the request buffer for
-    /// the inverse mapping. Once the permutation is released, it makes room for weights.
+    /// Strictly sorted unique, strictly reverse-sorted unique, and all-equal inputs are detected
+    /// in one bounds-checked pass in O(N) without sorting. Unsorted or duplicate inputs sort a
+    /// permutation, deduplicate with inline multiplicity counting, and narrow inverse codes to
+    /// the smallest integer width that fits `sorted.len() - 1`.
     pub fn new(
         mut requested: Vec<u64>,
         row_count: u64,
@@ -149,15 +152,26 @@ impl Selection {
         let requested_len = requested.len();
         Self::check_index_budget(requested_len, limits)?;
 
-        // Single pass: validate bounds AND detect strictly sorted unique input.
+        // Single pass: validate bounds AND detect strictly sorted unique,
+        // strictly reverse-sorted unique, and all-equal inputs.
         let mut is_sorted_unique = true;
+        let mut is_reverse_unique = requested_len > 1;
+        let mut all_equal = requested_len > 1;
         let mut prev = 0u64;
         for (i, &idx) in requested.iter().enumerate() {
             if idx >= row_count {
                 return Err(EngineError::OutOfBounds);
             }
-            if i > 0 && idx <= prev {
-                is_sorted_unique = false;
+            if i > 0 {
+                if idx <= prev {
+                    is_sorted_unique = false;
+                }
+                if idx >= prev {
+                    is_reverse_unique = false;
+                }
+                if idx != prev {
+                    all_equal = false;
+                }
             }
             prev = idx;
         }
@@ -168,30 +182,77 @@ impl Selection {
                 sorted: requested.into(),
                 multiplicity: None,
                 inverse: None,
+                inverse_bytes: 0,
             });
         }
 
-        let mut sorted = Vec::with_capacity(requested_len);
+        if all_equal {
+            let idx = requested[0];
+            drop(requested);
+            let inverse = ConstantArray::new(Scalar::from(0u8), requested_len).into_array();
+            return Ok(Self {
+                requested_len,
+                sorted: vec![idx].into(),
+                multiplicity: Some(vec![requested_len as u64]),
+                inverse: Some(inverse),
+                inverse_bytes: 0,
+            });
+        }
 
-        for position in sorted_positions(&requested, row_count) {
+        if is_reverse_unique {
+            requested.reverse();
+            let (inverse, inverse_bytes) = reverse_inverse_array(requested_len);
+            return Ok(Self {
+                requested_len,
+                sorted: requested.into(),
+                multiplicity: None,
+                inverse: Some(inverse),
+                inverse_bytes,
+            });
+        }
+
+        // Defer `sorted` allocation until after `sorted_positions` finishes sorting so the sort
+        // step only holds 2 buffers (`requested` + `order`) instead of 3.
+        let positions = sorted_positions(&requested, row_count);
+        let mut sorted = Vec::with_capacity(requested_len);
+        let mut multiplicity: Option<Vec<u64>> = None;
+
+        for position in positions {
             let index = requested[position];
-            if sorted.last() != Some(&index) {
+            if sorted.last() == Some(&index) {
+                let counts = multiplicity.get_or_insert_with(|| vec![1u64; sorted.len()]);
+                if let Some(last) = counts.last_mut() {
+                    *last += 1;
+                }
+            } else {
                 sorted.push(index);
+                if let Some(counts) = &mut multiplicity {
+                    counts.push(1);
+                }
             }
             // The permutation visits each original position once.
             requested[position] = (sorted.len() - 1) as u64;
         }
 
-        let mut multiplicity = vec![0u64; sorted.len()];
-        for &position in &requested {
-            multiplicity[position as usize] += 1;
+        if sorted.len().saturating_mul(2) < sorted.capacity() {
+            sorted.shrink_to_fit();
         }
+        if sorted.len() == requested_len {
+            multiplicity = None;
+        } else if let Some(counts) = &mut multiplicity
+            && counts.len().saturating_mul(2) < counts.capacity()
+        {
+            counts.shrink_to_fit();
+        }
+
+        let (inverse, inverse_bytes) = narrow_inverse(requested, sorted.len());
 
         Ok(Self {
             requested_len,
             sorted: sorted.into(),
-            multiplicity: Some(multiplicity),
-            inverse: Some(requested.into()),
+            multiplicity,
+            inverse: Some(inverse),
+            inverse_bytes,
         })
     }
 
@@ -232,23 +293,103 @@ impl Selection {
         max_bytes: u64,
         cancelled: Option<&AtomicBool>,
     ) -> Result<ArrayRef, EngineError> {
+        let unique_bytes = if self.inverse.is_some() {
+            unique.nbytes()
+        } else {
+            0
+        };
+        self.restore_with_cancel_with_bytes(session, unique, unique_bytes, max_bytes, cancelled)
+            .map(|(restored, _)| restored)
+    }
+
+    /// Like [`Self::restore_with_cancel`], accepting the precomputed `unique_bytes` and returning
+    /// the exact retained `nbytes()` of the restored array without re-walking `unique`.
+    pub fn restore_with_cancel_with_bytes(
+        &self,
+        session: &VortexSession,
+        unique: ArrayRef,
+        unique_bytes: u64,
+        max_bytes: u64,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(ArrayRef, u64), EngineError> {
         if unique.len() != self.sorted.len() {
             return Err(EngineError::Internal);
         }
         check_logical_weights(session, &unique, self.weights(), max_bytes, cancelled)?;
         let Some(inverse) = &self.inverse else {
-            return Ok(unique);
+            return Ok((unique, unique_bytes));
         };
-        let inverse_arr = PrimitiveArray::new(inverse.clone(), Validity::NonNullable).into_array();
-        let restored = unique.take(inverse_arr).map_err(EngineError::Vortex)?;
-        if restored.len() != self.requested_len || restored.nbytes() > max_bytes {
+        let restored_bytes = unique_bytes.saturating_add(self.inverse_bytes);
+        if restored_bytes > max_bytes {
             return Err(EngineError::ResourceLimit);
         }
-        Ok(restored)
+        let restored = unique.take(inverse.clone()).map_err(EngineError::Vortex)?;
+        if restored.len() != self.requested_len {
+            return Err(EngineError::ResourceLimit);
+        }
+        Ok((restored, restored_bytes))
     }
 
     pub fn sorted_array(&self) -> ArrayRef {
         PrimitiveArray::new(self.sorted.clone(), Validity::NonNullable).into_array()
+    }
+}
+
+fn reverse_inverse_array(n: usize) -> (ArrayRef, u64) {
+    let max_code = n.saturating_sub(1);
+    if max_code <= usize::from(u8::MAX) {
+        let codes: Vec<u8> = (0..n).rev().map(|i| i as u8).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            n as u64,
+        )
+    } else if max_code <= usize::from(u16::MAX) {
+        let codes: Vec<u16> = (0..n).rev().map(|i| i as u16).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            (n as u64) * 2,
+        )
+    } else if u32::try_from(max_code).is_ok() {
+        let codes: Vec<u32> = (0..n).rev().map(|i| i as u32).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            (n as u64) * 4,
+        )
+    } else {
+        let codes: Vec<u64> = (0..n).rev().map(|i| i as u64).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            (n as u64) * 8,
+        )
+    }
+}
+
+fn narrow_inverse(requested: Vec<u64>, unique_len: usize) -> (ArrayRef, u64) {
+    let n = requested.len();
+    let max_code = unique_len.saturating_sub(1);
+    if max_code <= usize::from(u8::MAX) {
+        let codes: Vec<u8> = requested.into_iter().map(|v| v as u8).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            n as u64,
+        )
+    } else if max_code <= usize::from(u16::MAX) {
+        let codes: Vec<u16> = requested.into_iter().map(|v| v as u16).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            (n as u64) * 2,
+        )
+    } else if u32::try_from(max_code).is_ok() {
+        let codes: Vec<u32> = requested.into_iter().map(|v| v as u32).collect();
+        (
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array(),
+            (n as u64) * 4,
+        )
+    } else {
+        (
+            PrimitiveArray::new(Buffer::from(requested), Validity::NonNullable).into_array(),
+            (n as u64) * 8,
+        )
     }
 }
 
@@ -933,6 +1074,8 @@ fn measure_array(
     measure_scalar_fallback(array, weights, max_bytes, acc, ctx, cancelled, stats)
 }
 
+const VIEW_SUM_CHUNK: usize = 1024;
+
 fn measure_varbinview_views(
     views: &[vortex::array::arrays::varbinview::BinaryView],
     mask: &Mask,
@@ -944,17 +1087,191 @@ fn measure_varbinview_views(
         AllOr::None => Ok(()),
         AllOr::All => match weights {
             Weights::Unit(_) => {
-                for view in views {
-                    add_checked(acc, u64::from(view.len()), max_bytes)?;
+                // At most 1024 * u32::MAX (< 2^42) per chunk, so `sum` cannot overflow u64.
+                for chunk in views.chunks(VIEW_SUM_CHUNK) {
+                    let mut sum = 0u64;
+                    for view in chunk {
+                        sum += u64::from(view.len());
+                    }
+                    add_checked(acc, sum, max_bytes)?;
                 }
                 Ok(())
             }
             Weights::Weighted(ws) => {
-                for (view, &w) in views.iter().zip(ws.iter()) {
+                // At most 1024 * u32::MAX * u64::MAX (< 2^106) per chunk, so `sum` cannot overflow u128.
+                for (v_chunk, w_chunk) in
+                    views.chunks(VIEW_SUM_CHUNK).zip(ws.chunks(VIEW_SUM_CHUNK))
+                {
+                    let mut sum = 0u128;
+                    for (view, &w) in v_chunk.iter().zip(w_chunk.iter()) {
+                        sum += u128::from(view.len()) * u128::from(w);
+                    }
+                    let delta = u64::try_from(sum).map_err(|_| EngineError::ResourceLimit)?;
+                    add_checked(acc, delta, max_bytes)?;
+                }
+                Ok(())
+            }
+        },
+        AllOr::Some(bits) => match weights {
+            Weights::Unit(_) => {
+                for (chunk_idx, chunk) in views.chunks(VIEW_SUM_CHUNK).enumerate() {
+                    let base = chunk_idx * VIEW_SUM_CHUNK;
+                    let mut sum = 0u64;
+                    for (j, view) in chunk.iter().enumerate() {
+                        if bits.value(base + j) {
+                            sum += u64::from(view.len());
+                        }
+                    }
+                    add_checked(acc, sum, max_bytes)?;
+                }
+                Ok(())
+            }
+            Weights::Weighted(ws) => {
+                for (chunk_idx, (v_chunk, w_chunk)) in views
+                    .chunks(VIEW_SUM_CHUNK)
+                    .zip(ws.chunks(VIEW_SUM_CHUNK))
+                    .enumerate()
+                {
+                    let base = chunk_idx * VIEW_SUM_CHUNK;
+                    let mut sum = 0u128;
+                    for (j, (view, &w)) in v_chunk.iter().zip(w_chunk.iter()).enumerate() {
+                        if w != 0 && bits.value(base + j) {
+                            sum += u128::from(view.len()) * u128::from(w);
+                        }
+                    }
+                    let delta = u64::try_from(sum).map_err(|_| EngineError::ResourceLimit)?;
+                    add_checked(acc, delta, max_bytes)?;
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+trait IntToU64: Copy {
+    fn to_u64(self) -> Result<u64, EngineError>;
+}
+
+impl IntToU64 for u8 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        Ok(u64::from(self))
+    }
+}
+impl IntToU64 for u16 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        Ok(u64::from(self))
+    }
+}
+impl IntToU64 for u32 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        Ok(u64::from(self))
+    }
+}
+impl IntToU64 for u64 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        Ok(self)
+    }
+}
+impl IntToU64 for i8 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        u64::try_from(self).map_err(|_| EngineError::Internal)
+    }
+}
+impl IntToU64 for i16 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        u64::try_from(self).map_err(|_| EngineError::Internal)
+    }
+}
+impl IntToU64 for i32 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        u64::try_from(self).map_err(|_| EngineError::Internal)
+    }
+}
+impl IntToU64 for i64 {
+    #[inline(always)]
+    fn to_u64(self) -> Result<u64, EngineError> {
+        u64::try_from(self).map_err(|_| EngineError::Internal)
+    }
+}
+
+macro_rules! dispatch_int_prim {
+    ($arr:expr, $slice:ident => $body:expr) => {
+        match $arr.ptype() {
+            PType::U8 => {
+                let $slice = $arr.as_slice::<u8>();
+                $body
+            }
+            PType::U16 => {
+                let $slice = $arr.as_slice::<u16>();
+                $body
+            }
+            PType::U32 => {
+                let $slice = $arr.as_slice::<u32>();
+                $body
+            }
+            PType::U64 => {
+                let $slice = $arr.as_slice::<u64>();
+                $body
+            }
+            PType::I8 => {
+                let $slice = $arr.as_slice::<i8>();
+                $body
+            }
+            PType::I16 => {
+                let $slice = $arr.as_slice::<i16>();
+                $body
+            }
+            PType::I32 => {
+                let $slice = $arr.as_slice::<i32>();
+                $body
+            }
+            PType::I64 => {
+                let $slice = $arr.as_slice::<i64>();
+                $body
+            }
+            _ => return Err(EngineError::Internal),
+        }
+    };
+}
+
+#[inline]
+fn offset_at_prim(offsets: &PrimitiveArray, idx: usize) -> Result<u64, EngineError> {
+    dispatch_int_prim!(offsets, s => s[idx].to_u64())
+}
+
+fn measure_varbin_offsets_typed<T: IntToU64>(
+    offsets: &[T],
+    mask: &Mask,
+    weights: Weights<'_>,
+    max_bytes: u64,
+    acc: &mut u64,
+) -> Result<(), EngineError> {
+    let n = weights.len();
+    match mask.bit_buffer() {
+        AllOr::None => Ok(()),
+        AllOr::All => match weights {
+            Weights::Unit(_) => {
+                // O(1) range difference for contiguous non-null unit-weight VarBin!
+                let start = offsets[0].to_u64()?;
+                let end = offsets[n].to_u64()?;
+                let delta = end.checked_sub(start).ok_or(EngineError::Internal)?;
+                add_checked(acc, delta, max_bytes)
+            }
+            Weights::Weighted(ws) => {
+                for (i, &w) in ws.iter().enumerate() {
                     if w != 0 {
-                        let delta = u64::from(view.len())
-                            .checked_mul(w)
-                            .ok_or(EngineError::ResourceLimit)?;
+                        let len = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
                         add_checked(acc, delta, max_bytes)?;
                     }
                 }
@@ -963,48 +1280,31 @@ fn measure_varbinview_views(
         },
         AllOr::Some(bits) => match weights {
             Weights::Unit(_) => {
-                for (i, view) in views.iter().enumerate() {
+                for i in 0..n {
                     if bits.value(i) {
-                        add_checked(acc, u64::from(view.len()), max_bytes)?;
+                        let len = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        add_checked(acc, len, max_bytes)?;
                     }
                 }
                 Ok(())
             }
             Weights::Weighted(ws) => {
-                for (i, (view, &w)) in views.iter().zip(ws.iter()).enumerate() {
+                for (i, &w) in ws.iter().enumerate() {
                     if w != 0 && bits.value(i) {
-                        let delta = u64::from(view.len())
-                            .checked_mul(w)
-                            .ok_or(EngineError::ResourceLimit)?;
+                        let len = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
                         add_checked(acc, delta, max_bytes)?;
                     }
                 }
                 Ok(())
             }
         },
-    }
-}
-
-#[inline]
-fn offset_at_prim(offsets: &PrimitiveArray, idx: usize) -> Result<u64, EngineError> {
-    match offsets.ptype() {
-        PType::U8 => Ok(u64::from(offsets.as_slice::<u8>()[idx])),
-        PType::U16 => Ok(u64::from(offsets.as_slice::<u16>()[idx])),
-        PType::U32 => Ok(u64::from(offsets.as_slice::<u32>()[idx])),
-        PType::U64 => Ok(offsets.as_slice::<u64>()[idx]),
-        PType::I8 => {
-            u64::try_from(offsets.as_slice::<i8>()[idx]).map_err(|_| EngineError::Internal)
-        }
-        PType::I16 => {
-            u64::try_from(offsets.as_slice::<i16>()[idx]).map_err(|_| EngineError::Internal)
-        }
-        PType::I32 => {
-            u64::try_from(offsets.as_slice::<i32>()[idx]).map_err(|_| EngineError::Internal)
-        }
-        PType::I64 => {
-            u64::try_from(offsets.as_slice::<i64>()[idx]).map_err(|_| EngineError::Internal)
-        }
-        _ => Err(EngineError::Internal),
     }
 }
 
@@ -1019,42 +1319,60 @@ fn measure_varbin_offsets(
     if offsets.len() < n + 1 {
         return Err(EngineError::Internal);
     }
+    dispatch_int_prim!(offsets, s => measure_varbin_offsets_typed(s, mask, weights, max_bytes, acc))
+}
+
+fn measure_primitive_lengths_typed<T: IntToU64>(
+    lengths: &[T],
+    mask: &Mask,
+    weights: Weights<'_>,
+    max_bytes: u64,
+    acc: &mut u64,
+) -> Result<(), EngineError> {
     match mask.bit_buffer() {
         AllOr::None => Ok(()),
         AllOr::All => match weights {
             Weights::Unit(_) => {
-                // O(1) range difference for contiguous non-null unit-weight VarBin!
-                let start = offset_at_prim(offsets, 0)?;
-                let end = offset_at_prim(offsets, n)?;
-                let delta = end.checked_sub(start).ok_or(EngineError::Internal)?;
-                add_checked(acc, delta, max_bytes)
+                for &raw in lengths {
+                    add_checked(acc, raw.to_u64()?, max_bytes)?;
+                }
+                Ok(())
             }
             Weights::Weighted(ws) => {
-                for (i, &w) in ws.iter().enumerate() {
+                for (&raw, &w) in lengths.iter().zip(ws.iter()) {
                     if w != 0 {
-                        let len = offset_at_prim(offsets, i + 1)?
-                            .checked_sub(offset_at_prim(offsets, i)?)
-                            .ok_or(EngineError::Internal)?;
-                        let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
+                        let delta = raw
+                            .to_u64()?
+                            .checked_mul(w)
+                            .ok_or(EngineError::ResourceLimit)?;
                         add_checked(acc, delta, max_bytes)?;
                     }
                 }
                 Ok(())
             }
         },
-        AllOr::Some(bits) => {
-            for i in 0..n {
-                let w = weights.weight(i);
-                if w != 0 && bits.value(i) {
-                    let len = offset_at_prim(offsets, i + 1)?
-                        .checked_sub(offset_at_prim(offsets, i)?)
-                        .ok_or(EngineError::Internal)?;
-                    let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
-                    add_checked(acc, delta, max_bytes)?;
+        AllOr::Some(bits) => match weights {
+            Weights::Unit(_) => {
+                for (i, &raw) in lengths.iter().enumerate() {
+                    if bits.value(i) {
+                        add_checked(acc, raw.to_u64()?, max_bytes)?;
+                    }
                 }
+                Ok(())
             }
-            Ok(())
-        }
+            Weights::Weighted(ws) => {
+                for (i, (&raw, &w)) in lengths.iter().zip(ws.iter()).enumerate() {
+                    if w != 0 && bits.value(i) {
+                        let delta = raw
+                            .to_u64()?
+                            .checked_mul(w)
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -1069,31 +1387,7 @@ fn measure_primitive_lengths(
     if lengths.len() != n {
         return Err(EngineError::Internal);
     }
-    match mask.bit_buffer() {
-        AllOr::None => Ok(()),
-        AllOr::All => {
-            for i in 0..n {
-                let w = weights.weight(i);
-                if w != 0 {
-                    let len = offset_at_prim(lengths, i)?;
-                    let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
-                    add_checked(acc, delta, max_bytes)?;
-                }
-            }
-            Ok(())
-        }
-        AllOr::Some(bits) => {
-            for i in 0..n {
-                let w = weights.weight(i);
-                if w != 0 && bits.value(i) {
-                    let len = offset_at_prim(lengths, i)?;
-                    let delta = len.checked_mul(w).ok_or(EngineError::ResourceLimit)?;
-                    add_checked(acc, delta, max_bytes)?;
-                }
-            }
-            Ok(())
-        }
-    }
+    dispatch_int_prim!(lengths, s => measure_primitive_lengths_typed(s, mask, weights, max_bytes, acc))
 }
 
 fn accumulate_dict_weights(
@@ -1157,6 +1451,81 @@ fn accumulate_dict_weights(
     Ok(())
 }
 
+fn measure_list_fixed_elements_typed<T: IntToU64>(
+    offsets: &[T],
+    mask: &Mask,
+    weights: Weights<'_>,
+    elem_width: u64,
+    max_bytes: u64,
+    acc: &mut u64,
+) -> Result<(), EngineError> {
+    let n = weights.len();
+    match mask.bit_buffer() {
+        AllOr::None => Ok(()),
+        AllOr::All => match weights {
+            Weights::Unit(_) => {
+                let total_elems = offsets[n]
+                    .to_u64()?
+                    .checked_sub(offsets[0].to_u64()?)
+                    .ok_or(EngineError::Internal)?;
+                let delta = total_elems
+                    .checked_mul(elem_width)
+                    .ok_or(EngineError::ResourceLimit)?;
+                add_checked(acc, delta, max_bytes)
+            }
+            Weights::Weighted(ws) => {
+                for (i, &w) in ws.iter().enumerate() {
+                    if w != 0 {
+                        let span = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        let delta = span
+                            .checked_mul(w)
+                            .and_then(|v| v.checked_mul(elem_width))
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+        },
+        AllOr::Some(bits) => match weights {
+            Weights::Unit(_) => {
+                for i in 0..n {
+                    if bits.value(i) {
+                        let span = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        let delta = span
+                            .checked_mul(elem_width)
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+            Weights::Weighted(ws) => {
+                for (i, &w) in ws.iter().enumerate() {
+                    if w != 0 && bits.value(i) {
+                        let span = offsets[i + 1]
+                            .to_u64()?
+                            .checked_sub(offsets[i].to_u64()?)
+                            .ok_or(EngineError::Internal)?;
+                        let delta = span
+                            .checked_mul(w)
+                            .and_then(|v| v.checked_mul(elem_width))
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
 fn measure_list_fixed_elements(
     offsets: &PrimitiveArray,
     mask: &Mask,
@@ -1172,25 +1541,35 @@ fn measure_list_fixed_elements(
     if elem_width == 0 {
         return Ok(());
     }
+    dispatch_int_prim!(offsets, s => measure_list_fixed_elements_typed(s, mask, weights, elem_width, max_bytes, acc))
+}
+
+fn measure_listview_fixed_elements_typed<T: IntToU64>(
+    sizes: &[T],
+    mask: &Mask,
+    weights: Weights<'_>,
+    elem_width: u64,
+    max_bytes: u64,
+    acc: &mut u64,
+) -> Result<(), EngineError> {
     match mask.bit_buffer() {
         AllOr::None => Ok(()),
         AllOr::All => match weights {
             Weights::Unit(_) => {
-                let total_elems = offset_at_prim(offsets, n)?
-                    .checked_sub(offset_at_prim(offsets, 0)?)
-                    .ok_or(EngineError::Internal)?;
-                let delta = total_elems
-                    .checked_mul(elem_width)
-                    .ok_or(EngineError::ResourceLimit)?;
-                add_checked(acc, delta, max_bytes)
+                for &raw in sizes {
+                    let delta = raw
+                        .to_u64()?
+                        .checked_mul(elem_width)
+                        .ok_or(EngineError::ResourceLimit)?;
+                    add_checked(acc, delta, max_bytes)?;
+                }
+                Ok(())
             }
             Weights::Weighted(ws) => {
-                for (i, &w) in ws.iter().enumerate() {
+                for (&raw, &w) in sizes.iter().zip(ws.iter()) {
                     if w != 0 {
-                        let span = offset_at_prim(offsets, i + 1)?
-                            .checked_sub(offset_at_prim(offsets, i)?)
-                            .ok_or(EngineError::Internal)?;
-                        let delta = span
+                        let delta = raw
+                            .to_u64()?
                             .checked_mul(w)
                             .and_then(|v| v.checked_mul(elem_width))
                             .ok_or(EngineError::ResourceLimit)?;
@@ -1200,22 +1579,33 @@ fn measure_list_fixed_elements(
                 Ok(())
             }
         },
-        AllOr::Some(bits) => {
-            for i in 0..n {
-                let w = weights.weight(i);
-                if w != 0 && bits.value(i) {
-                    let span = offset_at_prim(offsets, i + 1)?
-                        .checked_sub(offset_at_prim(offsets, i)?)
-                        .ok_or(EngineError::Internal)?;
-                    let delta = span
-                        .checked_mul(w)
-                        .and_then(|v| v.checked_mul(elem_width))
-                        .ok_or(EngineError::ResourceLimit)?;
-                    add_checked(acc, delta, max_bytes)?;
+        AllOr::Some(bits) => match weights {
+            Weights::Unit(_) => {
+                for (i, &raw) in sizes.iter().enumerate() {
+                    if bits.value(i) {
+                        let delta = raw
+                            .to_u64()?
+                            .checked_mul(elem_width)
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
                 }
+                Ok(())
             }
-            Ok(())
-        }
+            Weights::Weighted(ws) => {
+                for (i, (&raw, &w)) in sizes.iter().zip(ws.iter()).enumerate() {
+                    if w != 0 && bits.value(i) {
+                        let delta = raw
+                            .to_u64()?
+                            .checked_mul(w)
+                            .and_then(|v| v.checked_mul(elem_width))
+                            .ok_or(EngineError::ResourceLimit)?;
+                        add_checked(acc, delta, max_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -1234,38 +1624,24 @@ fn measure_listview_fixed_elements(
     if elem_width == 0 {
         return Ok(());
     }
-    for i in 0..n {
-        let w = weights.weight(i);
-        if w != 0 && mask.value(i) {
-            let span = offset_at_prim(sizes, i)?;
-            let delta = span
-                .checked_mul(w)
-                .and_then(|v| v.checked_mul(elem_width))
-                .ok_or(EngineError::ResourceLimit)?;
-            add_checked(acc, delta, max_bytes)?;
-        }
-    }
-    Ok(())
+    dispatch_int_prim!(sizes, s => measure_listview_fixed_elements_typed(s, mask, weights, elem_width, max_bytes, acc))
 }
 
-fn build_list_element_weights(
-    offsets: &PrimitiveArray,
+fn build_list_element_weights_typed<T: IntToU64>(
+    offsets: &[T],
     mask: &Mask,
     weights: Weights<'_>,
     elements_len: usize,
     stats: &mut LogicalStats,
 ) -> Result<Option<(usize, Vec<u64>)>, EngineError> {
     let n = weights.len();
-    if offsets.len() < n + 1 {
-        return Err(EngineError::Internal);
-    }
     let mut min_off = usize::MAX;
     let mut max_end = 0usize;
     for i in 0..n {
         let w = weights.weight(i);
         if w != 0 && mask.value(i) {
-            let s = offset_at_prim(offsets, i)? as usize;
-            let e = offset_at_prim(offsets, i + 1)? as usize;
+            let s = usize::try_from(offsets[i].to_u64()?).map_err(|_| EngineError::Internal)?;
+            let e = usize::try_from(offsets[i + 1].to_u64()?).map_err(|_| EngineError::Internal)?;
             if e > elements_len || e < s {
                 return Err(EngineError::Internal);
             }
@@ -1290,37 +1666,48 @@ fn build_list_element_weights(
     for i in 0..n {
         let w = weights.weight(i);
         if w != 0 && mask.value(i) {
-            let s = offset_at_prim(offsets, i)? as usize;
-            let e = offset_at_prim(offsets, i + 1)? as usize;
-            for j in s..e {
-                elem_weights[j - min_off] = elem_weights[j - min_off]
-                    .checked_add(w)
-                    .ok_or(EngineError::ResourceLimit)?;
+            let s = usize::try_from(offsets[i].to_u64()?).map_err(|_| EngineError::Internal)?;
+            let e = usize::try_from(offsets[i + 1].to_u64()?).map_err(|_| EngineError::Internal)?;
+            if s < e {
+                for weight in &mut elem_weights[(s - min_off)..(e - min_off)] {
+                    *weight = weight.checked_add(w).ok_or(EngineError::ResourceLimit)?;
+                }
             }
         }
     }
     Ok(Some((min_off, elem_weights)))
 }
 
-fn build_listview_element_weights(
+fn build_list_element_weights(
     offsets: &PrimitiveArray,
-    sizes: &PrimitiveArray,
     mask: &Mask,
     weights: Weights<'_>,
     elements_len: usize,
     stats: &mut LogicalStats,
 ) -> Result<Option<(usize, Vec<u64>)>, EngineError> {
     let n = weights.len();
-    if offsets.len() != n || sizes.len() != n {
+    if offsets.len() < n + 1 {
         return Err(EngineError::Internal);
     }
+    dispatch_int_prim!(offsets, s => build_list_element_weights_typed(s, mask, weights, elements_len, stats))
+}
+
+fn build_listview_element_weights_same_typed<T: IntToU64>(
+    offsets: &[T],
+    sizes: &[T],
+    mask: &Mask,
+    weights: Weights<'_>,
+    elements_len: usize,
+    stats: &mut LogicalStats,
+) -> Result<Option<(usize, Vec<u64>)>, EngineError> {
+    let n = weights.len();
     let mut min_off = usize::MAX;
     let mut max_end = 0usize;
     for i in 0..n {
         let w = weights.weight(i);
         if w != 0 && mask.value(i) {
-            let s = offset_at_prim(offsets, i)? as usize;
-            let len = offset_at_prim(sizes, i)? as usize;
+            let s = usize::try_from(offsets[i].to_u64()?).map_err(|_| EngineError::Internal)?;
+            let len = usize::try_from(sizes[i].to_u64()?).map_err(|_| EngineError::Internal)?;
             let e = s.checked_add(len).ok_or(EngineError::ResourceLimit)?;
             if e > elements_len {
                 return Err(EngineError::Internal);
@@ -1346,12 +1733,141 @@ fn build_listview_element_weights(
     for i in 0..n {
         let w = weights.weight(i);
         if w != 0 && mask.value(i) {
-            let s = offset_at_prim(offsets, i)? as usize;
-            let len = offset_at_prim(sizes, i)? as usize;
-            for j in s..(s + len) {
-                elem_weights[j - min_off] = elem_weights[j - min_off]
-                    .checked_add(w)
-                    .ok_or(EngineError::ResourceLimit)?;
+            let s = usize::try_from(offsets[i].to_u64()?).map_err(|_| EngineError::Internal)?;
+            let len = usize::try_from(sizes[i].to_u64()?).map_err(|_| EngineError::Internal)?;
+            if len > 0 {
+                for weight in &mut elem_weights[(s - min_off)..(s + len - min_off)] {
+                    *weight = weight.checked_add(w).ok_or(EngineError::ResourceLimit)?;
+                }
+            }
+        }
+    }
+    Ok(Some((min_off, elem_weights)))
+}
+
+fn build_listview_element_weights(
+    offsets: &PrimitiveArray,
+    sizes: &PrimitiveArray,
+    mask: &Mask,
+    weights: Weights<'_>,
+    elements_len: usize,
+    stats: &mut LogicalStats,
+) -> Result<Option<(usize, Vec<u64>)>, EngineError> {
+    let n = weights.len();
+    if offsets.len() != n || sizes.len() != n {
+        return Err(EngineError::Internal);
+    }
+    if offsets.ptype() == sizes.ptype() {
+        return match offsets.ptype() {
+            PType::U8 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<u8>(),
+                sizes.as_slice::<u8>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::U16 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<u16>(),
+                sizes.as_slice::<u16>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::U32 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<u32>(),
+                sizes.as_slice::<u32>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::U64 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<u64>(),
+                sizes.as_slice::<u64>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::I8 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<i8>(),
+                sizes.as_slice::<i8>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::I16 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<i16>(),
+                sizes.as_slice::<i16>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::I32 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<i32>(),
+                sizes.as_slice::<i32>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            PType::I64 => build_listview_element_weights_same_typed(
+                offsets.as_slice::<i64>(),
+                sizes.as_slice::<i64>(),
+                mask,
+                weights,
+                elements_len,
+                stats,
+            ),
+            _ => Err(EngineError::Internal),
+        };
+    }
+    let mut min_off = usize::MAX;
+    let mut max_end = 0usize;
+    for i in 0..n {
+        let w = weights.weight(i);
+        if w != 0 && mask.value(i) {
+            let s =
+                usize::try_from(offset_at_prim(offsets, i)?).map_err(|_| EngineError::Internal)?;
+            let len =
+                usize::try_from(offset_at_prim(sizes, i)?).map_err(|_| EngineError::Internal)?;
+            let e = s.checked_add(len).ok_or(EngineError::ResourceLimit)?;
+            if e > elements_len {
+                return Err(EngineError::Internal);
+            }
+            if s < e {
+                min_off = min_off.min(s);
+                max_end = max_end.max(e);
+            }
+        }
+    }
+    if min_off >= max_end {
+        return Ok(Some((0, Vec::new())));
+    }
+    let span = max_end - min_off;
+    let temp_bytes = span
+        .checked_mul(size_of::<u64>())
+        .ok_or(EngineError::ResourceLimit)?;
+    if temp_bytes > MAX_TEMP_WEIGHT_BYTES {
+        return Ok(None);
+    }
+    stats.temp_bytes_allocated = stats.temp_bytes_allocated.saturating_add(temp_bytes);
+    let mut elem_weights = vec![0u64; span];
+    for i in 0..n {
+        let w = weights.weight(i);
+        if w != 0 && mask.value(i) {
+            let s =
+                usize::try_from(offset_at_prim(offsets, i)?).map_err(|_| EngineError::Internal)?;
+            let len =
+                usize::try_from(offset_at_prim(sizes, i)?).map_err(|_| EngineError::Internal)?;
+            if len > 0 {
+                for weight in &mut elem_weights[(s - min_off)..(s + len - min_off)] {
+                    *weight = weight.checked_add(w).ok_or(EngineError::ResourceLimit)?;
+                }
             }
         }
     }

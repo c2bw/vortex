@@ -5,6 +5,7 @@
 //! them only when a later allocation prompts it to. `release_when_idle` is that prompt when no
 //! later allocation comes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -50,11 +51,18 @@ pub const HELPER_IDLE: Duration = Duration::from_secs(2);
 /// Without frees for this long after `IDLE`, the helper threads have ended.
 const QUIET: Duration = Duration::from_secs(3);
 
+#[repr(align(128))]
+struct AlignedAtomicBool(AtomicBool);
+
 static FREED: Notify = Notify::const_new();
+static NEEDS_WAKE: AlignedAtomicBool = AlignedAtomicBool(AtomicBool::new(true));
 
 /// Records that native memory may have been freed.
+#[inline]
 pub fn freed() {
-    FREED.notify_one();
+    if NEEDS_WAKE.0.load(Ordering::Relaxed) && NEEDS_WAKE.0.swap(false, Ordering::AcqRel) {
+        FREED.notify_one();
+    }
 }
 
 /// Returns free memory to the OS some time after `freed`. Sleeps while nothing is freed, and
@@ -62,14 +70,32 @@ pub fn freed() {
 /// which the `workers` of the runtime give up what they keep.
 pub async fn release_when_idle(workers: usize) {
     loop {
-        FREED.notified().await;
+        {
+            let notified = FREED.notified();
+            tokio::pin!(notified);
+            if !notified.as_mut().enable() {
+                NEEDS_WAKE.0.store(true, Ordering::Release);
+            }
+            notified.await;
+        }
+        NEEDS_WAKE.0.store(false, Ordering::Relaxed);
         loop {
             tokio::time::sleep(IDLE).await;
             // Only returns blocks that have been free for longer than the delay.
             collect(false).await;
-            if tokio::time::timeout(QUIET, FREED.notified()).await.is_err() {
+            let quiet = {
+                let notified = FREED.notified();
+                tokio::pin!(notified);
+                if !notified.as_mut().enable() {
+                    NEEDS_WAKE.0.store(true, Ordering::Release);
+                }
+                tokio::time::timeout(QUIET, notified).await.is_err()
+            };
+            if quiet {
+                // Leave NEEDS_WAKE armed so any free during final cleanup triggers another cycle.
                 break;
             }
+            NEEDS_WAKE.0.store(false, Ordering::Relaxed);
         }
         #[cfg(target_os = "linux")]
         pool::drain();

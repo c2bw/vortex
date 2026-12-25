@@ -14,7 +14,20 @@ defmodule Vortex.File do
           }
 
   @doc false
-  def new(reference, source, session \\ nil, storage \\ nil) do
+  def new(file, source, session \\ nil, storage \\ nil)
+
+  def new({reference, rows, dtype}, source, session, storage) when is_reference(reference) do
+    %__MODULE__{
+      reference: reference,
+      source: source,
+      dtype: dtype,
+      row_count: rows,
+      session: session,
+      storage: storage
+    }
+  end
+
+  def new(reference, source, session, storage) when is_reference(reference) do
     {rows, dtype} = Vortex.Native.file_info(reference)
 
     %__MODULE__{

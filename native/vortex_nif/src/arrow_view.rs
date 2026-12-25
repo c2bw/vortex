@@ -4,6 +4,7 @@ use arrow_schema::DataType;
 use rustler::{Atom, Binary, Env, Resource, ResourceArc};
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ExecuteArrowExt;
+use vortex::dtype::{DType, Nullability, PType};
 
 use crate::{Array, atoms, local::read_error, request};
 
@@ -19,6 +20,15 @@ fn arrow_values(
     max_bytes: usize,
 ) -> Result<Binary<'_>, Atom> {
     caught(|| {
+        if !matches!(
+            array.0.dtype(),
+            DType::Primitive(
+                PType::I64 | PType::U64 | PType::F64,
+                Nullability::NonNullable
+            )
+        ) {
+            return Err(atoms::unsupported_type());
+        }
         let len = array.0.len().checked_mul(8).ok_or_else(atoms::overflow)?;
         if len > max_bytes {
             return Err(atoms::resource_limit());

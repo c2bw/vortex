@@ -18,7 +18,7 @@ use reqwest::{Client, StatusCode, Url};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use tokio::sync::Semaphore;
 use vortex::array::buffer::BufferHandle;
-use vortex::buffer::{Alignment, ByteBuffer};
+use vortex::buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
 use vortex::io::VortexReadAt;
@@ -95,7 +95,7 @@ impl RangeKey {
     fn covers(&self, other: &Self) -> bool {
         self.start <= other.start
             && self.end >= other.end
-            && self.object == other.object
+            && (Arc::ptr_eq(&self.object, &other.object) || self.object == other.object)
             && self.identity == other.identity
     }
 
@@ -418,7 +418,7 @@ fn file_open_object(
         });
         drop(opened);
         let file = VortexFile::new(footer, source, session.clone());
-        Ok(local::File::new(file, reader, None))
+        Ok(local::EncodedFile(local::File::new(file, reader, None)))
     })
 }
 
@@ -621,14 +621,18 @@ impl SegmentSource for RemoteSegmentSource {
                 let data = flight.data.await.map_err(VortexError::external)?;
                 flight.key.part(&data, &key)
             };
-            Ok(aligned(&data, alignment))
+            Ok(aligned(data, alignment))
         }
         .boxed()
     }
 }
 
-/// Copies into a buffer of its own, so an array does not retain its neighbors' bytes.
-fn aligned(data: &ByteBuffer, alignment: Alignment) -> BufferHandle {
+/// Returns `data` zero-copy when it is already suitably aligned and does not pin a much larger
+/// coalesced range; otherwise copies into a buffer of its own.
+fn aligned(data: ByteBuffer, alignment: Alignment) -> BufferHandle {
+    if data.is_aligned(alignment) && data.backing_capacity() <= data.len().saturating_mul(2) {
+        return BufferHandle::new_host(data.aligned(alignment));
+    }
     BufferHandle::new_host(ByteBuffer::copy_from_aligned(data.as_slice(), alignment))
 }
 
@@ -668,7 +672,7 @@ impl VortexReadAt for RemoteReader {
             }
             let key = key.ok_or_else(|| VortexError::external(Failure::Limit))?;
             let data = client.load(key).await.map_err(VortexError::external)?;
-            Ok(aligned(&data, alignment))
+            Ok(aligned(data, alignment))
         }
         .boxed()
     }
@@ -685,11 +689,13 @@ impl Remote {
     /// Returns the bytes of a range from the cache, from a request in flight that covers it, or
     /// from a new request.
     async fn load(self: Arc<Self>, key: RangeKey) -> RangeResult {
-        if let Some(data) = self.cached(&key) {
-            return Ok(data);
-        }
         let (range, future): (RangeKey, SharedRange) = {
             let mut cache = self.cache.lock().map_err(|_| Failure::Temporary)?;
+            if let Some((range, data)) = cache.entries.iter().find(|(range, _)| range.covers(&key))
+            {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(range.part(data, &key));
+            }
             cache.flights.retain(|_, flight| flight.upgrade().is_some());
             let flight = cache
                 .flights
@@ -836,7 +842,8 @@ impl Remote {
                     return Err(Failure::InvalidResponse);
                 }
                 let mut stream = response.into_stream();
-                let mut bytes = Vec::with_capacity(length);
+                let mut bytes =
+                    ByteBufferMut::with_capacity_aligned(length, Alignment::DEFAULT_ALIGNMENT);
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(|_| Failure::Temporary)?;
                     self.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -848,7 +855,7 @@ impl Remote {
                 if bytes.len() != length {
                     return Err(Failure::Temporary);
                 }
-                Ok(ByteBuffer::from(bytes))
+                Ok(bytes.freeze())
             }
         }
     }
@@ -950,7 +957,7 @@ async fn read_http(
     length: usize,
     measured: &AtomicU64,
 ) -> RangeResult {
-    let mut bytes = Vec::with_capacity(length);
+    let mut bytes = ByteBufferMut::with_capacity_aligned(length, Alignment::DEFAULT_ALIGNMENT);
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Temporary)? {
         measured.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         if bytes.len().saturating_add(chunk.len()) > length {
@@ -961,7 +968,7 @@ async fn read_http(
     if bytes.len() != length {
         return Err(Failure::Temporary);
     }
-    Ok(ByteBuffer::from(bytes))
+    Ok(bytes.freeze())
 }
 
 fn store_error(error: &object_store::Error, writing: bool) -> Failure {

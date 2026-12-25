@@ -1,57 +1,69 @@
 //! Grouping and combined aggregates.
 //!
-//! Every value that is grouped, compared or added becomes a cell: a `u64` for numbers and
-//! times, bytes for text, and 32 bytes for decimals. Cells of one column order as their values
-//! do, so keys, extremes and sorting share them.
+//! Columns stay zero-copy in their canonical Vortex representations (`PrimitiveArray`,
+//! `BitBuffer`, `DecimalArray`, `VarBinViewArray`), with monotonic `u64` encodings used on the
+//! fly when hashing or ordering fixed-width values.
 
-use crate::order::row_indices;
-use crate::request::{Watch, caught, guarded};
 use std::cmp::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
-use hashbrown::{HashMap, HashSet};
+use hashbrown::hash_table::Entry;
+use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::{
-    BoolArray, ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray,
+    BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray,
+    StructArray, VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
-use vortex::array::builders::builder_with_capacity_in;
+use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
-    match_each_decimal_value_type, match_each_integer_ptype,
+    match_each_decimal_value_type, match_each_integer_ptype, match_each_signed_integer_ptype,
+    match_each_unsigned_integer_ptype,
 };
-use vortex::buffer::{Buffer, BufferAllocatorRef, ByteBuffer};
+use vortex::buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, DecimalDType, FieldNames, MAX_PRECISION, Nullability, PType};
-use vortex::mask::Mask;
-use vortex::scalar::{DecimalValue, PValue, Scalar, ScalarValue};
+use vortex::mask::{AllOr, Mask};
+use vortex::scalar::{DecimalValue, Scalar};
 
 use crate::compact::compact;
 use crate::hooks::Fault;
 use crate::local::read_error;
+use crate::order::{row_indices, row_indices_u32};
+use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, atoms, convert, request, stats};
+use crate::{Array, EncodedArray, atoms, convert, request, stats};
 
-const SIGN: u64 = 1 << 63;
-const WIDE: usize = 32;
+pub const SIGN: u64 = 1 << 63;
+pub const WIDE: usize = 32;
 
-fn from_signed(value: i64) -> u64 {
+const ARENA_SLAB_SIZE: usize = 64 * 1024;
+const DENSE_MAX_RANGE: usize = 262_144;
+const DENSE_UNCONDITIONAL_RANGE: usize = 4096;
+const MOMENTS_TILE: usize = 2048;
+
+#[inline]
+pub fn from_signed(value: i64) -> u64 {
     value as u64 ^ SIGN
 }
 
-fn to_signed(cell: u64) -> i64 {
+#[inline]
+pub fn to_signed(cell: u64) -> i64 {
     (cell ^ SIGN) as i64
 }
 
 /// Orders like the float, with one zero and one NaN, which comes last.
-fn from_float(value: f64) -> u64 {
+#[inline]
+pub fn from_float(value: f64) -> u64 {
     let bits = if value.is_nan() {
         f64::NAN.to_bits() & !SIGN
     } else {
@@ -61,7 +73,8 @@ fn from_float(value: f64) -> u64 {
     if bits & SIGN == 0 { bits | SIGN } else { !bits }
 }
 
-fn to_float(cell: u64) -> f64 {
+#[inline]
+pub fn to_float(cell: u64) -> f64 {
     f64::from_bits(if cell & SIGN == 0 {
         !cell
     } else {
@@ -69,21 +82,95 @@ fn to_float(cell: u64) -> f64 {
     })
 }
 
-fn from_decimal(value: i256) -> [u8; WIDE] {
+#[inline]
+pub fn from_decimal(value: i256) -> [u8; WIDE] {
     let mut bytes = value.to_be_bytes();
     bytes[0] ^= 0x80;
     bytes
 }
 
-fn to_decimal(mut bytes: [u8; WIDE]) -> i256 {
+#[inline]
+pub fn to_decimal(mut bytes: [u8; WIDE]) -> i256 {
     bytes[0] ^= 0x80;
     i256::from_be_bytes(bytes)
 }
 
 pub enum Cells {
-    Fixed(Vec<u64>),
-    Wide(Vec<[u8; WIDE]>),
+    Bool(BitBuffer),
+    Primitive(PrimitiveArray),
+    Decimal(DecimalArray),
     Bytes(Strings),
+    /// Flat `u8` buffer of `16 * rows` bytes from a UUID `FixedSizeListArray`.
+    Uuid(PrimitiveArray),
+}
+
+impl Cells {
+    #[inline]
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Self::Bool(_) | Self::Primitive(_))
+    }
+
+    #[inline]
+    #[allow(clippy::unnecessary_cast)]
+    pub fn fixed_at(&self, row: usize) -> u64 {
+        match self {
+            Self::Bool(bits) => u64::from(bits.value(row)),
+            Self::Primitive(prim) => match prim.ptype() {
+                PType::F16 => from_float(prim.as_slice::<f16>()[row].to_f64()),
+                PType::F32 => from_float(f64::from(prim.as_slice::<f32>()[row])),
+                PType::F64 => from_float(prim.as_slice::<f64>()[row]),
+                ptype if ptype.is_unsigned_int() => {
+                    match_each_unsigned_integer_ptype!(ptype, |T| {
+                        prim.as_slice::<T>()[row] as u64
+                    })
+                }
+                ptype => match_each_signed_integer_ptype!(ptype, |T| {
+                    from_signed(prim.as_slice::<T>()[row] as i64)
+                }),
+            },
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn wide_at(&self, row: usize) -> [u8; WIDE] {
+        match self {
+            Self::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |T| {
+                let value = array.buffer::<T>()[row];
+                let wide = DecimalValue::from(value)
+                    .cast::<vortex::dtype::i256>()
+                    .map(i256::from)
+                    .unwrap_or(i256::ZERO);
+                from_decimal(wide)
+            }),
+            Self::Uuid(bytes) => {
+                let mut cell = [0u8; WIDE];
+                let start = row * 16;
+                cell[..16].copy_from_slice(&bytes.as_slice::<u8>()[start..start + 16]);
+                cell
+            }
+            _ => [0u8; WIDE],
+        }
+    }
+
+    #[inline]
+    pub fn uuid_at(&self, row: usize) -> &[u8] {
+        match self {
+            Self::Uuid(bytes) => {
+                let start = row * 16;
+                &bytes.as_slice::<u8>()[start..start + 16]
+            }
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub fn bytes_at(&self, row: usize) -> &[u8] {
+        match self {
+            Self::Bytes(strings) => strings.get(row),
+            _ => &[],
+        }
+    }
 }
 
 pub struct Strings {
@@ -92,6 +179,7 @@ pub struct Strings {
 }
 
 impl Strings {
+    #[inline]
     pub fn get(&self, row: usize) -> &[u8] {
         let view = &self.array.views()[row];
         if view.is_inlined() {
@@ -121,7 +209,6 @@ impl Column {
     }
 }
 
-#[allow(clippy::unnecessary_cast)] // Each cast is needed for some widths only.
 fn cells(array: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Cells, Atom> {
     if !matches!(
         array.dtype(),
@@ -135,44 +222,9 @@ fn cells(array: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Cells, Atom> {
         return Err(atoms::unsupported_type());
     }
     Ok(match array.execute::<Canonical>(ctx).map_err(read_error)? {
-        Canonical::Bool(array) => {
-            Cells::Fixed(array.to_bit_buffer().iter().map(u64::from).collect())
-        }
-        Canonical::Primitive(array) => Cells::Fixed(match array.ptype() {
-            PType::F16 => floats(array.as_slice::<f16>(), |value| value.to_f64()),
-            PType::F32 => floats(array.as_slice::<f32>(), f64::from),
-            PType::F64 => floats(array.as_slice::<f64>(), |value| value),
-            ptype if ptype.is_unsigned_int() => {
-                match_each_integer_ptype!(ptype, |T| {
-                    array
-                        .as_slice::<T>()
-                        .iter()
-                        .map(|value| *value as u64)
-                        .collect()
-                })
-            }
-            ptype => match_each_integer_ptype!(ptype, |T| {
-                array
-                    .as_slice::<T>()
-                    .iter()
-                    .map(|value| from_signed(*value as i64))
-                    .collect()
-            }),
-        }),
-        Canonical::Decimal(array) => {
-            Cells::Wide(match_each_decimal_value_type!(array.values_type(), |T| {
-                array
-                    .buffer::<T>()
-                    .iter()
-                    .map(|value| {
-                        DecimalValue::from(*value)
-                            .cast::<vortex::dtype::i256>()
-                            .map(|value| from_decimal(value.into()))
-                            .ok_or_else(atoms::internal)
-                    })
-                    .collect::<Result<_, _>>()?
-            }))
-        }
+        Canonical::Bool(array) => Cells::Bool(array.to_bit_buffer()),
+        Canonical::Primitive(array) => Cells::Primitive(array),
+        Canonical::Decimal(array) => Cells::Decimal(array),
         Canonical::VarBinView(array) => Cells::Bytes(Strings {
             buffers: array
                 .data_buffers()
@@ -193,28 +245,11 @@ fn cells(array: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Cells, Atom> {
                 .clone()
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(read_error)?;
-            Cells::Wide(
-                bytes
-                    .as_slice::<u8>()
-                    .chunks_exact(16)
-                    .map(|uuid| {
-                        let mut cell = [0; WIDE];
-                        cell[..16].copy_from_slice(uuid);
-                        cell
-                    })
-                    .collect(),
-            )
+            Cells::Uuid(bytes)
         }
         Canonical::Extension(array) => return cells(array.storage_array().clone(), ctx),
         _ => return Err(atoms::unsupported_type()),
     })
-}
-
-fn floats<T: Copy>(values: &[T], widen: impl Fn(T) -> f64) -> Vec<u64> {
-    values
-        .iter()
-        .map(|value| from_float(widen(*value)))
-        .collect()
 }
 
 /// The fields of a batch, which is a struct without nulls of its own.
@@ -233,32 +268,516 @@ const DISTINCT_BYTES: i64 = 48;
 const GROUP_FIXED: usize = 28;
 const GROUP_BYTES: usize = 56;
 
+/// Chunked byte arena backed by 64 KiB slabs, eliminating per-string heap allocations and 2×
+/// resize spikes.
+#[derive(Clone, Copy)]
+struct ArenaRef {
+    slab: u32,
+    offset: u32,
+    len: u32,
+}
+
+#[derive(Default)]
+struct ByteArena {
+    slabs: Vec<Vec<u8>>,
+}
+
+impl ByteArena {
+    #[inline]
+    fn get(&self, r: ArenaRef) -> &[u8] {
+        let start = r.offset as usize;
+        let end = start + r.len as usize;
+        &self.slabs[r.slab as usize][start..end]
+    }
+
+    #[inline]
+    fn push(&mut self, bytes: &[u8]) -> Result<ArenaRef, Atom> {
+        let len = u32::try_from(bytes.len()).map_err(|_| atoms::resource_limit())?;
+        let need_new = self
+            .slabs
+            .last()
+            .is_none_or(|slab| slab.capacity() - slab.len() < bytes.len());
+        if need_new {
+            self.slabs
+                .push(Vec::with_capacity(ARENA_SLAB_SIZE.max(bytes.len())));
+        }
+        let slab_idx = self.slabs.len() - 1;
+        let slab = &mut self.slabs[slab_idx];
+        let offset = u32::try_from(slab.len()).map_err(|_| atoms::resource_limit())?;
+        slab.extend_from_slice(bytes);
+        Ok(ArenaRef {
+            slab: u32::try_from(slab_idx).map_err(|_| atoms::resource_limit())?,
+            offset,
+            len,
+        })
+    }
+}
+
+#[inline]
+fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
+    hasher.hash_one(bytes)
+}
+
+#[inline]
+fn hash_group_bytes(hasher: &DefaultHashBuilder, group: u32, bytes: &[u8]) -> u64 {
+    let mut state = hasher.build_hasher();
+    state.write_u32(group);
+    state.write(bytes);
+    state.finish()
+}
+
+/// Direct-indexed lookup for small-range integer/bool keys, with seamless fallback to `HashMap`.
+enum FixedLookup {
+    Empty,
+    Dense { base: u64, slots: Vec<u32> },
+    Hash(HashMap<u64, u32>),
+}
+
+struct FixedIndex {
+    lookup: FixedLookup,
+    dense_eligible: bool,
+    null: Option<u32>,
+    /// Keys in group-ID order (`None` for the null group).
+    order: Vec<Option<u64>>,
+}
+
+impl FixedIndex {
+    fn new(dense_eligible: bool) -> Self {
+        Self {
+            lookup: if dense_eligible {
+                FixedLookup::Empty
+            } else {
+                FixedLookup::Hash(HashMap::new())
+            },
+            dense_eligible,
+            null: None,
+            order: Vec::new(),
+        }
+    }
+
+    fn spill_dense_to_hash(&mut self) {
+        let mut map = HashMap::with_capacity(self.order.len());
+        for (group, key) in self.order.iter().enumerate() {
+            if let Some(cell) = *key {
+                map.insert(cell, group as u32);
+            }
+        }
+        self.lookup = FixedLookup::Hash(map);
+    }
+
+    fn init_dense_or_hash(&mut self, min_key: u64, max_key: u64, sample_rows: usize) {
+        let span = max_key - min_key;
+        if span < DENSE_UNCONDITIONAL_RANGE as u64
+            || (span < DENSE_MAX_RANGE as u64 && sample_rows as u64 * 2 >= span)
+        {
+            self.lookup = FixedLookup::Dense {
+                base: min_key,
+                slots: vec![0u32; (span + 1) as usize],
+            };
+        } else {
+            self.lookup = FixedLookup::Hash(HashMap::new());
+        }
+    }
+
+    /// Inserts or looks up a single non-null `cell`, updating `held` if a new group is created.
+    #[inline]
+    fn get_or_insert(&mut self, cell: u64, held: &mut u64) -> u32 {
+        match &mut self.lookup {
+            FixedLookup::Empty => {
+                if self.dense_eligible {
+                    self.lookup = FixedLookup::Dense {
+                        base: cell,
+                        slots: vec![0u32; 1],
+                    };
+                } else {
+                    self.lookup = FixedLookup::Hash(HashMap::new());
+                }
+                self.get_or_insert(cell, held)
+            }
+            FixedLookup::Dense { base, slots } => {
+                let idx = cell.wrapping_sub(*base);
+                if idx < slots.len() as u64 {
+                    let slot = &mut slots[idx as usize];
+                    if *slot != 0 {
+                        return *slot - 1;
+                    }
+                    let group = self.order.len() as u32;
+                    self.order.push(Some(cell));
+                    *held += GROUP_FIXED as u64;
+                    *slot = group + 1;
+                    return group;
+                }
+                let old_min = *base;
+                let old_max = old_min + (slots.len() as u64 - 1);
+                let new_min = old_min.min(cell);
+                let new_max = old_max.max(cell);
+                if new_max - new_min < DENSE_MAX_RANGE as u64 {
+                    let new_len = (new_max - new_min + 1) as usize;
+                    if new_min == old_min {
+                        slots.resize(new_len, 0);
+                    } else {
+                        let shift = (old_min - new_min) as usize;
+                        let mut grown = vec![0u32; new_len];
+                        grown[shift..shift + slots.len()].copy_from_slice(slots);
+                        *base = new_min;
+                        *slots = grown;
+                    }
+                    let slot = &mut slots[(cell - *base) as usize];
+                    let group = self.order.len() as u32;
+                    self.order.push(Some(cell));
+                    *held += GROUP_FIXED as u64;
+                    *slot = group + 1;
+                    group
+                } else {
+                    self.spill_dense_to_hash();
+                    self.get_or_insert(cell, held)
+                }
+            }
+            FixedLookup::Hash(groups) => {
+                if let Some(&group) = groups.get(&cell) {
+                    return group;
+                }
+                let group = self.order.len() as u32;
+                self.order.push(Some(cell));
+                *held += GROUP_FIXED as u64;
+                groups.insert(cell, group);
+                group
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_null(&mut self) -> u32 {
+        *self.null.get_or_insert_with(|| {
+            let group = self.order.len() as u32;
+            self.order.push(None);
+            group
+        })
+    }
+}
+
+struct SingleBytesIndex {
+    hasher: DefaultHashBuilder,
+    table: HashTable<(ArenaRef, u32)>,
+    arena: ByteArena,
+    null: Option<u32>,
+    /// Keys in group-ID order (`None` for the null group).
+    order: Vec<Option<ArenaRef>>,
+}
+
+impl SingleBytesIndex {
+    fn new() -> Self {
+        Self {
+            hasher: DefaultHashBuilder::default(),
+            table: HashTable::new(),
+            arena: ByteArena::default(),
+            null: None,
+            order: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, bytes: &[u8], held: &mut u64) -> Result<u32, Atom> {
+        let hash = hash_bytes(&self.hasher, bytes);
+        let arena = &self.arena;
+        let hasher = &self.hasher;
+        match self.table.entry(
+            hash,
+            |&(r, _)| arena.get(r) == bytes,
+            |&(r, _)| hash_bytes(hasher, arena.get(r)),
+        ) {
+            Entry::Occupied(entry) => Ok(entry.get().1),
+            Entry::Vacant(slot) => {
+                let r = self.arena.push(bytes)?;
+                let group = self.order.len() as u32;
+                self.order.push(Some(r));
+                // Account for the key in the index and in the result built during finish().
+                *held += (GROUP_BYTES + 2 * bytes.len()) as u64;
+                slot.insert((r, group));
+                Ok(group)
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_null(&mut self) -> u32 {
+        *self.null.get_or_insert_with(|| {
+            let group = self.order.len() as u32;
+            self.order.push(None);
+            group
+        })
+    }
+}
+
+struct MultiBytesIndex {
+    hasher: DefaultHashBuilder,
+    table: HashTable<(ArenaRef, u32)>,
+    arena: ByteArena,
+}
+
+impl MultiBytesIndex {
+    fn new() -> Self {
+        Self {
+            hasher: DefaultHashBuilder::default(),
+            table: HashTable::new(),
+            arena: ByteArena::default(),
+        }
+    }
+}
+
 /// Finds the group of a key.
 enum Index {
     /// One group for all rows.
     Single,
-    Fixed {
-        groups: HashMap<u64, u32>,
-        null: Option<u32>,
+    Fixed(FixedIndex),
+    SingleBytes(SingleBytesIndex),
+    MultiBytes(MultiBytesIndex),
+}
+
+/// Packed integer accumulator (24 bytes, align 8 — avoids `i128` 16-byte alignment padding).
+#[derive(Clone, Copy, Default)]
+struct IntAcc {
+    lo: u64,
+    hi: u64,
+    count: u64,
+}
+
+impl IntAcc {
+    #[inline]
+    fn get(self) -> i128 {
+        (((self.hi as u128) << 64) | (self.lo as u128)) as i128
+    }
+
+    #[inline]
+    fn set(&mut self, value: i128) {
+        let bits = value as u128;
+        self.lo = bits as u64;
+        self.hi = (bits >> 64) as u64;
+    }
+
+    #[inline]
+    fn add(&mut self, value: i128) {
+        self.set(self.get() + value);
+        self.count += 1;
+    }
+
+    #[inline]
+    fn add_many(&mut self, sum: i128, count: u64) {
+        self.set(self.get() + sum);
+        self.count += count;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.set(self.get() + other.get());
+        self.count += other.count;
+    }
+}
+
+/// Packed float accumulator (24 bytes).
+#[derive(Clone, Copy, Default)]
+struct FloatAcc {
+    total: Total,
+    count: u64,
+}
+
+const _: () = assert!(size_of::<IntAcc>() == 24);
+const _: () = assert!(size_of::<FloatAcc>() == 24);
+
+/// 24-byte Small-String-Optimized byte holder for `min`/`max` on text/binary.
+/// Stores strings `<= 22` bytes inline with zero heap allocations, and spills longer strings
+/// to `Box<[u8]>` with a 7-byte inline comparison prefix so most comparisons never chase the pointer.
+#[derive(Clone)]
+enum SsoBytes {
+    None,
+    Inline { len: u8, buf: [u8; 22] },
+    Heap { prefix: [u8; 7], data: Box<[u8]> },
+}
+
+const _: () = assert!(size_of::<SsoBytes>() == 24);
+
+impl SsoBytes {
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            let mut prefix = [0u8; 7];
+            prefix.copy_from_slice(&bytes[..7]);
+            Self::Heap {
+                prefix,
+                data: bytes.into(),
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::None => None,
+            Self::Inline { len, buf } => Some(&buf[..*len as usize]),
+            Self::Heap { data, .. } => Some(data),
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> i64 {
+        match self {
+            Self::Heap { data, .. } => data.len() as i64,
+            Self::None | Self::Inline { .. } => 0,
+        }
+    }
+
+    /// Compares `candidate` against `self` (assuming `self` is not `None`), matching
+    /// `candidate.cmp(self.as_slice().unwrap())` without dereferencing heap data unless the
+    /// 7-byte prefix matches.
+    #[inline]
+    fn cmp_candidate(&self, candidate: &[u8]) -> Option<Ordering> {
+        match self {
+            Self::None => None,
+            Self::Inline { len, buf } => Some(candidate.cmp(&buf[..*len as usize])),
+            Self::Heap { prefix, data } => {
+                if candidate.len() < 7 {
+                    let ord = candidate.cmp(&prefix[..candidate.len()]);
+                    // `data.len() > 22 > candidate.len()`, so an equal prefix means candidate < data.
+                    Some(if ord == Ordering::Equal {
+                        Ordering::Less
+                    } else {
+                        ord
+                    })
+                } else {
+                    match candidate[..7].cmp(prefix) {
+                        Ordering::Equal => Some(candidate[7..].cmp(&data[7..])),
+                        ord => Some(ord),
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum DistinctFixed {
+    Single(HashSet<u64>),
+    Grouped(HashSet<(u32, u64)>, Vec<u64>),
+}
+
+#[derive(Clone, Copy)]
+struct GroupArenaRef {
+    group: u32,
+    bytes: ArenaRef,
+}
+
+enum DistinctBytes {
+    Single {
+        hasher: DefaultHashBuilder,
+        table: HashTable<ArenaRef>,
+        arena: ByteArena,
+        bytes_held: i64,
     },
-    Bytes(HashMap<Box<[u8]>, u32>),
+    Grouped {
+        hasher: DefaultHashBuilder,
+        table: HashTable<GroupArenaRef>,
+        arena: ByteArena,
+        counts: Vec<u64>,
+    },
+}
+
+impl DistinctBytes {
+    fn new(single: bool) -> Self {
+        if single {
+            Self::Single {
+                hasher: DefaultHashBuilder::default(),
+                table: HashTable::new(),
+                arena: ByteArena::default(),
+                bytes_held: 0,
+            }
+        } else {
+            Self::Grouped {
+                hasher: DefaultHashBuilder::default(),
+                table: HashTable::new(),
+                arena: ByteArena::default(),
+                counts: Vec::new(),
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_single(&mut self, bytes: &[u8]) -> Result<i64, Atom> {
+        let Self::Single {
+            hasher,
+            table,
+            arena,
+            bytes_held,
+        } = self
+        else {
+            return Err(atoms::internal());
+        };
+        let hash = hash_bytes(hasher, bytes);
+        match table.entry(
+            hash,
+            |&r| arena.get(r) == bytes,
+            |&r| hash_bytes(hasher, arena.get(r)),
+        ) {
+            Entry::Occupied(_) => Ok(0),
+            Entry::Vacant(slot) => {
+                let r = arena.push(bytes)?;
+                slot.insert(r);
+                let delta = bytes.len() as i64 + DISTINCT_BYTES;
+                *bytes_held += delta;
+                Ok(delta)
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_grouped(&mut self, group: u32, bytes: &[u8]) -> Result<i64, Atom> {
+        let Self::Grouped {
+            hasher,
+            table,
+            arena,
+            counts,
+        } = self
+        else {
+            return Err(atoms::internal());
+        };
+        let hash = hash_group_bytes(hasher, group, bytes);
+        match table.entry(
+            hash,
+            |e| e.group == group && arena.get(e.bytes) == bytes,
+            |e| hash_group_bytes(hasher, e.group, arena.get(e.bytes)),
+        ) {
+            Entry::Occupied(_) => Ok(0),
+            Entry::Vacant(slot) => {
+                let r = arena.push(bytes)?;
+                slot.insert(GroupArenaRef { group, bytes: r });
+                counts[group as usize] += 1;
+                Ok(bytes.len() as i64 + DISTINCT_BYTES)
+            }
+        }
+    }
 }
 
 /// What an aggregate has seen so far, by group.
 enum State {
     Count(Vec<u64>),
-    Integers(Vec<i128>, Vec<u64>),
-    Floats(Vec<Total>, Vec<u64>),
+    Integers(Vec<IntAcc>),
+    Floats(Vec<FloatAcc>),
     Decimals(Vec<i256>, Vec<u64>),
     Fixed(Vec<Option<u64>>),
     Wide(Vec<Option<[u8; WIDE]>>),
-    Bytes(Vec<Option<Box<[u8]>>>),
+    Bytes(Vec<SsoBytes>),
     Values(Vec<Option<Scalar>>),
-    /// Distinct cells, each with its group in front, and their number by group.
-    DistinctFixed(HashSet<(u32, u64)>, Vec<u64>),
-    DistinctBytes(HashSet<Box<[u8]>>, Vec<u64>),
+    DistinctFixed(DistinctFixed),
+    DistinctBytes(DistinctBytes),
     /// Every number, which exact quantiles need.
     Samples(Vec<Vec<f64>>),
+    /// Shares sample vectors with the owner aggregate at `usize`.
+    SharedSamples(usize),
     Moments(Vec<Moments>),
 }
 
@@ -271,6 +790,7 @@ struct Total {
 }
 
 impl Total {
+    #[inline]
     fn add(&mut self, value: f64) {
         // Without a branch on which is larger, which would be mispredicted half of the time.
         let sum = self.sum + value;
@@ -279,11 +799,13 @@ impl Total {
         self.sum = sum;
     }
 
+    #[inline]
     fn merge(&mut self, other: Self) {
         self.add(other.sum);
         self.lost += other.lost;
     }
 
+    #[inline]
     fn value(self) -> f64 {
         // Nothing can be said about what an infinite sum has lost.
         if self.sum.is_finite() && self.lost.is_finite() {
@@ -294,7 +816,64 @@ impl Total {
     }
 }
 
-/// Count, mean and sum of squared distances from the mean, by Welford's method.
+/// 4-way lane-parallel Knuth 2Sum over a slice of floats (NaNs skipped).
+fn sum_floats_single<T: Copy>(
+    acc: &mut FloatAcc,
+    values: &[T],
+    valid: &Mask,
+    widen: impl Fn(T) -> f64,
+) {
+    let mut lanes = [Total::default(); 4];
+    let mut count = 0u64;
+    match valid.bit_buffer() {
+        AllOr::All => {
+            let (chunks, tail) = values.as_chunks::<4>();
+            for chunk in chunks {
+                let v0 = widen(chunk[0]);
+                let v1 = widen(chunk[1]);
+                let v2 = widen(chunk[2]);
+                let v3 = widen(chunk[3]);
+                if !v0.is_nan() && !v1.is_nan() && !v2.is_nan() && !v3.is_nan() {
+                    lanes[0].add(v0);
+                    lanes[1].add(v1);
+                    lanes[2].add(v2);
+                    lanes[3].add(v3);
+                    count += 4;
+                } else {
+                    for (i, v) in [v0, v1, v2, v3].into_iter().enumerate() {
+                        if !v.is_nan() {
+                            lanes[i].add(v);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            for &raw in tail {
+                let v = widen(raw);
+                if !v.is_nan() {
+                    lanes[0].add(v);
+                    count += 1;
+                }
+            }
+        }
+        AllOr::None => return,
+        AllOr::Some(bits) => {
+            for i in bits.set_indices() {
+                let v = widen(values[i]);
+                if !v.is_nan() {
+                    lanes[i & 3].add(v);
+                    count += 1;
+                }
+            }
+        }
+    }
+    for lane in lanes {
+        acc.total.merge(lane);
+    }
+    acc.count += count;
+}
+
+/// Count, mean and sum of squared distances from the mean, by Welford's / Chan's method.
 #[derive(Clone, Copy, Default)]
 struct Moments {
     count: u64,
@@ -303,6 +882,7 @@ struct Moments {
 }
 
 impl Moments {
+    #[inline]
     fn add(&mut self, value: f64) {
         self.count += 1;
         let distance = value - self.mean;
@@ -310,11 +890,16 @@ impl Moments {
         self.squares += distance * (value - self.mean);
     }
 
+    #[inline]
     fn merge(&mut self, other: Self) {
-        let count = self.count + other.count;
         if other.count == 0 {
             return;
         }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        let count = self.count + other.count;
         let distance = other.mean - self.mean;
         let share = other.count as f64 / count as f64;
         self.squares += other.squares + distance * distance * self.count as f64 * share;
@@ -323,9 +908,146 @@ impl Moments {
     }
 
     /// The variance of a sample, which needs two values.
+    #[inline]
     fn variance(self) -> Option<f64> {
         (self.count > 1).then(|| self.squares / (self.count - 1) as f64)
     }
+}
+
+/// Tiled two-pass Chan's algorithm over a slice of non-NaN floats (0 divisions in inner loop).
+fn moments_add_tile_non_nan(acc: &mut Moments, tile: &[f64]) {
+    let n = tile.len() as u64;
+    if n == 0 {
+        return;
+    }
+    // Pass 1: 4-way compensated sum to compute tile mean once.
+    let mut lanes = [Total::default(); 4];
+    let (chunks, tail) = tile.as_chunks::<4>();
+    for chunk in chunks {
+        lanes[0].add(chunk[0]);
+        lanes[1].add(chunk[1]);
+        lanes[2].add(chunk[2]);
+        lanes[3].add(chunk[3]);
+    }
+    for &v in tail {
+        lanes[0].add(v);
+    }
+    let mut total = lanes[0];
+    total.merge(lanes[1]);
+    total.merge(lanes[2]);
+    total.merge(lanes[3]);
+    let sum = total.value();
+    if !sum.is_finite() {
+        // Fall back to element-wise Welford on Inf / near-MAX overflow for exact edge-case fidelity.
+        for &v in tile {
+            acc.add(v);
+        }
+        return;
+    }
+    let mean = sum / n as f64;
+    // Pass 2: compensated M2 with 0 divisions in the inner loop.
+    let mut m2 = [0.0f64; 4];
+    let mut corr = [0.0f64; 4];
+    for chunk in chunks {
+        let d0 = chunk[0] - mean;
+        let d1 = chunk[1] - mean;
+        let d2 = chunk[2] - mean;
+        let d3 = chunk[3] - mean;
+        m2[0] += d0 * d0;
+        m2[1] += d1 * d1;
+        m2[2] += d2 * d2;
+        m2[3] += d3 * d3;
+        corr[0] += d0;
+        corr[1] += d1;
+        corr[2] += d2;
+        corr[3] += d3;
+    }
+    for &v in tail {
+        let d = v - mean;
+        m2[0] += d * d;
+        corr[0] += d;
+    }
+    let m2_sum = (m2[0] + m2[1]) + (m2[2] + m2[3]);
+    let corr_sum = (corr[0] + corr[1]) + (corr[2] + corr[3]);
+    let squares = if m2_sum.is_finite() && corr_sum.is_finite() {
+        let adjusted = m2_sum - (corr_sum * corr_sum) / n as f64;
+        if adjusted < 0.0 { 0.0 } else { adjusted }
+    } else {
+        m2_sum
+    };
+    acc.merge(Moments {
+        count: n,
+        mean,
+        squares,
+    });
+}
+
+/// Tiled two-pass Chan's algorithm directly over `&[f64]` with `valid.all_true()`.
+fn moments_add_f64_all_valid(acc: &mut Moments, values: &[f64]) {
+    let mut scratch = [0.0f64; MOMENTS_TILE];
+    for chunk in values.chunks(MOMENTS_TILE) {
+        if chunk.iter().all(|v| !v.is_nan()) {
+            moments_add_tile_non_nan(acc, chunk);
+        } else {
+            let mut n = 0;
+            for &v in chunk {
+                if !v.is_nan() {
+                    scratch[n] = v;
+                    n += 1;
+                }
+            }
+            moments_add_tile_non_nan(acc, &scratch[..n]);
+        }
+    }
+}
+
+/// Tiled two-pass Chan's algorithm over any numeric slice converted to `f64`.
+fn moments_add_single_converted<T: Copy>(
+    acc: &mut Moments,
+    values: &[T],
+    valid: &Mask,
+    to_f64: impl Fn(T) -> f64,
+    may_have_nan: bool,
+) {
+    let mut scratch = [0.0f64; MOMENTS_TILE];
+    let mut n = 0usize;
+    match valid.bit_buffer() {
+        AllOr::All => {
+            for &raw in values {
+                let v = to_f64(raw);
+                if !may_have_nan || !v.is_nan() {
+                    scratch[n] = v;
+                    n += 1;
+                    if n == MOMENTS_TILE {
+                        moments_add_tile_non_nan(acc, &scratch);
+                        n = 0;
+                    }
+                }
+            }
+        }
+        AllOr::None => return,
+        AllOr::Some(bits) => {
+            for i in bits.set_indices() {
+                let v = to_f64(values[i]);
+                if !may_have_nan || !v.is_nan() {
+                    scratch[n] = v;
+                    n += 1;
+                    if n == MOMENTS_TILE {
+                        moments_add_tile_non_nan(acc, &scratch);
+                        n = 0;
+                    }
+                }
+            }
+        }
+    }
+    if n > 0 {
+        moments_add_tile_non_nan(acc, &scratch[..n]);
+    }
+}
+
+#[inline]
+fn cmp_f64(a: &f64, b: &f64) -> Ordering {
+    a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }
 
 /// The value below which a share of the samples lies, between the two nearest ones.
@@ -333,13 +1055,13 @@ fn quantile(samples: &mut [f64], share: f64) -> Option<f64> {
     let last = samples.len().checked_sub(1)?;
     let position = share * last as f64;
     let below = (position.floor() as usize).min(last);
-    let (_, low, above) = samples.select_nth_unstable_by(below, f64::total_cmp);
+    let (_, low, above) = samples.select_nth_unstable_by(below, cmp_f64);
     let low = *low;
     let part = position - below as f64;
     if part == 0.0 {
         return Some(low);
     }
-    let high = above.iter().copied().min_by(f64::total_cmp).unwrap_or(low);
+    let high = above.iter().copied().min_by(cmp_f64).unwrap_or(low);
     Some(if low == high {
         low
     } else {
@@ -347,20 +1069,64 @@ fn quantile(samples: &mut [f64], share: f64) -> Option<f64> {
     })
 }
 
-/// The numbers of a column as floats.
-fn number(cells: &Cells, row: usize, dtype: &DType) -> f64 {
-    match cells {
-        Cells::Fixed(cells) if dtype.is_float() => to_float(cells[row]),
-        Cells::Fixed(cells) if dtype.is_signed_int() => to_signed(cells[row]) as f64,
-        Cells::Fixed(cells) => cells[row] as f64,
-        Cells::Wide(cells) => {
-            let scale = match dtype {
-                DType::Decimal(decimal, _) => i32::from(decimal.scale()),
-                _ => 0,
-            };
-            decimal_to_float(to_decimal(cells[row]), scale)
+/// Computes multiple quantiles on one `samples` slice by processing sorted shares on shrinking
+/// sub-slices. `sorted_shares` must be sorted ascending by `share` and hold `(slot_index, share)`.
+fn quantiles_multi(samples: &mut [f64], sorted_shares: &[(usize, f64)], out: &mut [Option<f64>]) {
+    let Some(last) = samples.len().checked_sub(1) else {
+        for &(slot, _) in sorted_shares {
+            out[slot] = None;
         }
-        Cells::Bytes(_) => f64::NAN,
+        return;
+    };
+    let mut start = 0usize;
+    let mut prev: Option<(usize, f64, Option<f64>)> = None;
+    for &(slot, share) in sorted_shares {
+        let position = share * last as f64;
+        let below = (position.floor() as usize).min(last);
+        let part = position - below as f64;
+        if let Some((prev_below, low, mut cached_high)) = prev
+            && prev_below == below
+        {
+            if part == 0.0 {
+                out[slot] = Some(low);
+            } else {
+                let high = cached_high.unwrap_or_else(|| {
+                    let h = samples[below + 1..]
+                        .iter()
+                        .copied()
+                        .min_by(cmp_f64)
+                        .unwrap_or(low);
+                    cached_high = Some(h);
+                    h
+                });
+                prev = Some((below, low, cached_high));
+                out[slot] = Some(if low == high {
+                    low
+                } else {
+                    low + (high - low) * part
+                });
+            }
+            continue;
+        }
+        let (_, low_ref, above) = samples[start..].select_nth_unstable_by(below - start, cmp_f64);
+        let low = *low_ref;
+        let cached_high = if part == 0.0 {
+            None
+        } else {
+            Some(above.iter().copied().min_by(cmp_f64).unwrap_or(low))
+        };
+        start = below + 1;
+        prev = Some((below, low, cached_high));
+        out[slot] = Some(match cached_high {
+            None => low,
+            Some(high) => {
+                if low == high {
+                    low
+                } else {
+                    low + (high - low) * part
+                }
+            }
+        });
     }
 }
 
@@ -373,7 +1139,7 @@ fn decimal_to_float(value: i256, scale: i32) -> f64 {
 }
 
 impl State {
-    fn new(operation: Atom, dtype: Option<&DType>) -> Result<Self, Atom> {
+    fn new(operation: Atom, dtype: Option<&DType>, single: bool) -> Result<Self, Atom> {
         let unsupported = Err(atoms::unsupported_operation());
         if operation == atoms::count() || operation == atoms::null_count() {
             return Ok(Self::Count(Vec::new()));
@@ -396,17 +1162,23 @@ impl State {
         }
         if operation == atoms::count_distinct() {
             return match dtype {
-                DType::Bool(_) | DType::Primitive(..) => {
-                    Ok(Self::DistinctFixed(HashSet::new(), Vec::new()))
-                }
+                DType::Bool(_) | DType::Primitive(..) => Ok(Self::DistinctFixed(if single {
+                    DistinctFixed::Single(HashSet::new())
+                } else {
+                    DistinctFixed::Grouped(HashSet::new(), Vec::new())
+                })),
                 DType::Extension(ext) if matches!(ext.storage_dtype(), DType::Primitive(..)) => {
-                    Ok(Self::DistinctFixed(HashSet::new(), Vec::new()))
+                    Ok(Self::DistinctFixed(if single {
+                        DistinctFixed::Single(HashSet::new())
+                    } else {
+                        DistinctFixed::Grouped(HashSet::new(), Vec::new())
+                    }))
                 }
                 DType::Decimal(..) | DType::Utf8(_) | DType::Binary(_) => {
-                    Ok(Self::DistinctBytes(HashSet::new(), Vec::new()))
+                    Ok(Self::DistinctBytes(DistinctBytes::new(single)))
                 }
                 DType::Extension(ext) if convert::is_uuid(ext) => {
-                    Ok(Self::DistinctBytes(HashSet::new(), Vec::new()))
+                    Ok(Self::DistinctBytes(DistinctBytes::new(single)))
                 }
                 _ => unsupported,
             };
@@ -416,12 +1188,8 @@ impl State {
             return unsupported;
         }
         match dtype {
-            DType::Primitive(ptype, _) if adds && ptype.is_float() => {
-                Ok(Self::Floats(Vec::new(), Vec::new()))
-            }
-            DType::Primitive(..) | DType::Bool(_) if adds => {
-                Ok(Self::Integers(Vec::new(), Vec::new()))
-            }
+            DType::Primitive(ptype, _) if adds && ptype.is_float() => Ok(Self::Floats(Vec::new())),
+            DType::Primitive(..) | DType::Bool(_) if adds => Ok(Self::Integers(Vec::new())),
             DType::Decimal(..) if adds => Ok(Self::Decimals(Vec::new(), Vec::new())),
             _ if adds => unsupported,
             DType::Decimal(..) => Ok(Self::Wide(Vec::new())),
@@ -439,15 +1207,16 @@ impl State {
     fn width(&self) -> usize {
         match self {
             Self::Count(_) => size_of::<u64>(),
-            Self::Integers(..) => size_of::<(i128, u64)>(),
-            Self::Floats(..) => size_of::<(Total, u64)>(),
+            Self::Integers(_) => size_of::<IntAcc>(),
+            Self::Floats(_) => size_of::<FloatAcc>(),
             Self::Decimals(..) => size_of::<(i256, u64)>(),
             Self::Fixed(_) => size_of::<Option<u64>>(),
             Self::Wide(_) => size_of::<Option<[u8; WIDE]>>(),
-            Self::Bytes(_) => size_of::<Option<Box<[u8]>>>(),
+            Self::Bytes(_) => size_of::<SsoBytes>(),
             Self::Values(_) => size_of::<Option<Scalar>>(),
-            Self::DistinctFixed(..) | Self::DistinctBytes(..) => size_of::<u64>(),
+            Self::DistinctFixed(_) | Self::DistinctBytes(_) => size_of::<u64>(),
             Self::Samples(_) => size_of::<Vec<f64>>(),
+            Self::SharedSamples(_) => 0,
             Self::Moments(_) => size_of::<Moments>(),
         }
     }
@@ -455,23 +1224,21 @@ impl State {
     fn resize(&mut self, groups: usize) {
         match self {
             Self::Count(counts) => counts.resize(groups, 0),
-            Self::Integers(sums, counts) => {
-                sums.resize(groups, 0);
-                counts.resize(groups, 0);
-            }
-            Self::Floats(sums, counts) => {
-                sums.resize(groups, Total::default());
-                counts.resize(groups, 0);
-            }
+            Self::Integers(accs) => accs.resize(groups, IntAcc::default()),
+            Self::Floats(accs) => accs.resize(groups, FloatAcc::default()),
             Self::Decimals(sums, counts) => {
                 sums.resize(groups, i256::ZERO);
                 counts.resize(groups, 0);
             }
             Self::Fixed(best) => best.resize(groups, None),
             Self::Wide(best) => best.resize(groups, None),
-            Self::Bytes(best) => best.resize(groups, None),
+            Self::Bytes(best) => best.resize(groups, SsoBytes::None),
             Self::Values(values) => values.resize(groups, None),
-            Self::DistinctFixed(_, counts) | Self::DistinctBytes(_, counts) => {
+            Self::DistinctFixed(DistinctFixed::Single(_))
+            | Self::DistinctBytes(DistinctBytes::Single { .. })
+            | Self::SharedSamples(_) => {}
+            Self::DistinctFixed(DistinctFixed::Grouped(_, counts))
+            | Self::DistinctBytes(DistinctBytes::Grouped { counts, .. }) => {
                 counts.resize(groups, 0);
             }
             Self::Samples(samples) => samples.resize(groups, Vec::new()),
@@ -533,6 +1300,7 @@ impl Encoder for Refusal {
 /// The operation, its input column, its condition column and a quantile's share.
 type Spec = (Atom, Option<usize>, Option<usize>, Option<f64>);
 
+#[inline]
 fn better(maximum: bool, order: Ordering) -> bool {
     order
         == if maximum {
@@ -542,42 +1310,733 @@ fn better(maximum: bool, order: Ordering) -> bool {
         }
 }
 
+#[inline]
 fn each_valid(valid: &Mask, groups: &[u32], mut visit: impl FnMut(usize, usize)) {
-    if valid.all_true() {
-        for (row, group) in groups.iter().enumerate() {
-            visit(row, *group as usize);
+    match valid.bit_buffer() {
+        AllOr::All => {
+            for (row, &group) in groups.iter().enumerate() {
+                visit(row, group as usize);
+            }
         }
-    } else {
-        for (row, group) in groups.iter().enumerate() {
-            if valid.value(row) {
-                visit(row, *group as usize);
+        AllOr::None => {}
+        AllOr::Some(bits) => {
+            for row in bits.set_indices() {
+                visit(row, groups[row] as usize);
             }
         }
     }
 }
 
+#[inline]
+fn each_valid_row(valid: &Mask, rows: usize, mut visit: impl FnMut(usize)) {
+    match valid.bit_buffer() {
+        AllOr::All => {
+            for row in 0..rows {
+                visit(row);
+            }
+        }
+        AllOr::None => {}
+        AllOr::Some(bits) => {
+            for row in bits.set_indices() {
+                visit(row);
+            }
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_integers_single(acc: &mut IntAcc, cells: &Cells, valid: &Mask) -> Result<(), Atom> {
+    match cells {
+        Cells::Bool(bits) => match valid.bit_buffer() {
+            AllOr::All => acc.add_many(bits.true_count() as i128, bits.len() as u64),
+            AllOr::None => {}
+            AllOr::Some(vbits) => {
+                let mut sum = 0u64;
+                for i in vbits.set_indices() {
+                    sum += u64::from(bits.value(i));
+                }
+                acc.add_many(sum as i128, vbits.true_count() as u64);
+            }
+        },
+        Cells::Primitive(prim) => {
+            let ptype = prim.ptype();
+            match valid.bit_buffer() {
+                AllOr::None => {}
+                AllOr::All => {
+                    let len = prim.len() as u64;
+                    let sum: i128 = match ptype {
+                        PType::I8 => prim
+                            .as_slice::<i8>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| i64::from(v)).sum::<i64>() as i128)
+                            .sum(),
+                        PType::I16 => prim
+                            .as_slice::<i16>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| i64::from(v)).sum::<i64>() as i128)
+                            .sum(),
+                        PType::I32 => prim
+                            .as_slice::<i32>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| i64::from(v)).sum::<i64>() as i128)
+                            .sum(),
+                        PType::I64 => prim.as_slice::<i64>().iter().map(|&v| i128::from(v)).sum(),
+                        PType::U8 => prim
+                            .as_slice::<u8>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| u64::from(v)).sum::<u64>() as i128)
+                            .sum(),
+                        PType::U16 => prim
+                            .as_slice::<u16>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| u64::from(v)).sum::<u64>() as i128)
+                            .sum(),
+                        PType::U32 => prim
+                            .as_slice::<u32>()
+                            .chunks(4096)
+                            .map(|c| c.iter().map(|&v| u64::from(v)).sum::<u64>() as i128)
+                            .sum(),
+                        PType::U64 => prim.as_slice::<u64>().iter().map(|&v| i128::from(v)).sum(),
+                        _ => return Err(atoms::internal()),
+                    };
+                    acc.add_many(sum, len);
+                }
+                AllOr::Some(vbits) => {
+                    let count = vbits.true_count() as u64;
+                    let sum: i128 = match_each_integer_ptype!(ptype, |T| {
+                        let slice = prim.as_slice::<T>();
+                        vbits.set_indices().map(|i| i128::from(slice[i])).sum()
+                    });
+                    acc.add_many(sum, count);
+                }
+            }
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_integers_grouped(
+    accs: &mut [IntAcc],
+    cells: &Cells,
+    valid: &Mask,
+    groups: &[u32],
+) -> Result<(), Atom> {
+    match cells {
+        Cells::Bool(bits) => {
+            each_valid(valid, groups, |row, group| {
+                accs[group].add(i128::from(bits.value(row)));
+            });
+        }
+        Cells::Primitive(prim) => {
+            match_each_integer_ptype!(prim.ptype(), |T| {
+                let slice = prim.as_slice::<T>();
+                each_valid(valid, groups, |row, group| {
+                    accs[group].add(i128::from(slice[row]));
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+fn update_floats_single(acc: &mut FloatAcc, cells: &Cells, valid: &Mask) -> Result<(), Atom> {
+    let Cells::Primitive(prim) = cells else {
+        return Err(atoms::internal());
+    };
+    match prim.ptype() {
+        PType::F64 => sum_floats_single(acc, prim.as_slice::<f64>(), valid, |v| v),
+        PType::F32 => sum_floats_single(acc, prim.as_slice::<f32>(), valid, f64::from),
+        PType::F16 => sum_floats_single(acc, prim.as_slice::<f16>(), valid, |v| v.to_f64()),
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+fn update_floats_grouped(
+    accs: &mut [FloatAcc],
+    cells: &Cells,
+    valid: &Mask,
+    groups: &[u32],
+) -> Result<(), Atom> {
+    let Cells::Primitive(prim) = cells else {
+        return Err(atoms::internal());
+    };
+    match prim.ptype() {
+        PType::F64 => {
+            let slice = prim.as_slice::<f64>();
+            each_valid(valid, groups, |row, group| {
+                let v = slice[row];
+                if !v.is_nan() {
+                    accs[group].total.add(v);
+                    accs[group].count += 1;
+                }
+            });
+        }
+        PType::F32 => {
+            let slice = prim.as_slice::<f32>();
+            each_valid(valid, groups, |row, group| {
+                let v = f64::from(slice[row]);
+                if !v.is_nan() {
+                    accs[group].total.add(v);
+                    accs[group].count += 1;
+                }
+            });
+        }
+        PType::F16 => {
+            let slice = prim.as_slice::<f16>();
+            each_valid(valid, groups, |row, group| {
+                let v = slice[row].to_f64();
+                if !v.is_nan() {
+                    accs[group].total.add(v);
+                    accs[group].count += 1;
+                }
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_fixed_extreme(
+    best: &mut [Option<u64>],
+    cells: &Cells,
+    valid: &Mask,
+    groups: Option<&[u32]>,
+    rows: usize,
+    maximum: bool,
+) -> Result<(), Atom> {
+    macro_rules! apply_slice {
+        ($get:expr) => {
+            match groups {
+                None => {
+                    let mut cur = best[0];
+                    each_valid_row(valid, rows, |row| {
+                        if let Some(cell) = $get(row)
+                            && cur.is_none_or(|known| better(maximum, cell.cmp(&known)))
+                        {
+                            cur = Some(cell);
+                        }
+                    });
+                    best[0] = cur;
+                }
+                Some(groups) => {
+                    each_valid(valid, groups, |row, group| {
+                        if let Some(cell) = $get(row)
+                            && best[group].is_none_or(|known| better(maximum, cell.cmp(&known)))
+                        {
+                            best[group] = Some(cell);
+                        }
+                    });
+                }
+            }
+        };
+    }
+    match cells {
+        Cells::Bool(bits) => apply_slice!(|row| Some(u64::from(bits.value(row)))),
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice: &[f64] = prim.as_slice::<f64>();
+                apply_slice!(|row: usize| {
+                    let v = slice[row];
+                    (!v.is_nan()).then(|| from_float(v))
+                });
+            }
+            PType::F32 => {
+                let slice: &[f32] = prim.as_slice::<f32>();
+                apply_slice!(|row: usize| {
+                    let v = slice[row];
+                    (!v.is_nan()).then(|| from_float(f64::from(v)))
+                });
+            }
+            PType::F16 => {
+                let slice: &[f16] = prim.as_slice::<f16>();
+                apply_slice!(|row: usize| {
+                    let v = slice[row];
+                    (!v.is_nan()).then(|| from_float(v.to_f64()))
+                });
+            }
+            ptype if ptype.is_unsigned_int() => {
+                match_each_unsigned_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    apply_slice!(|row| Some(slice[row] as u64));
+                });
+            }
+            ptype => {
+                match_each_signed_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    apply_slice!(|row| Some(from_signed(slice[row] as i64)));
+                });
+            }
+        },
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_distinct_fixed(
+    distinct: &mut DistinctFixed,
+    cells: &Cells,
+    valid: &Mask,
+    groups: Option<&[u32]>,
+    rows: usize,
+) -> Result<i64, Atom> {
+    let mut held = 0i64;
+    macro_rules! feed {
+        ($encode:expr) => {
+            match (distinct, groups) {
+                (DistinctFixed::Single(seen), None) => {
+                    each_valid_row(valid, rows, |row| {
+                        if seen.insert($encode(row)) {
+                            held += DISTINCT_FIXED;
+                        }
+                    });
+                }
+                (DistinctFixed::Grouped(seen, counts), Some(groups)) => {
+                    each_valid(valid, groups, |row, group| {
+                        if seen.insert((group as u32, $encode(row))) {
+                            counts[group] += 1;
+                            held += DISTINCT_FIXED;
+                        }
+                    });
+                }
+                _ => return Err(atoms::internal()),
+            }
+        };
+    }
+    match cells {
+        Cells::Bool(bits) => feed!(|row| u64::from(bits.value(row))),
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                feed!(|row| from_float(slice[row]));
+            }
+            PType::F32 => {
+                let slice = prim.as_slice::<f32>();
+                feed!(|row| from_float(f64::from(slice[row])));
+            }
+            PType::F16 => {
+                let slice: &[f16] = prim.as_slice::<f16>();
+                feed!(|row: usize| from_float(slice[row].to_f64()));
+            }
+            ptype if ptype.is_unsigned_int() => {
+                match_each_unsigned_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    feed!(|row| slice[row] as u64);
+                });
+            }
+            ptype => {
+                match_each_signed_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    feed!(|row| from_signed(slice[row] as i64));
+                });
+            }
+        },
+        _ => return Err(atoms::internal()),
+    }
+    Ok(held)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_samples_single(
+    target: &mut Vec<f64>,
+    cells: &Cells,
+    valid: &Mask,
+    dtype: &DType,
+) -> Result<i64, Atom> {
+    let before = target.len();
+    match cells {
+        Cells::Bool(bits) => match valid.bit_buffer() {
+            AllOr::All => {
+                target.reserve(bits.len());
+                target.extend(bits.iter().map(|b| f64::from(u8::from(b))));
+            }
+            AllOr::None => {}
+            AllOr::Some(vbits) => {
+                target.reserve(vbits.true_count());
+                target.extend(
+                    vbits
+                        .set_indices()
+                        .map(|i| f64::from(u8::from(bits.value(i)))),
+                );
+            }
+        },
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                match valid.bit_buffer() {
+                    AllOr::All => {
+                        target.reserve(slice.len());
+                        for chunk in slice.chunks(256) {
+                            if chunk.iter().all(|v| !v.is_nan()) {
+                                target.extend_from_slice(chunk);
+                            } else {
+                                target.extend(chunk.iter().copied().filter(|v| !v.is_nan()));
+                            }
+                        }
+                    }
+                    AllOr::None => {}
+                    AllOr::Some(vbits) => {
+                        target.reserve(vbits.true_count());
+                        for i in vbits.set_indices() {
+                            let v = slice[i];
+                            if !v.is_nan() {
+                                target.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            PType::F32 => {
+                let slice = prim.as_slice::<f32>();
+                match valid.bit_buffer() {
+                    AllOr::All => {
+                        target.reserve(slice.len());
+                        for &v in slice {
+                            if !v.is_nan() {
+                                target.push(f64::from(v));
+                            }
+                        }
+                    }
+                    AllOr::None => {}
+                    AllOr::Some(vbits) => {
+                        target.reserve(vbits.true_count());
+                        for i in vbits.set_indices() {
+                            let v = slice[i];
+                            if !v.is_nan() {
+                                target.push(f64::from(v));
+                            }
+                        }
+                    }
+                }
+            }
+            PType::F16 => {
+                let slice = prim.as_slice::<f16>();
+                match valid.bit_buffer() {
+                    AllOr::All => {
+                        target.reserve(slice.len());
+                        for &v in slice {
+                            let f = v.to_f64();
+                            if !f.is_nan() {
+                                target.push(f);
+                            }
+                        }
+                    }
+                    AllOr::None => {}
+                    AllOr::Some(vbits) => {
+                        target.reserve(vbits.true_count());
+                        for i in vbits.set_indices() {
+                            let f = slice[i].to_f64();
+                            if !f.is_nan() {
+                                target.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+            ptype => match_each_integer_ptype!(ptype, |T| {
+                let slice = prim.as_slice::<T>();
+                match valid.bit_buffer() {
+                    AllOr::All => {
+                        target.reserve(slice.len());
+                        target.extend(slice.iter().map(|&v| v as f64));
+                    }
+                    AllOr::None => {}
+                    AllOr::Some(vbits) => {
+                        target.reserve(vbits.true_count());
+                        target.extend(vbits.set_indices().map(|i| slice[i] as f64));
+                    }
+                }
+            }),
+        },
+        Cells::Decimal(dec) => {
+            let scale = match dtype {
+                DType::Decimal(decimal, _) => i32::from(decimal.scale()),
+                _ => 0,
+            };
+            let rows = valid.len();
+            match_each_decimal_value_type!(dec.values_type(), |T| {
+                let buf = dec.buffer::<T>();
+                let slice = buf.as_slice();
+                each_valid_row(valid, rows, |row| {
+                    let wide = DecimalValue::from(slice[row])
+                        .cast::<vortex::dtype::i256>()
+                        .map(i256::from)
+                        .unwrap_or(i256::ZERO);
+                    let v = decimal_to_float(wide, scale);
+                    if !v.is_nan() {
+                        target.push(v);
+                    }
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(8 * (target.len() - before) as i64)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_samples_grouped(
+    samples: &mut [Vec<f64>],
+    cells: &Cells,
+    valid: &Mask,
+    groups: &[u32],
+    dtype: &DType,
+) -> Result<i64, Atom> {
+    let mut held = 0i64;
+    match cells {
+        Cells::Bool(bits) => {
+            each_valid(valid, groups, |row, group| {
+                samples[group].push(f64::from(u8::from(bits.value(row))));
+                held += 8;
+            });
+        }
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                each_valid(valid, groups, |row, group| {
+                    let v = slice[row];
+                    if !v.is_nan() {
+                        samples[group].push(v);
+                        held += 8;
+                    }
+                });
+            }
+            PType::F32 => {
+                let slice = prim.as_slice::<f32>();
+                each_valid(valid, groups, |row, group| {
+                    let v = f64::from(slice[row]);
+                    if !v.is_nan() {
+                        samples[group].push(v);
+                        held += 8;
+                    }
+                });
+            }
+            PType::F16 => {
+                let slice = prim.as_slice::<f16>();
+                each_valid(valid, groups, |row, group| {
+                    let v = slice[row].to_f64();
+                    if !v.is_nan() {
+                        samples[group].push(v);
+                        held += 8;
+                    }
+                });
+            }
+            ptype => match_each_integer_ptype!(ptype, |T| {
+                let slice = prim.as_slice::<T>();
+                each_valid(valid, groups, |row, group| {
+                    samples[group].push(slice[row] as f64);
+                    held += 8;
+                });
+            }),
+        },
+        Cells::Decimal(dec) => {
+            let scale = match dtype {
+                DType::Decimal(decimal, _) => i32::from(decimal.scale()),
+                _ => 0,
+            };
+            match_each_decimal_value_type!(dec.values_type(), |T| {
+                let buf = dec.buffer::<T>();
+                let slice = buf.as_slice();
+                each_valid(valid, groups, |row, group| {
+                    let wide = DecimalValue::from(slice[row])
+                        .cast::<vortex::dtype::i256>()
+                        .map(i256::from)
+                        .unwrap_or(i256::ZERO);
+                    let v = decimal_to_float(wide, scale);
+                    if !v.is_nan() {
+                        samples[group].push(v);
+                        held += 8;
+                    }
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(held)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_moments_single(
+    acc: &mut Moments,
+    cells: &Cells,
+    valid: &Mask,
+    dtype: &DType,
+) -> Result<(), Atom> {
+    match cells {
+        Cells::Bool(bits) => {
+            let mut scratch = [0.0f64; MOMENTS_TILE];
+            let mut n = 0usize;
+            each_valid_row(valid, bits.len(), |row| {
+                scratch[n] = f64::from(u8::from(bits.value(row)));
+                n += 1;
+                if n == MOMENTS_TILE {
+                    moments_add_tile_non_nan(acc, &scratch);
+                    n = 0;
+                }
+            });
+            if n > 0 {
+                moments_add_tile_non_nan(acc, &scratch[..n]);
+            }
+        }
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                if valid.all_true() {
+                    moments_add_f64_all_valid(acc, slice);
+                } else {
+                    moments_add_single_converted(acc, slice, valid, |v| v, true);
+                }
+            }
+            PType::F32 => {
+                moments_add_single_converted(acc, prim.as_slice::<f32>(), valid, f64::from, true);
+            }
+            PType::F16 => {
+                moments_add_single_converted(
+                    acc,
+                    prim.as_slice::<f16>(),
+                    valid,
+                    |v| v.to_f64(),
+                    true,
+                );
+            }
+            ptype => match_each_integer_ptype!(ptype, |T| {
+                moments_add_single_converted(acc, prim.as_slice::<T>(), valid, |v| v as f64, false);
+            }),
+        },
+        Cells::Decimal(dec) => {
+            let scale = match dtype {
+                DType::Decimal(decimal, _) => i32::from(decimal.scale()),
+                _ => 0,
+            };
+            let rows = valid.len();
+            match_each_decimal_value_type!(dec.values_type(), |T| {
+                let buf = dec.buffer::<T>();
+                let slice = buf.as_slice();
+                each_valid_row(valid, rows, |row| {
+                    let wide = DecimalValue::from(slice[row])
+                        .cast::<vortex::dtype::i256>()
+                        .map(i256::from)
+                        .unwrap_or(i256::ZERO);
+                    let v = decimal_to_float(wide, scale);
+                    if !v.is_nan() {
+                        acc.add(v);
+                    }
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_moments_grouped(
+    moments: &mut [Moments],
+    cells: &Cells,
+    valid: &Mask,
+    groups: &[u32],
+    dtype: &DType,
+) -> Result<(), Atom> {
+    match cells {
+        Cells::Bool(bits) => {
+            each_valid(valid, groups, |row, group| {
+                moments[group].add(f64::from(u8::from(bits.value(row))));
+            });
+        }
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                each_valid(valid, groups, |row, group| {
+                    let v = slice[row];
+                    if !v.is_nan() {
+                        moments[group].add(v);
+                    }
+                });
+            }
+            PType::F32 => {
+                let slice = prim.as_slice::<f32>();
+                each_valid(valid, groups, |row, group| {
+                    let v = f64::from(slice[row]);
+                    if !v.is_nan() {
+                        moments[group].add(v);
+                    }
+                });
+            }
+            PType::F16 => {
+                let slice = prim.as_slice::<f16>();
+                each_valid(valid, groups, |row, group| {
+                    let v = slice[row].to_f64();
+                    if !v.is_nan() {
+                        moments[group].add(v);
+                    }
+                });
+            }
+            ptype => match_each_integer_ptype!(ptype, |T| {
+                let slice = prim.as_slice::<T>();
+                each_valid(valid, groups, |row, group| {
+                    moments[group].add(slice[row] as f64);
+                });
+            }),
+        },
+        Cells::Decimal(dec) => {
+            let scale = match dtype {
+                DType::Decimal(decimal, _) => i32::from(decimal.scale()),
+                _ => 0,
+            };
+            match_each_decimal_value_type!(dec.values_type(), |T| {
+                let buf = dec.buffer::<T>();
+                let slice = buf.as_slice();
+                each_valid(valid, groups, |row, group| {
+                    let wide = DecimalValue::from(slice[row])
+                        .cast::<vortex::dtype::i256>()
+                        .map(i256::from)
+                        .unwrap_or(i256::ZERO);
+                    let v = decimal_to_float(wide, scale);
+                    if !v.is_nan() {
+                        moments[group].add(v);
+                    }
+                });
+            });
+        }
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
 impl Aggregate {
-    /// Adds a batch whose rows belong to `groups`. Returns by how many bytes the state grew, not
-    /// counting the fixed part that every group has.
+    /// Adds a batch whose rows belong to `groups` (`None` = single group 0 for all `rows`).
+    /// Returns by how many bytes the state grew, not counting the fixed part that every group has.
     fn update(
         &mut self,
         columns: &[Option<Column>],
         arrays: &[ArrayRef],
         masks: &[Option<Mask>],
-        groups: &[u32],
+        groups: Option<&[u32]>,
+        rows: usize,
         ctx: &mut ExecutionCtx,
     ) -> Result<i64, Atom> {
+        if matches!(self.state, State::SharedSamples(_)) {
+            return Ok(0);
+        }
         let chosen = match self.filter {
             Some(filter) => masks[filter].clone().ok_or_else(atoms::internal)?,
-            None => Mask::new_true(groups.len()),
+            None => Mask::new_true(rows),
         };
         let Some((input, dtype)) = &self.input else {
             if let State::Count(counts) = &mut self.state {
-                each_valid(&chosen, groups, |_, group| counts[group] += 1);
+                match groups {
+                    None => counts[0] += chosen.true_count() as u64,
+                    Some(groups) => each_valid(&chosen, groups, |_, group| counts[group] += 1),
+                }
             }
             return Ok(0);
         };
-        let mut held = 0;
+        let mut held = 0i64;
         if let State::Values(values) = &mut self.state {
             let last = self.operation == atoms::last();
             return pick(values, &arrays[*input], &chosen, groups, last, ctx);
@@ -586,124 +2045,313 @@ impl Aggregate {
         if let State::Count(counts) = &mut self.state {
             let valid = arrays[*input]
                 .validity()
-                .and_then(|validity| validity.execute_mask(groups.len(), ctx))
+                .and_then(|validity| validity.execute_mask(rows, ctx))
                 .map_err(read_error)?;
             let wanted = self.operation == atoms::count();
-            each_valid(&chosen, groups, |row, group| {
-                counts[group] += u64::from(valid.value(row) == wanted);
-            });
+            match groups {
+                None => {
+                    let present = (&valid & &chosen).true_count() as u64;
+                    counts[0] += if wanted {
+                        present
+                    } else {
+                        chosen.true_count() as u64 - present
+                    };
+                }
+                Some(groups) => {
+                    each_valid(&chosen, groups, |row, group| {
+                        counts[group] += u64::from(valid.value(row) == wanted);
+                    });
+                }
+            }
             return Ok(0);
         }
         let column = columns[*input].as_ref().ok_or_else(atoms::internal)?;
         let valid = &(&column.valid & &chosen);
-        let nan = from_float(f64::NAN);
-        let float = dtype.is_float();
-        match (&mut self.state, &column.cells) {
-            (State::Integers(sums, counts), Cells::Fixed(cells)) => {
-                let signed = dtype.is_signed_int();
-                each_valid(valid, groups, |row, group| {
-                    sums[group] += if signed {
-                        i128::from(to_signed(cells[row]))
-                    } else {
-                        i128::from(cells[row])
-                    };
-                    counts[group] += 1;
-                });
-            }
-            (State::Floats(sums, counts), Cells::Fixed(cells)) => {
-                each_valid(valid, groups, |row, group| {
-                    if cells[row] != nan {
-                        sums[group].add(to_float(cells[row]));
-                        counts[group] += 1;
-                    }
-                });
-            }
-            (State::Decimals(sums, counts), Cells::Wide(cells)) => {
+        match &mut self.state {
+            State::Integers(accs) => match groups {
+                None => update_integers_single(&mut accs[0], &column.cells, valid)?,
+                Some(groups) => update_integers_grouped(accs, &column.cells, valid, groups)?,
+            },
+            State::Floats(accs) => match groups {
+                None => update_floats_single(&mut accs[0], &column.cells, valid)?,
+                Some(groups) => update_floats_grouped(accs, &column.cells, valid, groups)?,
+            },
+            State::Decimals(sums, counts) => {
+                let Cells::Decimal(dec) = &column.cells else {
+                    return Err(atoms::internal());
+                };
                 let mut overflow = false;
-                each_valid(valid, groups, |row, group| {
-                    match sums[group].checked_add(to_decimal(cells[row])) {
-                        Some(sum) => sums[group] = sum,
-                        None => overflow = true,
+                match_each_decimal_value_type!(dec.values_type(), |T| {
+                    let buf = dec.buffer::<T>();
+                    let slice = buf.as_slice();
+                    match groups {
+                        None => {
+                            let mut sum = sums[0];
+                            let mut cnt = counts[0];
+                            each_valid_row(valid, rows, |row| {
+                                let wide = DecimalValue::from(slice[row])
+                                    .cast::<vortex::dtype::i256>()
+                                    .map(i256::from)
+                                    .unwrap_or(i256::ZERO);
+                                match sum.checked_add(wide) {
+                                    Some(s) => sum = s,
+                                    None => overflow = true,
+                                }
+                                cnt += 1;
+                            });
+                            sums[0] = sum;
+                            counts[0] = cnt;
+                        }
+                        Some(groups) => {
+                            each_valid(valid, groups, |row, group| {
+                                let wide = DecimalValue::from(slice[row])
+                                    .cast::<vortex::dtype::i256>()
+                                    .map(i256::from)
+                                    .unwrap_or(i256::ZERO);
+                                match sums[group].checked_add(wide) {
+                                    Some(s) => sums[group] = s,
+                                    None => overflow = true,
+                                }
+                                counts[group] += 1;
+                            });
+                        }
                     }
-                    counts[group] += 1;
                 });
                 if overflow {
                     return Err(atoms::overflow());
                 }
             }
-            (State::Fixed(best), Cells::Fixed(cells)) => {
-                each_valid(valid, groups, |row, group| {
-                    let cell = cells[row];
-                    if (!float || cell != nan)
-                        && best[group].is_none_or(|known| better(maximum, cell.cmp(&known)))
-                    {
-                        best[group] = Some(cell);
-                    }
-                });
+            State::Fixed(best) => {
+                update_fixed_extreme(best, &column.cells, valid, groups, rows, maximum)?;
             }
-            (State::Wide(best), Cells::Wide(cells)) => {
-                each_valid(valid, groups, |row, group| {
-                    if best[group].is_none_or(|known| better(maximum, cells[row].cmp(&known))) {
-                        best[group] = Some(cells[row]);
+            State::Wide(best) => match &column.cells {
+                Cells::Decimal(dec) => {
+                    match_each_decimal_value_type!(dec.values_type(), |T| {
+                        let buf = dec.buffer::<T>();
+                        let slice = buf.as_slice();
+                        match groups {
+                            None => {
+                                let mut cur = best[0];
+                                each_valid_row(valid, rows, |row| {
+                                    let wide = DecimalValue::from(slice[row])
+                                        .cast::<vortex::dtype::i256>()
+                                        .map(i256::from)
+                                        .unwrap_or(i256::ZERO);
+                                    let cell = from_decimal(wide);
+                                    if cur.is_none_or(|known| better(maximum, cell.cmp(&known))) {
+                                        cur = Some(cell);
+                                    }
+                                });
+                                best[0] = cur;
+                            }
+                            Some(groups) => {
+                                each_valid(valid, groups, |row, group| {
+                                    let wide = DecimalValue::from(slice[row])
+                                        .cast::<vortex::dtype::i256>()
+                                        .map(i256::from)
+                                        .unwrap_or(i256::ZERO);
+                                    let cell = from_decimal(wide);
+                                    if best[group]
+                                        .is_none_or(|known| better(maximum, cell.cmp(&known)))
+                                    {
+                                        best[group] = Some(cell);
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+                Cells::Uuid(bytes) => {
+                    let raw = bytes.as_slice::<u8>();
+                    match groups {
+                        None => {
+                            let mut cur = best[0];
+                            each_valid_row(valid, rows, |row| {
+                                let mut cell = [0u8; WIDE];
+                                cell[..16].copy_from_slice(&raw[row * 16..row * 16 + 16]);
+                                if cur.is_none_or(|known| better(maximum, cell.cmp(&known))) {
+                                    cur = Some(cell);
+                                }
+                            });
+                            best[0] = cur;
+                        }
+                        Some(groups) => {
+                            each_valid(valid, groups, |row, group| {
+                                let mut cell = [0u8; WIDE];
+                                cell[..16].copy_from_slice(&raw[row * 16..row * 16 + 16]);
+                                if best[group].is_none_or(|known| better(maximum, cell.cmp(&known)))
+                                {
+                                    best[group] = Some(cell);
+                                }
+                            });
+                        }
                     }
-                });
+                }
+                _ => return Err(atoms::internal()),
+            },
+            State::Bytes(best) => {
+                let Cells::Bytes(cells) = &column.cells else {
+                    return Err(atoms::internal());
+                };
+                match groups {
+                    None => {
+                        each_valid_row(valid, rows, |row| {
+                            let cell = cells.get(row);
+                            if best[0]
+                                .cmp_candidate(cell)
+                                .is_none_or(|ord| better(maximum, ord))
+                            {
+                                let next = SsoBytes::from_slice(cell);
+                                held += next.heap_bytes() - best[0].heap_bytes();
+                                best[0] = next;
+                            }
+                        });
+                    }
+                    Some(groups) => {
+                        each_valid(valid, groups, |row, group| {
+                            let cell = cells.get(row);
+                            if best[group]
+                                .cmp_candidate(cell)
+                                .is_none_or(|ord| better(maximum, ord))
+                            {
+                                let next = SsoBytes::from_slice(cell);
+                                held += next.heap_bytes() - best[group].heap_bytes();
+                                best[group] = next;
+                            }
+                        });
+                    }
+                }
             }
-            (State::Bytes(best), Cells::Bytes(cells)) => {
-                each_valid(valid, groups, |row, group| {
-                    let cell = cells.get(row);
-                    if best[group]
-                        .as_deref()
-                        .is_none_or(|known| better(maximum, cell.cmp(known)))
-                    {
-                        held += cell.len() as i64;
-                        held -= best[group].as_ref().map_or(0, |known| known.len() as i64);
-                        best[group] = Some(cell.into());
-                    }
-                });
+            State::DistinctFixed(distinct) => {
+                held += update_distinct_fixed(distinct, &column.cells, valid, groups, rows)?;
             }
-            (State::DistinctFixed(seen, counts), Cells::Fixed(cells)) => {
-                each_valid(valid, groups, |row, group| {
-                    if seen.insert((group as u32, cells[row])) {
-                        counts[group] += 1;
-                        held += DISTINCT_FIXED;
+            State::DistinctBytes(distinct) => match &column.cells {
+                Cells::Bytes(strings) => match groups {
+                    None => {
+                        let mut err = None;
+                        each_valid_row(valid, rows, |row| {
+                            if err.is_none() {
+                                match distinct.insert_single(strings.get(row)) {
+                                    Ok(d) => held += d,
+                                    Err(e) => err = Some(e),
+                                }
+                            }
+                        });
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
                     }
-                });
+                    Some(groups) => {
+                        let mut err = None;
+                        each_valid(valid, groups, |row, group| {
+                            if err.is_none() {
+                                match distinct.insert_grouped(group as u32, strings.get(row)) {
+                                    Ok(d) => held += d,
+                                    Err(e) => err = Some(e),
+                                }
+                            }
+                        });
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                    }
+                },
+                Cells::Uuid(bytes) => {
+                    let raw = bytes.as_slice::<u8>();
+                    match groups {
+                        None => {
+                            let mut err = None;
+                            each_valid_row(valid, rows, |row| {
+                                if err.is_none() {
+                                    match distinct.insert_single(&raw[row * 16..row * 16 + 16]) {
+                                        Ok(d) => held += d,
+                                        Err(e) => err = Some(e),
+                                    }
+                                }
+                            });
+                            if let Some(e) = err {
+                                return Err(e);
+                            }
+                        }
+                        Some(groups) => {
+                            let mut err = None;
+                            each_valid(valid, groups, |row, group| {
+                                if err.is_none() {
+                                    match distinct
+                                        .insert_grouped(group as u32, &raw[row * 16..row * 16 + 16])
+                                    {
+                                        Ok(d) => held += d,
+                                        Err(e) => err = Some(e),
+                                    }
+                                }
+                            });
+                            if let Some(e) = err {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                Cells::Decimal(dec) => {
+                    let mut err = None;
+                    match_each_decimal_value_type!(dec.values_type(), |T| {
+                        let buf = dec.buffer::<T>();
+                        let slice = buf.as_slice();
+                        match groups {
+                            None => {
+                                each_valid_row(valid, rows, |row| {
+                                    if err.is_none() {
+                                        let wide = DecimalValue::from(slice[row])
+                                            .cast::<vortex::dtype::i256>()
+                                            .map(i256::from)
+                                            .unwrap_or(i256::ZERO);
+                                        let bytes = from_decimal(wide);
+                                        match distinct.insert_single(&bytes) {
+                                            Ok(d) => held += d,
+                                            Err(e) => err = Some(e),
+                                        }
+                                    }
+                                });
+                            }
+                            Some(groups) => {
+                                each_valid(valid, groups, |row, group| {
+                                    if err.is_none() {
+                                        let wide = DecimalValue::from(slice[row])
+                                            .cast::<vortex::dtype::i256>()
+                                            .map(i256::from)
+                                            .unwrap_or(i256::ZERO);
+                                        let bytes = from_decimal(wide);
+                                        match distinct.insert_grouped(group as u32, &bytes) {
+                                            Ok(d) => held += d,
+                                            Err(e) => err = Some(e),
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                }
+                _ => return Err(atoms::internal()),
+            },
+            State::Samples(samples) => {
+                held += match groups {
+                    None => update_samples_single(&mut samples[0], &column.cells, valid, dtype)?,
+                    Some(groups) => {
+                        update_samples_grouped(samples, &column.cells, valid, groups, dtype)?
+                    }
+                };
             }
-            (State::DistinctBytes(seen, counts), cells) => {
-                let mut key = Vec::new();
-                each_valid(valid, groups, |row, group| {
-                    key.clear();
-                    key.extend_from_slice(&(group as u32).to_le_bytes());
-                    match cells {
-                        Cells::Fixed(cells) => key.extend_from_slice(&cells[row].to_le_bytes()),
-                        Cells::Wide(cells) => key.extend_from_slice(&cells[row]),
-                        Cells::Bytes(cells) => key.extend_from_slice(cells.get(row)),
-                    }
-                    if !seen.contains(key.as_slice()) {
-                        seen.insert(key.as_slice().into());
-                        counts[group] += 1;
-                        held += key.len() as i64 + DISTINCT_BYTES;
-                    }
-                });
+            State::Moments(moments) => match groups {
+                None => update_moments_single(&mut moments[0], &column.cells, valid, dtype)?,
+                Some(groups) => {
+                    update_moments_grouped(moments, &column.cells, valid, groups, dtype)?;
+                }
+            },
+            State::Count(_) | State::Values(_) | State::SharedSamples(_) => {
+                return Err(atoms::internal());
             }
-            (State::Samples(samples), cells) => {
-                each_valid(valid, groups, |row, group| {
-                    let value = number(cells, row, dtype);
-                    if !value.is_nan() {
-                        samples[group].push(value);
-                        held += 8;
-                    }
-                });
-            }
-            (State::Moments(moments), cells) => {
-                each_valid(valid, groups, |row, group| {
-                    let value = number(cells, row, dtype);
-                    if !value.is_nan() {
-                        moments[group].add(value);
-                    }
-                });
-            }
-            _ => return Err(atoms::internal()),
         }
         Ok(held)
     }
@@ -711,7 +2359,7 @@ impl Aggregate {
     /// Adds the state of a later part, whose groups are numbered by `groups` here. Returns by how
     /// many bytes the state grew, as `update` does.
     fn merge(&mut self, other: Self, groups: &[u32]) -> Result<i64, Atom> {
-        let mut held = 0;
+        let mut held = 0i64;
         let maximum = self.operation == atoms::max();
         let last = self.operation == atoms::last();
         let pairs = groups.iter().map(|group| *group as usize);
@@ -721,16 +2369,15 @@ impl Aggregate {
                     .zip(from)
                     .for_each(|(group, count)| into[group] += count);
             }
-            (State::Integers(sums, counts), State::Integers(more, seen)) => {
-                for ((group, sum), count) in pairs.zip(more).zip(seen) {
-                    sums[group] += sum;
-                    counts[group] += count;
+            (State::Integers(into), State::Integers(from)) => {
+                for (group, acc) in pairs.zip(from) {
+                    into[group].merge(acc);
                 }
             }
-            (State::Floats(sums, counts), State::Floats(more, seen)) => {
-                for ((group, sum), count) in pairs.zip(more).zip(seen) {
-                    sums[group].merge(sum);
-                    counts[group] += count;
+            (State::Floats(into), State::Floats(from)) => {
+                for (group, acc) in pairs.zip(from) {
+                    into[group].total.merge(acc.total);
+                    into[group].count += acc.count;
                 }
             }
             (State::Decimals(sums, counts), State::Decimals(more, seen)) => {
@@ -742,13 +2389,16 @@ impl Aggregate {
             (State::Fixed(best), State::Fixed(more)) => keep_best(best, pairs.zip(more), maximum),
             (State::Wide(best), State::Wide(more)) => keep_best(best, pairs.zip(more), maximum),
             (State::Bytes(best), State::Bytes(more)) => {
-                let size = |best: &[Option<Box<[u8]>>]| {
-                    let sizes = best.iter().flatten().map(|value| value.len() as i64);
-                    sizes.sum::<i64>()
-                };
-                let before = size(best);
-                keep_best(best, pairs.zip(more), maximum);
-                held += size(best) - before;
+                for (group, candidate) in pairs.zip(more) {
+                    if let Some(cand_bytes) = candidate.as_slice()
+                        && best[group]
+                            .cmp_candidate(cand_bytes)
+                            .is_none_or(|ord| better(maximum, ord))
+                    {
+                        held += candidate.heap_bytes() - best[group].heap_bytes();
+                        best[group] = candidate;
+                    }
+                }
             }
             (State::Values(values), State::Values(more)) => {
                 for (group, value) in pairs.zip(more) {
@@ -758,7 +2408,21 @@ impl Aggregate {
                     }
                 }
             }
-            (State::DistinctFixed(seen, counts), State::DistinctFixed(more, _)) => {
+            (
+                State::DistinctFixed(DistinctFixed::Single(seen)),
+                State::DistinctFixed(DistinctFixed::Single(mut more)),
+            ) => {
+                let before = seen.len() as i64;
+                if more.len() > seen.len() {
+                    std::mem::swap(seen, &mut more);
+                }
+                seen.extend(more);
+                held += (seen.len() as i64 - before) * DISTINCT_FIXED;
+            }
+            (
+                State::DistinctFixed(DistinctFixed::Grouped(seen, counts)),
+                State::DistinctFixed(DistinctFixed::Grouped(more, _)),
+            ) => {
                 for (group, cell) in more {
                     let group = groups[group as usize];
                     if seen.insert((group, cell)) {
@@ -767,18 +2431,57 @@ impl Aggregate {
                     }
                 }
             }
-            (State::DistinctBytes(seen, counts), State::DistinctBytes(more, _)) => {
-                for mut key in more {
-                    let (number, _) = key
-                        .split_first_chunk_mut::<4>()
-                        .ok_or_else(atoms::internal)?;
-                    let group = groups[u32::from_le_bytes(*number) as usize];
-                    *number = group.to_le_bytes();
-                    let len = key.len() as i64;
-                    if seen.insert(key) {
-                        counts[group as usize] += 1;
-                        held += len + DISTINCT_BYTES;
+            (
+                State::DistinctBytes(DistinctBytes::Single {
+                    hasher,
+                    table,
+                    arena,
+                    bytes_held,
+                }),
+                State::DistinctBytes(DistinctBytes::Single {
+                    hasher: mut other_hasher,
+                    table: mut other_table,
+                    arena: mut other_arena,
+                    bytes_held: mut other_bytes_held,
+                }),
+            ) => {
+                let before = *bytes_held;
+                if other_table.len() > table.len() {
+                    std::mem::swap(hasher, &mut other_hasher);
+                    std::mem::swap(table, &mut other_table);
+                    std::mem::swap(arena, &mut other_arena);
+                    std::mem::swap(bytes_held, &mut other_bytes_held);
+                }
+                for r in other_table {
+                    let bytes = other_arena.get(r);
+                    let hash = hash_bytes(hasher, bytes);
+                    match table.entry(
+                        hash,
+                        |&existing| arena.get(existing) == bytes,
+                        |&existing| hash_bytes(hasher, arena.get(existing)),
+                    ) {
+                        Entry::Occupied(_) => {}
+                        Entry::Vacant(slot) => {
+                            let stored = arena.push(bytes)?;
+                            slot.insert(stored);
+                            *bytes_held += bytes.len() as i64 + DISTINCT_BYTES;
+                        }
                     }
+                }
+                held += *bytes_held - before;
+            }
+            (
+                State::DistinctBytes(dest @ DistinctBytes::Grouped { .. }),
+                State::DistinctBytes(DistinctBytes::Grouped {
+                    table: other_table,
+                    arena: other_arena,
+                    ..
+                }),
+            ) => {
+                for entry in other_table {
+                    let group = groups[entry.group as usize];
+                    let bytes = other_arena.get(entry.bytes);
+                    held += dest.insert_grouped(group, bytes)?;
                 }
             }
             (State::Samples(samples), State::Samples(more)) => {
@@ -792,6 +2495,7 @@ impl Aggregate {
                     }
                 }
             }
+            (State::SharedSamples(_), State::SharedSamples(_)) => {}
             (State::Moments(moments), State::Moments(more)) => {
                 for (group, more) in pairs.zip(more) {
                     moments[group].merge(more);
@@ -802,131 +2506,292 @@ impl Aggregate {
         Ok(held)
     }
 
-    fn finish(self) -> Result<ArrayRef, Atom> {
+    fn finish(self, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
         let nullable = Nullability::Nullable;
         let mean = self.operation == atoms::mean();
         let deviation = self.operation == atoms::stddev();
         let share = self.share;
-        let float = DType::Primitive(PType::F64, nullable);
-        let average = |sum: f64, count: u64| Scalar::primitive(sum / count as f64, nullable);
         let dtype = self.input.map(|(_, dtype)| dtype);
         let known = || dtype.clone().ok_or_else(atoms::internal);
         match self.state {
-            State::Count(counts)
-            | State::DistinctFixed(_, counts)
-            | State::DistinctBytes(_, counts) => {
+            State::Count(counts) => {
                 Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
             }
-            State::Integers(sums, counts) => {
+            State::DistinctFixed(DistinctFixed::Single(seen)) => Ok(PrimitiveArray::new(
+                Buffer::from(vec![seen.len() as u64]),
+                Validity::NonNullable,
+            )
+            .into_array()),
+            State::DistinctFixed(DistinctFixed::Grouped(_, counts)) => {
+                Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
+            }
+            State::DistinctBytes(DistinctBytes::Single { table, .. }) => Ok(PrimitiveArray::new(
+                Buffer::from(vec![table.len() as u64]),
+                Validity::NonNullable,
+            )
+            .into_array()),
+            State::DistinctBytes(DistinctBytes::Grouped { counts, .. }) => {
+                Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
+            }
+            State::Integers(accs) => {
+                let len = accs.len();
                 let signed = known()?.is_signed_int();
-                let ptype = if signed { PType::I64 } else { PType::U64 };
-                let dtype = if mean {
-                    float
-                } else {
-                    DType::Primitive(ptype, nullable)
-                };
-                build(&dtype, sums.into_iter().zip(counts), |(sum, count)| {
-                    Ok(if count == 0 {
-                        None
-                    } else if mean {
-                        Some(average(sum as f64, count))
-                    } else if signed {
-                        let sum = i64::try_from(sum).map_err(|_| atoms::overflow())?;
-                        Some(Scalar::primitive(sum, nullable))
-                    } else {
-                        let sum = u64::try_from(sum).map_err(|_| atoms::overflow())?;
-                        Some(Scalar::primitive(sum, nullable))
-                    })
-                })
-            }
-            State::Floats(sums, counts) => {
-                build(&float, sums.into_iter().zip(counts), |(sum, count)| {
-                    Ok((count > 0).then(|| {
-                        if mean {
-                            average(sum.value(), count)
+                if mean {
+                    let mut values = Vec::with_capacity(len);
+                    let mut valid = BitBufferMut::with_capacity(len);
+                    for acc in accs {
+                        if acc.count == 0 {
+                            values.push(0.0f64);
+                            valid.append(false);
                         } else {
-                            Scalar::primitive(sum.value(), nullable)
+                            values.push(acc.get() as f64 / acc.count as f64);
+                            valid.append(true);
                         }
-                    }))
-                })
+                    }
+                    Ok(PrimitiveArray::new(
+                        Buffer::from(values),
+                        Validity::from_bit_buffer(valid.freeze(), nullable),
+                    )
+                    .into_array())
+                } else if signed {
+                    let mut values = Vec::with_capacity(len);
+                    let mut valid = BitBufferMut::with_capacity(len);
+                    for acc in accs {
+                        if acc.count == 0 {
+                            values.push(0i64);
+                            valid.append(false);
+                        } else {
+                            let sum = i64::try_from(acc.get()).map_err(|_| atoms::overflow())?;
+                            values.push(sum);
+                            valid.append(true);
+                        }
+                    }
+                    Ok(PrimitiveArray::new(
+                        Buffer::from(values),
+                        Validity::from_bit_buffer(valid.freeze(), nullable),
+                    )
+                    .into_array())
+                } else {
+                    let mut values = Vec::with_capacity(len);
+                    let mut valid = BitBufferMut::with_capacity(len);
+                    for acc in accs {
+                        if acc.count == 0 {
+                            values.push(0u64);
+                            valid.append(false);
+                        } else {
+                            let sum = u64::try_from(acc.get()).map_err(|_| atoms::overflow())?;
+                            values.push(sum);
+                            valid.append(true);
+                        }
+                    }
+                    Ok(PrimitiveArray::new(
+                        Buffer::from(values),
+                        Validity::from_bit_buffer(valid.freeze(), nullable),
+                    )
+                    .into_array())
+                }
             }
-            State::Samples(samples) => build(&float, samples.into_iter(), |mut samples| {
-                Ok(quantile(&mut samples, share).map(|value| Scalar::primitive(value, nullable)))
-            }),
-            State::Moments(moments) => build(&float, moments.into_iter(), |moments| {
-                Ok(moments.variance().map(|value| {
-                    Scalar::primitive(if deviation { value.sqrt() } else { value }, nullable)
-                }))
-            }),
+            State::Floats(accs) => {
+                let len = accs.len();
+                let mut values = Vec::with_capacity(len);
+                let mut valid = BitBufferMut::with_capacity(len);
+                for acc in accs {
+                    if acc.count == 0 {
+                        values.push(0.0f64);
+                        valid.append(false);
+                    } else {
+                        let v = acc.total.value();
+                        values.push(if mean { v / acc.count as f64 } else { v });
+                        valid.append(true);
+                    }
+                }
+                Ok(PrimitiveArray::new(
+                    Buffer::from(values),
+                    Validity::from_bit_buffer(valid.freeze(), nullable),
+                )
+                .into_array())
+            }
+            State::Samples(samples) => {
+                let len = samples.len();
+                let mut values = Vec::with_capacity(len);
+                let mut valid = BitBufferMut::with_capacity(len);
+                for mut group_samples in samples {
+                    match quantile(&mut group_samples, share) {
+                        Some(v) => {
+                            values.push(v);
+                            valid.append(true);
+                        }
+                        None => {
+                            values.push(0.0f64);
+                            valid.append(false);
+                        }
+                    }
+                }
+                Ok(PrimitiveArray::new(
+                    Buffer::from(values),
+                    Validity::from_bit_buffer(valid.freeze(), nullable),
+                )
+                .into_array())
+            }
+            State::SharedSamples(_) => Err(atoms::internal()),
+            State::Moments(moments) => {
+                let len = moments.len();
+                let mut values = Vec::with_capacity(len);
+                let mut valid = BitBufferMut::with_capacity(len);
+                for m in moments {
+                    match m.variance() {
+                        Some(v) => {
+                            values.push(if deviation { v.sqrt() } else { v });
+                            valid.append(true);
+                        }
+                        None => {
+                            values.push(0.0f64);
+                            valid.append(false);
+                        }
+                    }
+                }
+                Ok(PrimitiveArray::new(
+                    Buffer::from(values),
+                    Validity::from_bit_buffer(valid.freeze(), nullable),
+                )
+                .into_array())
+            }
             State::Decimals(sums, counts) => {
                 let DType::Decimal(source, _) = known()? else {
                     return Err(atoms::internal());
                 };
+                let len = sums.len();
+                if mean {
+                    let scale = i32::from(source.scale());
+                    let mut values = Vec::with_capacity(len);
+                    let mut valid = BitBufferMut::with_capacity(len);
+                    for (sum, count) in sums.into_iter().zip(counts) {
+                        if count == 0 {
+                            values.push(0.0f64);
+                            valid.append(false);
+                        } else {
+                            values.push(decimal_to_float(sum, scale) / count as f64);
+                            valid.append(true);
+                        }
+                    }
+                    return Ok(PrimitiveArray::new(
+                        Buffer::from(values),
+                        Validity::from_bit_buffer(valid.freeze(), nullable),
+                    )
+                    .into_array());
+                }
                 let precision = source.precision().saturating_add(10).min(MAX_PRECISION);
                 let target = DecimalDType::try_new(precision, source.scale())
                     .map_err(|_| atoms::internal())?;
-                let target = DType::Decimal(target, nullable);
-                let dtype = if mean { &float } else { &target };
-                build(dtype, sums.into_iter().zip(counts), |(sum, count)| {
-                    if count == 0 {
-                        return Ok(None);
+                let mut valid = BitBufferMut::with_capacity(len);
+                match_each_decimal_value_type!(target.canonical_values_type(), |T| {
+                    let mut values = Vec::with_capacity(len);
+                    for (sum, count) in sums.into_iter().zip(counts) {
+                        if count == 0 {
+                            values.push(T::default());
+                            valid.append(false);
+                        } else {
+                            let cast = DecimalValue::I256(sum.into())
+                                .cast::<T>()
+                                .ok_or_else(atoms::overflow)?;
+                            values.push(cast);
+                            valid.append(true);
+                        }
                     }
-                    if mean {
-                        let sum = decimal_to_float(sum, i32::from(source.scale()));
-                        return Ok(Some(average(sum, count)));
-                    }
-                    Scalar::try_new(
-                        target.clone(),
-                        Some(ScalarValue::Decimal(DecimalValue::I256(sum.into()))),
-                    )
-                    .map(Some)
-                    .map_err(|_| atoms::overflow())
+                    let validity = Validity::from_bit_buffer(valid.freeze(), nullable);
+                    DecimalArray::try_new(Buffer::from(values), target, validity, ctx)
+                        .map(IntoArray::into_array)
+                        .map_err(|_| atoms::overflow())
                 })
             }
             State::Fixed(best) => {
                 let dtype = known()?.as_nullable();
-                let storage = match &dtype {
-                    DType::Extension(ext) => ext.storage_dtype().clone(),
-                    other => other.clone(),
-                };
-                build(&dtype, best.into_iter(), |cell| {
-                    cell.map(|cell| extreme(&dtype, &storage, cell)).transpose()
-                })
+                build_fixed_column(&best, &dtype)
             }
             State::Wide(best) => {
                 let dtype = known()?.as_nullable();
-                build(&dtype, best.into_iter(), |cell| {
-                    cell.map(|cell| {
-                        let value = if dtype.is_decimal() {
-                            ScalarValue::Decimal(DecimalValue::I256(to_decimal(cell).into()))
-                        } else {
-                            ScalarValue::Tuple(
-                                cell[..16]
-                                    .iter()
-                                    .map(|byte| Some(ScalarValue::Primitive(PValue::U8(*byte))))
-                                    .collect(),
+                let len = best.len();
+                if let DType::Decimal(decimal_dtype, _) = dtype {
+                    let mut valid = BitBufferMut::with_capacity(len);
+                    return match_each_decimal_value_type!(
+                        decimal_dtype.canonical_values_type(),
+                        |T| {
+                            let mut values = Vec::with_capacity(len);
+                            for cell in best {
+                                match cell {
+                                    None => {
+                                        values.push(T::default());
+                                        valid.append(false);
+                                    }
+                                    Some(cell) => {
+                                        let cast = DecimalValue::I256(to_decimal(cell).into())
+                                            .cast::<T>()
+                                            .ok_or_else(atoms::internal)?;
+                                        values.push(cast);
+                                        valid.append(true);
+                                    }
+                                }
+                            }
+                            let validity = Validity::from_bit_buffer(valid.freeze(), nullable);
+                            DecimalArray::try_new(
+                                Buffer::from(values),
+                                decimal_dtype,
+                                validity,
+                                ctx,
                             )
-                        };
-                        Scalar::try_new(dtype.clone(), Some(value)).map_err(|_| atoms::internal())
-                    })
-                    .transpose()
-                })
+                            .map(IntoArray::into_array)
+                            .map_err(|_| atoms::internal())
+                        }
+                    );
+                }
+                // UUID extension (FixedSizeList<u8, 16>)
+                let DType::Extension(ext) = dtype else {
+                    return Err(atoms::internal());
+                };
+                let mut raw = Vec::with_capacity(len * 16);
+                let mut valid = BitBufferMut::with_capacity(len);
+                for cell in best {
+                    match cell {
+                        None => {
+                            raw.extend_from_slice(&[0u8; 16]);
+                            valid.append(false);
+                        }
+                        Some(cell) => {
+                            raw.extend_from_slice(&cell[..16]);
+                            valid.append(true);
+                        }
+                    }
+                }
+                let elem_validity = match ext.storage_dtype() {
+                    DType::FixedSizeList(elem, _, _) => Validity::from(elem.nullability()),
+                    _ => Validity::NonNullable,
+                };
+                let elements = PrimitiveArray::new(Buffer::from(raw), elem_validity).into_array();
+                let validity = Validity::from_bit_buffer(valid.freeze(), nullable);
+                let fsl = FixedSizeListArray::try_new(elements, 16, validity, len)
+                    .map_err(|_| atoms::internal())?
+                    .into_array();
+                ExtensionArray::try_new(ext, fsl)
+                    .map(IntoArray::into_array)
+                    .map_err(|_| atoms::internal())
             }
             State::Bytes(best) => {
                 let dtype = known()?.as_nullable();
                 let text = matches!(dtype, DType::Utf8(_));
-                build(&dtype, best.into_iter(), |cell| {
-                    cell.map(|cell| {
-                        if text {
-                            std::str::from_utf8(&cell)
-                                .map(|text| Scalar::utf8(text, nullable))
-                                .map_err(|_| atoms::invalid_format())
-                        } else {
-                            Ok(Scalar::binary(ByteBuffer::copy_from(&cell), nullable))
+                let mut builder =
+                    VarBinViewBuilder::with_capacity_in(dtype, best.len(), ctx.allocator().clone());
+                for item in best {
+                    match item.as_slice() {
+                        None => builder.append_null(),
+                        Some(bytes) => {
+                            if text {
+                                std::str::from_utf8(bytes).map_err(|_| atoms::invalid_format())?;
+                            }
+                            builder.append_value(bytes);
                         }
-                    })
-                    .transpose()
-                })
+                    }
+                }
+                Ok(builder.finish())
             }
             State::Values(values) => {
                 let dtype = known()?.as_nullable();
@@ -940,6 +2805,153 @@ impl Aggregate {
                 })
             }
         }
+    }
+}
+
+/// Builds a `BoolArray`, `PrimitiveArray`, or primitive-backed `ExtensionArray` directly from
+/// encoded `Option<u64>` cells without `Scalar` round-trips.
+fn build_fixed_column(cells: &[Option<u64>], dtype: &DType) -> Result<ArrayRef, Atom> {
+    let len = cells.len();
+    let nullability = dtype.nullability();
+    let (storage_dtype, ext) = match dtype {
+        DType::Extension(ext) => (ext.storage_dtype(), Some(ext.clone())),
+        other => (other, None),
+    };
+    let build_validity = |cells: &[Option<u64>]| -> Validity {
+        if nullability == Nullability::NonNullable {
+            return Validity::NonNullable;
+        }
+        let mut bits = BitBufferMut::with_capacity(cells.len());
+        for cell in cells {
+            bits.append(cell.is_some());
+        }
+        Validity::from_bit_buffer(bits.freeze(), nullability)
+    };
+    let storage: ArrayRef = match storage_dtype {
+        DType::Bool(_) => {
+            let mut bits = BitBufferMut::with_capacity(len);
+            for cell in cells {
+                bits.append(cell.is_some_and(|v| v != 0));
+            }
+            BoolArray::new(bits.freeze(), build_validity(cells)).into_array()
+        }
+        DType::Primitive(ptype, _) => {
+            let validity = build_validity(cells);
+            match ptype {
+                PType::U8 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.unwrap_or(0) as u8)
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::U16 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.unwrap_or(0) as u16)
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::U32 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.unwrap_or(0) as u32)
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::U64 => PrimitiveArray::new(
+                    Buffer::from(cells.iter().map(|c| c.unwrap_or(0)).collect::<Vec<_>>()),
+                    validity,
+                )
+                .into_array(),
+                PType::I8 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0, |v| to_signed(v) as i8))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::I16 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0, |v| to_signed(v) as i16))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::I32 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0, |v| to_signed(v) as i32))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::I64 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0, to_signed))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::F16 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(f16::ZERO, |v| f16::from_f64(to_float(v))))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::F32 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0.0f32, |v| to_float(v) as f32))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+                PType::F64 => PrimitiveArray::new(
+                    Buffer::from(
+                        cells
+                            .iter()
+                            .map(|c| c.map_or(0.0f64, to_float))
+                            .collect::<Vec<_>>(),
+                    ),
+                    validity,
+                )
+                .into_array(),
+            }
+        }
+        _ => return Err(atoms::internal()),
+    };
+    match ext {
+        Some(ext) => ExtensionArray::try_new(ext, storage)
+            .map(IntoArray::into_array)
+            .map_err(|_| atoms::internal()),
+        None => Ok(storage),
     }
 }
 
@@ -970,7 +2982,7 @@ fn pick(
     values: &mut [Option<Scalar>],
     array: &ArrayRef,
     chosen: &Mask,
-    groups: &[u32],
+    groups: Option<&[u32]>,
     last: bool,
     ctx: &mut ExecutionCtx,
 ) -> Result<i64, Atom> {
@@ -978,8 +2990,22 @@ fn pick(
         .validity()
         .and_then(|validity| validity.execute_mask(array.len(), ctx))
         .map_err(read_error)?;
+    let mask = &valid & chosen;
+    let Some(groups) = groups else {
+        if !last && values[0].is_some() {
+            return Ok(0);
+        }
+        let row = if last { mask.last() } else { mask.first() };
+        let Some(row) = row else {
+            return Ok(0);
+        };
+        let value = Some(array.execute_scalar(row, ctx).map_err(read_error)?);
+        let held = scalar_bytes(&value) - scalar_bytes(&values[0]);
+        values[0] = value;
+        return Ok(held);
+    };
     let mut rows: HashMap<u32, usize> = HashMap::new();
-    each_valid(&(&valid & chosen), groups, |row, group| {
+    each_valid(&mask, groups, |row, group| {
         if last {
             rows.insert(group as u32, row);
         } else if values[group].is_none() {
@@ -995,28 +3021,6 @@ fn pick(
         values[group as usize] = value;
     }
     Ok(held)
-}
-
-/// Rebuilds the number or time behind a cell.
-fn extreme(dtype: &DType, storage: &DType, cell: u64) -> Result<Scalar, Atom> {
-    let value = match storage {
-        DType::Bool(_) => ScalarValue::Bool(cell != 0),
-        DType::Primitive(ptype, _) => ScalarValue::Primitive(match ptype {
-            PType::U8 => PValue::U8(cell as u8),
-            PType::U16 => PValue::U16(cell as u16),
-            PType::U32 => PValue::U32(cell as u32),
-            PType::U64 => PValue::U64(cell),
-            PType::I8 => PValue::I8(to_signed(cell) as i8),
-            PType::I16 => PValue::I16(to_signed(cell) as i16),
-            PType::I32 => PValue::I32(to_signed(cell) as i32),
-            PType::I64 => PValue::I64(to_signed(cell)),
-            PType::F16 => PValue::F16(f16::from_f64(to_float(cell))),
-            PType::F32 => PValue::F32(to_float(cell) as f32),
-            PType::F64 => PValue::F64(to_float(cell)),
-        }),
-        _ => return Err(atoms::internal()),
-    };
-    Scalar::try_new(dtype.clone(), Some(value)).map_err(|_| atoms::internal())
 }
 
 fn build<T>(
@@ -1040,12 +3044,211 @@ fn build<T>(
     Ok(builder.finish())
 }
 
+/// Helper to assign group IDs for a fixed-width key column (`Cells::Bool` or `Cells::Primitive`)
+/// with `valid.all_true()` split outside the loop and dense-array / hash-map fast paths.
+#[allow(clippy::unnecessary_cast)]
+fn assign_fixed_column(
+    index: &mut FixedIndex,
+    column: &Column,
+    rows: usize,
+    numbers: &mut Vec<u32>,
+    held: &mut u64,
+) -> Result<(), Atom> {
+    macro_rules! assign_slice {
+        ($len:expr, $get:expr) => {{
+            let all = column.valid.all_true();
+            if matches!(index.lookup, FixedLookup::Empty) && index.dense_eligible {
+                let mut min_k = u64::MAX;
+                let mut max_k = 0u64;
+                let mut any = false;
+                if all {
+                    for r in 0..$len {
+                        let k = $get(r);
+                        if k < min_k {
+                            min_k = k;
+                        }
+                        if k > max_k {
+                            max_k = k;
+                        }
+                        any = true;
+                    }
+                } else {
+                    for r in 0..$len {
+                        if column.valid.value(r) {
+                            let k = $get(r);
+                            if k < min_k {
+                                min_k = k;
+                            }
+                            if k > max_k {
+                                max_k = k;
+                            }
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    index.init_dense_or_hash(min_k, max_k, $len);
+                }
+            }
+            let mut row = 0usize;
+            let mut out_of_range = false;
+            // Dense direct-index fast path (0 hashing!)
+            if let FixedLookup::Dense { base, slots } = &mut index.lookup {
+                let b = *base;
+                let cap = slots.len() as u64;
+                if all {
+                    while row < $len {
+                        let k = $get(row);
+                        let idx = k.wrapping_sub(b);
+                        if idx < cap {
+                            let slot = &mut slots[idx as usize];
+                            if *slot != 0 {
+                                numbers.push(*slot - 1);
+                            } else {
+                                let g = index.order.len() as u32;
+                                index.order.push(Some(k));
+                                *held += GROUP_FIXED as u64;
+                                *slot = g + 1;
+                                numbers.push(g);
+                            }
+                            row += 1;
+                        } else {
+                            out_of_range = true;
+                            break;
+                        }
+                    }
+                } else {
+                    while row < $len {
+                        if column.valid.value(row) {
+                            let k = $get(row);
+                            let idx = k.wrapping_sub(b);
+                            if idx < cap {
+                                let slot = &mut slots[idx as usize];
+                                if *slot != 0 {
+                                    numbers.push(*slot - 1);
+                                } else {
+                                    let g = index.order.len() as u32;
+                                    index.order.push(Some(k));
+                                    *held += GROUP_FIXED as u64;
+                                    *slot = g + 1;
+                                    numbers.push(g);
+                                }
+                                row += 1;
+                            } else {
+                                out_of_range = true;
+                                break;
+                            }
+                        } else {
+                            let g = *index.null.get_or_insert_with(|| {
+                                let g = index.order.len() as u32;
+                                index.order.push(None);
+                                g
+                            });
+                            numbers.push(g);
+                            row += 1;
+                        }
+                    }
+                }
+            }
+            if out_of_range {
+                let g = index.get_or_insert($get(row), held);
+                numbers.push(g);
+                row += 1;
+            }
+            // Remaining rows (either Hash path, or after a dense expansion/spill)
+            if row < $len {
+                if let FixedLookup::Hash(groups) = &mut index.lookup {
+                    if all {
+                        for r in row..$len {
+                            let k = $get(r);
+                            let g = *groups.entry(k).or_insert_with(|| {
+                                let g = index.order.len() as u32;
+                                index.order.push(Some(k));
+                                *held += GROUP_FIXED as u64;
+                                g
+                            });
+                            numbers.push(g);
+                        }
+                    } else {
+                        for r in row..$len {
+                            let g = if column.valid.value(r) {
+                                let k = $get(r);
+                                *groups.entry(k).or_insert_with(|| {
+                                    let g = index.order.len() as u32;
+                                    index.order.push(Some(k));
+                                    *held += GROUP_FIXED as u64;
+                                    g
+                                })
+                            } else {
+                                *index.null.get_or_insert_with(|| {
+                                    let g = index.order.len() as u32;
+                                    index.order.push(None);
+                                    g
+                                })
+                            };
+                            numbers.push(g);
+                        }
+                    }
+                } else {
+                    // Expanded dense (still Dense) or Empty (all-null batch)
+                    if all {
+                        for r in row..$len {
+                            numbers.push(index.get_or_insert($get(r), held));
+                        }
+                    } else {
+                        for r in row..$len {
+                            let g = if column.valid.value(r) {
+                                index.get_or_insert($get(r), held)
+                            } else {
+                                index.get_or_insert_null()
+                            };
+                            numbers.push(g);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    match &column.cells {
+        Cells::Bool(bits) => assign_slice!(rows, |r| u64::from(bits.value(r))),
+        Cells::Primitive(prim) => match prim.ptype() {
+            PType::F64 => {
+                let slice = prim.as_slice::<f64>();
+                assign_slice!(rows, |r| from_float(slice[r]));
+            }
+            PType::F32 => {
+                let slice = prim.as_slice::<f32>();
+                assign_slice!(rows, |r| from_float(f64::from(slice[r])));
+            }
+            PType::F16 => {
+                let slice: &[f16] = prim.as_slice::<f16>();
+                assign_slice!(rows, |r: usize| from_float(slice[r].to_f64()));
+            }
+            ptype if ptype.is_unsigned_int() => {
+                match_each_unsigned_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    assign_slice!(rows, |r| slice[r] as u64);
+                });
+            }
+            ptype => {
+                match_each_signed_integer_ptype!(ptype, |T| {
+                    let slice = prim.as_slice::<T>();
+                    assign_slice!(rows, |r| from_signed(slice[r] as i64));
+                });
+            }
+        },
+        _ => return Err(atoms::internal()),
+    }
+    Ok(())
+}
+
 /// The groups of one part of the data, in the order in which their keys first appear.
 struct Groups {
     index: Index,
     len: usize,
     keys: usize,
-    /// The key columns of new groups, one entry per batch that had some.
+    /// The key columns of new groups for `MultiBytes` keys only (`Fixed` and `SingleBytes` store
+    /// their keys directly in `index`).
     key_rows: Vec<Vec<ArrayRef>>,
     key_dtypes: Vec<DType>,
     aggregates: Vec<Aggregate>,
@@ -1081,6 +3284,8 @@ impl Groups {
                 return Err(Refusal::Key(atoms::unsupported_type(), index));
             }
         }
+        let single = keys == 0;
+        let mut sample_owners: HashMap<(usize, Option<usize>), usize> = HashMap::new();
         let aggregates = aggregates
             .into_iter()
             .enumerate()
@@ -1097,8 +3302,22 @@ impl Groups {
                 {
                     return Err(Refusal::Aggregate(atoms::type_mismatch(), index));
                 }
-                let state = State::new(operation, input.as_ref().map(|(_, dtype)| dtype))
-                    .map_err(|code| Refusal::Aggregate(code, index))?;
+                let state = if operation == atoms::quantile()
+                    && let Some((input_col, input_dtype)) = &input
+                    && matches!(
+                        input_dtype,
+                        DType::Primitive(..) | DType::Decimal(..) | DType::Bool(_)
+                    ) {
+                    if let Some(&owner) = sample_owners.get(&(*input_col, filter)) {
+                        State::SharedSamples(owner)
+                    } else {
+                        sample_owners.insert((*input_col, filter), index);
+                        State::Samples(Vec::new())
+                    }
+                } else {
+                    State::new(operation, input.as_ref().map(|(_, dtype)| dtype), single)
+                        .map_err(|code| Refusal::Aggregate(code, index))?
+                };
                 Ok(Aggregate {
                     operation,
                     input,
@@ -1110,21 +3329,18 @@ impl Groups {
             .collect::<Result<Vec<_>, Refusal>>()?;
         let index = match key_dtypes.as_slice() {
             [] => Index::Single,
-            [DType::Bool(_) | DType::Primitive(..)] => Index::Fixed {
-                groups: HashMap::new(),
-                null: None,
-            },
+            [DType::Bool(_)] => Index::Fixed(FixedIndex::new(true)),
+            [DType::Primitive(ptype, _)] => Index::Fixed(FixedIndex::new(ptype.is_int())),
             [DType::Extension(ext)] if matches!(ext.storage_dtype(), DType::Primitive(..)) => {
-                Index::Fixed {
-                    groups: HashMap::new(),
-                    null: None,
-                }
+                let dense = matches!(ext.storage_dtype(), DType::Primitive(p, _) if p.is_int());
+                Index::Fixed(FixedIndex::new(dense))
             }
-            _ => Index::Bytes(HashMap::new()),
+            [DType::Utf8(_) | DType::Binary(_)] => Index::SingleBytes(SingleBytesIndex::new()),
+            _ => Index::MultiBytes(MultiBytesIndex::new()),
         };
         let mut groups = Self {
             // Without keys there is one group, even for no rows.
-            len: usize::from(keys == 0),
+            len: usize::from(single),
             index,
             keys,
             key_rows: Vec::new(),
@@ -1137,52 +3353,78 @@ impl Groups {
         Ok(groups)
     }
 
+    /// Whether ungrouped batch reductions have O(1) order-insensitive state and can run in parallel.
+    fn can_parallel_reduce(&self) -> bool {
+        self.keys == 0
+            && self.aggregates.iter().all(|a| {
+                matches!(
+                    a.state,
+                    State::Count(_)
+                        | State::Integers(_)
+                        | State::Floats(_)
+                        | State::Decimals(..)
+                        | State::Fixed(_)
+                        | State::Wide(_)
+                        | State::Moments(_)
+                )
+            })
+    }
+
     fn resize(&mut self) {
         for aggregate in &mut self.aggregates {
             aggregate.state.resize(self.len);
         }
     }
 
-    /// Numbers the groups of a batch, adding the new ones.
+    /// Numbers the groups of a batch, adding the new ones. Returns `None` for `Index::Single`.
     fn assign(
         &mut self,
         keys: &[ArrayRef],
         rows: usize,
         ctx: &mut ExecutionCtx,
-    ) -> Result<Vec<u32>, Atom> {
+    ) -> Result<Option<Vec<u32>>, Atom> {
+        if matches!(self.index, Index::Single) {
+            return Ok(None);
+        }
         let known = self.len;
-        let mut firsts = Vec::new();
-        let mut len = self.len;
-        let mut held = 0;
-        let mut add = |row: usize, bytes: usize| {
-            firsts.push(row as u64);
-            held += bytes as u64;
-            len += 1;
-            (len - 1) as u32
-        };
+        let mut firsts: Vec<u64> = Vec::new();
+        let mut held = 0u64;
         let mut numbers = Vec::with_capacity(rows);
-        match &mut self.index {
-            Index::Single => numbers.resize(rows, 0),
-            Index::Fixed { groups, null } => {
+        let new_len = match &mut self.index {
+            Index::Single => unreachable!(),
+            Index::Fixed(index) => {
                 let column = Column::read(keys[0].clone(), ctx)?;
-                let Cells::Fixed(cells) = &column.cells else {
+                assign_fixed_column(index, &column, rows, &mut numbers, &mut held)?;
+                index.order.len()
+            }
+            Index::SingleBytes(index) => {
+                let column = Column::read(keys[0].clone(), ctx)?;
+                let Cells::Bytes(strings) = &column.cells else {
                     return Err(atoms::internal());
                 };
-                let all = column.valid.all_true();
-                for (row, cell) in cells.iter().enumerate() {
-                    numbers.push(if all || column.valid.value(row) {
-                        *groups.entry(*cell).or_insert_with(|| add(row, GROUP_FIXED))
-                    } else {
-                        *null.get_or_insert_with(|| add(row, 0))
-                    });
+                if column.valid.all_true() {
+                    for row in 0..rows {
+                        numbers.push(index.get_or_insert(strings.get(row), &mut held)?);
+                    }
+                } else {
+                    for row in 0..rows {
+                        let g = if column.valid.value(row) {
+                            index.get_or_insert(strings.get(row), &mut held)?
+                        } else {
+                            index.get_or_insert_null()
+                        };
+                        numbers.push(g);
+                    }
                 }
+                index.order.len()
             }
-            Index::Bytes(groups) => {
+            Index::MultiBytes(index) => {
                 let columns = keys
                     .iter()
                     .map(|key| Column::read(key.clone(), ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut key = Vec::new();
+                let mut len = self.len;
                 for row in 0..rows {
                     key.clear();
                     for column in &columns {
@@ -1192,8 +3434,15 @@ impl Groups {
                         }
                         key.push(1);
                         match &column.cells {
-                            Cells::Fixed(cells) => key.extend_from_slice(&cells[row].to_le_bytes()),
-                            Cells::Wide(cells) => key.extend_from_slice(&cells[row]),
+                            Cells::Bool(_) | Cells::Primitive(_) => {
+                                key.extend_from_slice(&column.cells.fixed_at(row).to_le_bytes());
+                            }
+                            Cells::Decimal(_) => {
+                                key.extend_from_slice(&column.cells.wide_at(row));
+                            }
+                            Cells::Uuid(_) => {
+                                key.extend_from_slice(column.cells.uuid_at(row));
+                            }
                             Cells::Bytes(cells) => {
                                 let bytes = cells.get(row);
                                 key.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -1201,33 +3450,52 @@ impl Groups {
                             }
                         }
                     }
-                    numbers.push(match groups.get(key.as_slice()) {
-                        Some(group) => *group,
-                        None => {
+                    let hash = hash_bytes(&index.hasher, &key);
+                    let arena = &index.arena;
+                    let hasher = &index.hasher;
+                    let group = match index.table.entry(
+                        hash,
+                        |&(r, _)| arena.get(r) == key.as_slice(),
+                        |&(r, _)| hash_bytes(hasher, arena.get(r)),
+                    ) {
+                        Entry::Occupied(entry) => entry.get().1,
+                        Entry::Vacant(slot) => {
+                            let r = index.arena.push(&key)?;
+                            let group = len as u32;
+                            len += 1;
+                            firsts.push(row as u64);
                             // The key is held twice: here and in the result.
-                            let group = add(row, GROUP_BYTES + 2 * key.len());
-                            groups.insert(key.as_slice().into(), group);
+                            held += (GROUP_BYTES + 2 * key.len()) as u64;
+                            slot.insert((r, group));
                             group
                         }
-                    });
+                    };
+                    numbers.push(group);
                 }
+                len
             }
-        }
-        if len > known {
+        };
+        if new_len > known {
             let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
-            self.held += held + (states * (len - known)) as u64;
-            self.len = len;
+            self.held += held + (states * (new_len - known)) as u64;
+            self.len = new_len;
             self.check()?;
             self.resize();
-            let rows = row_indices(firsts);
-            let keys = keys
-                .iter()
-                .map(|key| compact(key.take(rows.clone())?, ctx))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(read_error)?;
-            self.key_rows.push(keys);
+            if !firsts.is_empty() {
+                let rows_idx = if rows <= u32::MAX as usize {
+                    row_indices_u32(firsts.into_iter().map(|r| r as u32).collect())
+                } else {
+                    row_indices(firsts)
+                };
+                let keys = keys
+                    .iter()
+                    .map(|key| compact(key.take(rows_idx.clone())?, ctx))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(read_error)?;
+                self.key_rows.push(keys);
+            }
         }
-        Ok(numbers)
+        Ok(Some(numbers))
     }
 
     fn check(&self) -> Result<(), Atom> {
@@ -1249,7 +3517,10 @@ impl Groups {
         let mut columns: Vec<Option<Column>> = arrays.iter().map(|_| None).collect();
         for aggregate in &self.aggregates {
             if let Some((input, _)) = aggregate.input
-                && !matches!(aggregate.state, State::Count(_) | State::Values(_))
+                && !matches!(
+                    aggregate.state,
+                    State::Count(_) | State::Values(_) | State::SharedSamples(_)
+                )
                 && columns[input].is_none()
             {
                 columns[input] = Some(Column::read(arrays[input].clone(), ctx)?);
@@ -1263,8 +3534,9 @@ impl Groups {
                 masks[filter] = Some(mask.map_err(read_error)?);
             }
         }
+        let group_slice = numbers.as_deref();
         for aggregate in &mut self.aggregates {
-            let held = aggregate.update(&columns, &arrays, &masks, &numbers, ctx)?;
+            let held = aggregate.update(&columns, &arrays, &masks, group_slice, rows, ctx)?;
             self.held = self.held.saturating_add_signed(held);
         }
         self.check()
@@ -1278,13 +3550,57 @@ impl Groups {
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
         let mut numbers = Vec::with_capacity(other.len);
-        if self.keys == 0 {
-            numbers.push(0);
-        }
-        // Each batch of keys and each aggregate goes away once it is added.
-        for keys in std::mem::take(&mut other.key_rows) {
-            watch.check()?;
-            numbers.extend(self.assign(&keys, keys[0].len(), ctx)?);
+        match (&mut self.index, &other.index) {
+            (Index::Single, Index::Single) => {
+                numbers.push(0);
+            }
+            (Index::Fixed(into), Index::Fixed(from)) => {
+                let known = self.len;
+                let mut held = 0u64;
+                for &key in &from.order {
+                    let g = match key {
+                        Some(cell) => into.get_or_insert(cell, &mut held),
+                        None => into.get_or_insert_null(),
+                    };
+                    numbers.push(g);
+                }
+                let new_len = into.order.len();
+                if new_len > known {
+                    let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
+                    self.held += held + (states * (new_len - known)) as u64;
+                    self.len = new_len;
+                    self.check()?;
+                    self.resize();
+                }
+            }
+            (Index::SingleBytes(into), Index::SingleBytes(from)) => {
+                let known = self.len;
+                let mut held = 0u64;
+                for &key in &from.order {
+                    let g = match key {
+                        Some(r) => into.get_or_insert(from.arena.get(r), &mut held)?,
+                        None => into.get_or_insert_null(),
+                    };
+                    numbers.push(g);
+                }
+                let new_len = into.order.len();
+                if new_len > known {
+                    let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
+                    self.held += held + (states * (new_len - known)) as u64;
+                    self.len = new_len;
+                    self.check()?;
+                    self.resize();
+                }
+            }
+            _ => {
+                // MultiBytes: each batch of keys goes away once it is added.
+                for keys in std::mem::take(&mut other.key_rows) {
+                    watch.check()?;
+                    if let Some(mapped) = self.assign(&keys, keys[0].len(), ctx)? {
+                        numbers.extend(mapped);
+                    }
+                }
+            }
         }
         for (aggregate, more) in self.aggregates.iter_mut().zip(other.aggregates) {
             watch.check()?;
@@ -1302,15 +3618,105 @@ impl Groups {
     ) -> Result<ArrayRef, Atom> {
         let len = self.len;
         let mut columns = Vec::with_capacity(names.len());
-        for (key, dtype) in self.key_dtypes.into_iter().enumerate() {
-            watch.check()?;
-            let parts: Vec<_> = self.key_rows.iter().map(|keys| keys[key].clone()).collect();
-            let column = ChunkedArray::try_new(parts, dtype).map_err(read_error)?;
-            columns.push(compact(column.into_array(), ctx).map_err(read_error)?);
+        match self.index {
+            Index::Single => {}
+            Index::Fixed(index) => {
+                watch.check()?;
+                columns.push(build_fixed_column(&index.order, &self.key_dtypes[0])?);
+            }
+            Index::SingleBytes(index) => {
+                watch.check()?;
+                let dtype = self.key_dtypes[0].clone();
+                let mut builder =
+                    VarBinViewBuilder::with_capacity_in(dtype, len, ctx.allocator().clone());
+                for key in index.order {
+                    match key {
+                        None => builder.append_null(),
+                        Some(r) => builder.append_value(index.arena.get(r)),
+                    }
+                }
+                columns.push(builder.finish());
+            }
+            Index::MultiBytes(_) => {
+                for (key, dtype) in self.key_dtypes.into_iter().enumerate() {
+                    watch.check()?;
+                    let parts: Vec<_> =
+                        self.key_rows.iter().map(|keys| keys[key].clone()).collect();
+                    let column = ChunkedArray::try_new(parts, dtype).map_err(read_error)?;
+                    columns.push(compact(column.into_array(), ctx).map_err(read_error)?);
+                }
+            }
         }
-        for aggregate in self.aggregates {
+
+        // Group shared quantile aggregates so each sample vector is partitioned once with
+        // sorted shares on shrinking sub-slices.
+        let num_aggs = self.aggregates.len();
+        let mut shared_map: Vec<Vec<(usize, f64)>> = vec![Vec::new(); num_aggs];
+        for (idx, agg) in self.aggregates.iter().enumerate() {
+            if let State::SharedSamples(owner) = agg.state {
+                shared_map[owner].push((idx, agg.share));
+            }
+        }
+        let mut finished: Vec<Option<ArrayRef>> = vec![None; num_aggs];
+        for (idx, aggregate) in self.aggregates.into_iter().enumerate() {
             watch.check()?;
-            columns.push(aggregate.finish()?);
+            if matches!(aggregate.state, State::SharedSamples(_)) {
+                continue;
+            }
+            let dependents = std::mem::take(&mut shared_map[idx]);
+            if !dependents.is_empty()
+                && let State::Samples(sample_groups) = aggregate.state
+            {
+                let mut targets: Vec<(usize, f64)> = Vec::with_capacity(1 + dependents.len());
+                targets.push((idx, aggregate.share));
+                targets.extend(dependents);
+                let k = targets.len();
+                let mut sorted_shares: Vec<(usize, f64)> = targets
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &(_, share))| (slot, share))
+                    .collect();
+                sorted_shares.sort_by(|a, b| cmp_f64(&a.1, &b.1));
+
+                let mut vals: Vec<Vec<f64>> = (0..k)
+                    .map(|_| Vec::with_capacity(sample_groups.len()))
+                    .collect();
+                let mut valids: Vec<BitBufferMut> = (0..k)
+                    .map(|_| BitBufferMut::with_capacity(sample_groups.len()))
+                    .collect();
+                let mut row_out = vec![None; k];
+                for mut group_samples in sample_groups {
+                    quantiles_multi(&mut group_samples, &sorted_shares, &mut row_out);
+                    for slot in 0..k {
+                        match row_out[slot] {
+                            Some(v) => {
+                                vals[slot].push(v);
+                                valids[slot].append(true);
+                            }
+                            None => {
+                                vals[slot].push(0.0f64);
+                                valids[slot].append(false);
+                            }
+                        }
+                    }
+                }
+                for (slot, (agg_idx, _)) in targets.into_iter().enumerate() {
+                    let values = std::mem::take(&mut vals[slot]);
+                    let valid = std::mem::replace(&mut valids[slot], BitBufferMut::empty());
+                    finished[agg_idx] = Some(
+                        PrimitiveArray::new(
+                            Buffer::from(values),
+                            Validity::from_bit_buffer(valid.freeze(), Nullability::Nullable),
+                        )
+                        .into_array(),
+                    );
+                }
+                continue;
+            }
+            finished[idx] = Some(aggregate.finish(ctx)?);
+        }
+        for col in finished {
+            columns.push(col.ok_or_else(atoms::internal)?);
         }
         let names = FieldNames::from_iter(names.iter().map(String::as_str));
         StructArray::try_new(names, columns, len, Validity::NonNullable)
@@ -1376,13 +3782,54 @@ fn scan_group(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Refusal> {
     let lease = plan.lease()?;
-    let mut groups = Groups::new(plan.dtype(), keys, aggregates, limits)?;
+    let mut groups = Groups::new(plan.dtype(), keys, aggregates.clone(), limits)?;
+    let parallel = groups.can_parallel_reduce();
     request::submit_watched(env, owner, timeout, |watch| async move {
-        let mut ctx = lease.session().create_execution_ctx();
-        let mut stream = plan.stream(&lease, false, None)?;
-        while let Some(batch) = stream.next().await {
-            watch.begin(Fault::SlowBatch)?;
-            groups.update(batch.map_err(read_error)?, &mut ctx)?;
+        let watch = Arc::new(watch);
+        let workers = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .max(1);
+        if parallel && workers > 1 {
+            let dtype = plan.dtype().clone();
+            let stream = plan.stream(&lease, false, Some(workers))?;
+            let session = lease.session().clone();
+            let specs = Arc::new(aggregates);
+            let watch_map = watch.clone();
+            let mut partials = stream
+                .map(move |batch| {
+                    let session = session.clone();
+                    let dtype = dtype.clone();
+                    let specs = specs.clone();
+                    let watch = watch_map.clone();
+                    async move {
+                        let batch = batch.map_err(read_error)?;
+                        tokio::spawn(async move {
+                            watch.check()?;
+                            let mut part = Groups::new(&dtype, 0, (*specs).clone(), limits)
+                                .map_err(Refusal::code)?;
+                            let mut ctx = session.create_execution_ctx();
+                            part.update(batch, &mut ctx)?;
+                            Ok::<Groups, Atom>(part)
+                        })
+                        .await
+                        .map_err(|_| atoms::internal())?
+                    }
+                })
+                .buffered(workers);
+            let mut ctx = lease.session().create_execution_ctx();
+            while let Some(partial) = partials.next().await {
+                watch.begin(Fault::SlowBatch)?;
+                let part = partial?;
+                groups.merge(part, &watch, &mut ctx)?;
+            }
+        } else {
+            let mut ctx = lease.session().create_execution_ctx();
+            let mut stream = plan.stream(&lease, false, None)?;
+            while let Some(batch) = stream.next().await {
+                watch.begin(Fault::SlowBatch)?;
+                groups.update(batch.map_err(read_error)?, &mut ctx)?;
+            }
         }
         Ok(Partial::new(groups))
     })
@@ -1424,14 +3871,14 @@ fn groups_finish(
     guarded(env, || finish(&part, names, &Watch::new(left)))
 }
 
-fn finish(part: &Partial, names: Vec<String>, watch: &Watch) -> Result<ResourceArc<Array>, Atom> {
+fn finish(part: &Partial, names: Vec<String>, watch: &Watch) -> Result<EncodedArray, Atom> {
     watch.begin(Fault::SlowFinish)?;
     let session = &request::executor()?.session;
     let array = part
         .0
         .take()?
         .finish(names, watch, &mut session.create_execution_ctx())?;
-    Ok(ResourceArc::new(Array::new(array)))
+    Ok(EncodedArray::new(array))
 }
 
 /// Adds the groups of a later part of the data to `into`. The later part is used up.
@@ -1490,19 +3937,53 @@ fn split(keys: &ArrayRef, rows: &ArrayRef, max_groups: u64) -> Result<Split, Ato
     )
     .map_err(Refusal::code)?;
     let numbers = groups.assign(&fields(keys.clone(), &mut ctx)?, keys.len(), &mut ctx)?;
-    let mut members = vec![Vec::new(); groups.len];
-    for (row, group) in numbers.into_iter().enumerate() {
-        members[group as usize].push(row as u64);
-    }
-    let parts = members
-        .into_iter()
-        .map(|members| {
-            rows.take(row_indices(members))
-                .and_then(|part| compact(part, &mut ctx))
-                .map(|part| ResourceArc::new(Array::new(part)))
-        })
-        .collect::<Result<_, _>>()
-        .map_err(read_error)?;
+    let parts = if rows.len() <= u32::MAX as usize {
+        let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups.len];
+        match numbers {
+            None => {
+                if !rows.is_empty() {
+                    members[0] = (0..rows.len() as u32).collect();
+                }
+            }
+            Some(numbers) => {
+                for (row, group) in numbers.into_iter().enumerate() {
+                    members[group as usize].push(row as u32);
+                }
+            }
+        }
+        members
+            .into_iter()
+            .map(|members| {
+                rows.take(row_indices_u32(members))
+                    .and_then(|part| compact(part, &mut ctx))
+                    .map(|part| ResourceArc::new(Array::new(part)))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(read_error)?
+    } else {
+        let mut members: Vec<Vec<u64>> = vec![Vec::new(); groups.len];
+        match numbers {
+            None => {
+                if !rows.is_empty() {
+                    members[0] = (0..rows.len() as u64).collect();
+                }
+            }
+            Some(numbers) => {
+                for (row, group) in numbers.into_iter().enumerate() {
+                    members[group as usize].push(row as u64);
+                }
+            }
+        }
+        members
+            .into_iter()
+            .map(|members| {
+                rows.take(row_indices(members))
+                    .and_then(|part| compact(part, &mut ctx))
+                    .map(|part| ResourceArc::new(Array::new(part)))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(read_error)?
+    };
     let keys = groups.finish(names, &Watch::new(None), &mut ctx)?;
     Ok((ResourceArc::new(Array::new(keys)), parts))
 }

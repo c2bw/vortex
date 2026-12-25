@@ -133,11 +133,12 @@ impl<'a> Compiler<'a> {
 
     /// Rejects a path that names no field, before upstream reports it without the name.
     fn resolve(&self, fields: &[String]) -> Result<(), Atom> {
-        let mut scope = self.scope.clone();
+        let mut scope = self.scope;
         for field in fields {
-            let child = scope
-                .as_struct_fields_opt()
-                .and_then(|children| children.field(field.as_str()));
+            let child = scope.as_struct_fields_opt().and_then(|children| {
+                let index = children.find(field.as_str())?;
+                children.field_dtypes().nth(index)
+            });
             let Some(child) = child else {
                 self.detail
                     .borrow_mut()

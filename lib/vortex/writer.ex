@@ -44,8 +44,16 @@ defmodule Vortex.Writer do
           compression: [atom()]
         }
   def options do
-    {editions, default, compression} = Native.writer_policies()
-    %{editions: editions, default_edition: default, compression: compression}
+    case :persistent_term.get({__MODULE__, :writer_policies}, nil) do
+      nil ->
+        {editions, default, compression} = Native.writer_policies()
+        policies = %{editions: editions, default_edition: default, compression: compression}
+        :persistent_term.put({__MODULE__, :writer_policies}, policies)
+        policies
+
+      policies ->
+        policies
+    end
   end
 
   @policy_defaults [
@@ -238,10 +246,11 @@ defmodule Vortex.Writer do
   """
   @spec finish(t(), keyword()) :: {:ok, map()} | {:error, Error.t()}
   def finish(%__MODULE__{} = writer, opts \\ []) do
-    started = System.monotonic_time()
+    track? = Vortex.Telemetry.writer_outcome_enabled?()
+    started = if track?, do: System.monotonic_time()
     timeout = Options.request!(opts)[:timeout]
     result = do_finish(writer, timeout)
-    Vortex.Telemetry.writer_outcome(:local, started, result)
+    if track?, do: Vortex.Telemetry.writer_outcome(:local, started, result)
     result
   end
 
@@ -282,8 +291,9 @@ defmodule Vortex.Writer do
   @doc "Discards staging data. Published files are retained."
   @spec abort(t()) :: :ok | {:error, Error.t()}
   def abort(%__MODULE__{reference: reference}) do
-    started = System.monotonic_time()
-    was_open = Native.writer_state(reference) == {:ok, :open}
+    track? = Vortex.Telemetry.writer_outcome_enabled?()
+    started = if track?, do: System.monotonic_time()
+    was_open = track? and Native.writer_state(reference) == {:ok, :open}
 
     case Native.writer_abort(reference) do
       {:ok, :ok} ->
@@ -366,11 +376,17 @@ defmodule Vortex.Writer do
     with {:ok, writer} <- open(destination, schema, opts) do
       try do
         case Enum.reduce_while(batches, :ok, &append_batch(writer, &1, &2, timeout)) do
-          :ok -> finish(writer, timeout: timeout)
-          error -> error
+          :ok ->
+            finish_or_abort(writer, timeout)
+
+          error ->
+            abort(writer)
+            error
         end
-      after
-        abort(writer)
+      catch
+        kind, reason ->
+          abort(writer)
+          :erlang.raise(kind, reason, __STACKTRACE__)
       end
     end
   end
@@ -382,21 +398,41 @@ defmodule Vortex.Writer do
           case append(writer, first, timeout: timeout) do
             :ok ->
               case continuation.({:cont, {:writer, writer}}) do
-                {:done, _} -> finish(writer, timeout: timeout)
-                {:halted, {:writer, ^writer}} -> finish(writer, timeout: timeout)
-                {:halted, error} -> error
+                {:done, _} ->
+                  finish_or_abort(writer, timeout)
+
+                {:halted, {:writer, ^writer}} ->
+                  finish_or_abort(writer, timeout)
+
+                {:halted, error} ->
+                  abort(writer)
+                  error
               end
 
             error ->
               continuation.({:halt, nil})
+              abort(writer)
               error
           end
-        after
-          abort(writer)
+        catch
+          kind, reason ->
+            abort(writer)
+            :erlang.raise(kind, reason, __STACKTRACE__)
         end
 
       error ->
         continuation.({:halt, nil})
+        error
+    end
+  end
+
+  defp finish_or_abort(writer, timeout) do
+    case finish(writer, timeout: timeout) do
+      {:ok, _} = ok ->
+        ok
+
+      error ->
+        abort(writer)
         error
     end
   end

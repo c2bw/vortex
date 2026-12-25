@@ -13,7 +13,7 @@ use vortex::ipc::messages::{
     DecoderMessage, EncoderMessage, MessageDecoder, MessageEncoder, PollRead,
 };
 
-use crate::{Array, atoms, request};
+use crate::{Array, EncodedArray, atoms, request};
 
 const MAX_BATCH_ROWS: usize = 1_000_000;
 const MAX_MESSAGES_PER_CHUNK: usize = 4096;
@@ -109,7 +109,7 @@ fn with_state<T>(
 }
 
 impl Decoding {
-    fn feed(&mut self, data: &[u8]) -> Result<Vec<ResourceArc<Array>>, Atom> {
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<EncodedArray>, Atom> {
         let session = &request::executor()?.session;
         self.pending.extend_from_slice(data);
         let mut batches = Vec::new();
@@ -138,7 +138,7 @@ impl Decoding {
                     }
                     self.partial = 0;
                     if let Some(array) = self.message(message, session)? {
-                        batches.push(ResourceArc::new(Array::new(array)));
+                        batches.push(EncodedArray::new(array));
                     }
                 }
             }
@@ -194,40 +194,37 @@ fn vortex_ipc_encode_dtype(
         (None, Some(plan)) => plan.dtype().clone(),
         _ => return Err::<(), _>(atoms::invalid_expression()).encode(env),
     };
-    encode(EncoderMessage::DType(&dtype))
-        .map(|bytes| binary(env, &bytes))
-        .encode(env)
+    encode_binary(env, EncoderMessage::DType(&dtype)).encode(env)
 }
 
 /// Encodes one Array message. Nodes without a serialized form (lazy expression results and
 /// operational nodes such as slices) are executed first; every other node keeps its encoding.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn vortex_ipc_encode_array(env: Env<'_>, array: ResourceArc<Array>) -> Term<'_> {
-    let result = request::executor().and_then(|executor| {
+    guarded(env, || {
+        let executor = request::executor()?;
         let mut ctx = executor.session.create_execution_ctx();
         let mut budget = MAX_PREPARE_NODES;
         let array = prepare(&array.0, &executor.session, &mut ctx, &mut budget)?;
-        encode(EncoderMessage::Array(&array))
-    });
-    guarded(env, || result.map(|bytes| binary(env, &bytes)))
+        encode_binary(env, EncoderMessage::Array(&array))
+    })
 }
 
-fn binary<'a>(env: Env<'a>, bytes: &[u8]) -> Binary<'a> {
-    let mut binary = NewBinary::new(env, bytes.len());
-    binary.as_mut_slice().copy_from_slice(bytes);
-    Binary::from(binary)
-}
-
-fn encode(message: EncoderMessage) -> Result<Vec<u8>, Atom> {
+fn encode_binary<'a>(env: Env<'a>, message: EncoderMessage) -> Result<Binary<'a>, Atom> {
     let executor = request::executor()?;
     let buffers = MessageEncoder::new(executor.session.clone())
         .encode(message)
         .map_err(|_| atoms::unsupported_type())?;
-    let mut bytes = Vec::with_capacity(buffers.iter().map(|buffer| buffer.len()).sum());
+    let total: usize = buffers.iter().map(|buffer| buffer.len()).sum();
+    let mut out = NewBinary::new(env, total);
+    let dst = out.as_mut_slice();
+    let mut offset = 0;
     for buffer in &buffers {
-        bytes.extend_from_slice(buffer);
+        let slice: &[u8] = buffer;
+        dst[offset..offset + slice.len()].copy_from_slice(slice);
+        offset += slice.len();
     }
-    Ok(bytes)
+    Ok(Binary::from(out))
 }
 
 /// Rewrites `array` so every node can be serialized, executing only the nodes that cannot.

@@ -41,7 +41,17 @@ defmodule Vortex.Array do
           }
 
   @doc false
-  def wrap(reference) do
+  def wrap({reference, length, dtype, encoding, nbytes}) do
+    %__MODULE__{
+      reference: reference,
+      length: length,
+      dtype: dtype,
+      encoding: encoding,
+      nbytes: nbytes
+    }
+  end
+
+  def wrap(reference) when is_reference(reference) do
     {length, dtype, encoding, nbytes} = Native.array_info(reference)
 
     %__MODULE__{
@@ -52,6 +62,9 @@ defmodule Vortex.Array do
       nbytes: nbytes
     }
   end
+
+  defp extract_ref({reference, _length, _dtype, _encoding, _nbytes}), do: reference
+  defp extract_ref(reference) when is_reference(reference), do: reference
 
   @doc "Returns the number of logical elements."
   @spec length(t()) :: non_neg_integer()
@@ -152,7 +165,7 @@ defmodule Vortex.Array do
     Enum.reduce_while(columns, [], fn
       {name, dtype, values}, built when is_list(values) ->
         case decode_list(values, dtype, @part_rows) do
-          {:ok, reference} -> {:cont, [{name, dtype, reference} | built]}
+          {:ok, encoded} -> {:cont, [{name, dtype, extract_ref(encoded)} | built]}
           {:error, {code, _field, row}} -> {:halt, {:error, {code, name, row}}}
           error -> {:halt, error}
         end
@@ -177,7 +190,7 @@ defmodule Vortex.Array do
       |> Stream.chunk_every(part_rows)
       |> Enum.reduce_while({0, []}, fn part, {first, built} ->
         case decode_list(part, dtype, part_rows) do
-          {:ok, reference} -> {:cont, {first + part_rows, [reference | built]}}
+          {:ok, encoded} -> {:cont, {first + part_rows, [extract_ref(encoded) | built]}}
           {:error, {code, field, row}} -> {:halt, {:error, {code, field, first + row}}}
           error -> {:halt, error}
         end
@@ -294,11 +307,15 @@ defmodule Vortex.Array do
     case Enum.find(arrays, &(&1.dtype != first.dtype)) do
       nil ->
         references = Enum.map(arrays, & &1.reference)
-        rows = arrays |> Enum.map(& &1.length) |> Enum.sum()
 
-        Native.array_concat(first.reference, references, limits)
-        |> from_native(:concat)
-        |> Error.limited(limits, rows)
+        case Native.array_concat(first.reference, references, limits) |> from_native(:concat) do
+          {:error, %Error{code: :resource_limit}} = error ->
+            rows = Enum.reduce(arrays, 0, &(&1.length + &2))
+            Error.limited(error, limits, rows)
+
+          result ->
+            result
+        end
 
       other ->
         {path, reason} = DType.first_difference(first.dtype, other.dtype)
@@ -343,6 +360,54 @@ defmodule Vortex.Array do
       [] ->
         bad_rows("there are no rows to infer a type from", "pass :schema")
 
+      _ when is_list(schema) and schema != [] ->
+        fields = DType.normalize_fields(schema)
+        missing_nil = is_nil(missing)
+
+        part_rows =
+          Kernel.max(1, Kernel.min(@part_rows, div(@call_bytes, Kernel.length(fields) * 32)))
+
+        case decode_rows(rows, fields, missing_nil, part_rows) do
+          {:ok, encoded} ->
+            {:ok, wrap(encoded)}
+
+          {:error, {:schema_mismatch, _, _}} ->
+            from_rows_fallback(rows, schema, missing, opts)
+
+          error ->
+            from_native(error, :from_rows)
+        end
+
+      _ ->
+        from_rows_fallback(rows, schema, missing, opts)
+    end
+  end
+
+  defp decode_rows(rows, fields, missing_nil, part_rows) do
+    result = Native.array_from_rows(rows, fields, missing_nil)
+
+    with {:error, reason} <- result,
+         true <- too_large?(reason) and match?([_, _ | _], rows) do
+      rows
+      |> Stream.chunk_every(part_rows)
+      |> Enum.reduce_while({0, []}, fn part, {first, built} ->
+        case decode_rows(part, fields, missing_nil, Kernel.max(1, div(part_rows, 2))) do
+          {:ok, encoded} -> {:cont, {first + part_rows, [extract_ref(encoded) | built]}}
+          {:error, {code, field, row}} -> {:halt, {:error, {code, field, first + row}}}
+          error -> {:halt, error}
+        end
+      end)
+      |> case do
+        {:error, _} = error -> error
+        {_, [any | _] = built} -> Native.array_concat(any, Enum.reverse(built), @unlimited)
+      end
+    else
+      _ -> result
+    end
+  end
+
+  defp from_rows_fallback(rows, schema, missing, opts) do
+    case rows do
       _ when is_nil(missing) ->
         filled_rows(rows, schema, opts)
 
@@ -515,16 +580,22 @@ defmodule Vortex.Array do
 
     columns = columns && Enum.map(columns, &Options.name!/1)
 
-    if is_list(DType.fields(dtype(array))) do
-      with {:ok, pairs} <-
-             Native.array_columns(array.reference, columns, limits)
-             |> Error.translate(:to_columns)
-             |> Error.limited(limits, array.length) do
-        fields = for {name, dtype} <- DType.fields(array.dtype), do: {name, {:list, dtype}}
-        structs({:ok, Map.new(pairs)}, {:columns, fields}, opts, :to_columns)
-      end
-    else
-      not_a_table(:to_columns)
+    case DType.fields(dtype(array)) do
+      dtype_fields when is_list(dtype_fields) ->
+        with {:ok, pairs} <-
+               Native.array_columns(array.reference, columns, limits)
+               |> Error.translate(:to_columns)
+               |> Error.limited(limits, array.length) do
+          if opts[:structs] == false do
+            {:ok, Map.new(pairs)}
+          else
+            fields = for {name, dtype} <- dtype_fields, do: {name, {:list, dtype}}
+            structs({:ok, Map.new(pairs)}, {:columns, fields}, opts, :to_columns)
+          end
+        end
+
+      _ ->
+        not_a_table(:to_columns)
     end
   end
 
@@ -553,17 +624,51 @@ defmodule Vortex.Array do
   repeated large value therefore counts once per requested position. See the
   "Budgets" section of the operations guide.
   """
-  @spec take(t(), [non_neg_integer()], keyword()) :: {:ok, t()} | {:error, Error.t()}
-  def take(%__MODULE__{} = array, indices, opts \\ []) when is_list(indices) do
+  @spec take(t(), [non_neg_integer()] | Range.t() | binary(), keyword()) ::
+          {:ok, t()} | {:error, Error.t()}
+  def take(%__MODULE__{} = array, indices, opts \\ [])
+      when is_list(indices) or is_binary(indices) or is_struct(indices, Range) do
     {limits, _} = Options.limits!(opts)
 
-    Native.array_take(array.reference, indices, limits)
-    |> from_native(:take)
-    |> Error.limited(limits, Kernel.length(indices))
+    case encode_take_indices(indices) do
+      {:ok, encoded} ->
+        case Native.array_take(array.reference, encoded, limits) |> from_native(:take) do
+          {:error, %Error{code: :resource_limit}} = error ->
+            Error.limited(error, limits, take_count(indices))
+
+          result ->
+            result
+        end
+
+      {:error, _} = error ->
+        error
+    end
   end
 
+  defp encode_take_indices(indices) when is_list(indices) or is_binary(indices),
+    do: {:ok, indices}
+
+  defp encode_take_indices(%Range{first: first, step: step} = range) do
+    count = Range.size(range)
+
+    cond do
+      count == 0 ->
+        {:ok, []}
+
+      first < 0 or first + (count - 1) * step < 0 ->
+        {:error, Error.new(:out_of_bounds, :take)}
+
+      true ->
+        {:ok, {:range, first, count, step}}
+    end
+  end
+
+  defp take_count(indices) when is_list(indices), do: Kernel.length(indices)
+  defp take_count(indices) when is_binary(indices), do: div(byte_size(indices), 8)
+  defp take_count(%Range{} = range), do: Range.size(range)
+
   @doc "Gathers positions or raises a typed error."
-  @spec take!(t(), [non_neg_integer()], keyword()) :: t()
+  @spec take!(t(), [non_neg_integer()] | Range.t() | binary(), keyword()) :: t()
   def take!(array, indices, opts \\ []), do: Error.unwrap!(take(array, indices, opts))
 
   @doc """
@@ -722,18 +827,20 @@ defmodule Vortex.Array do
   def with_columns(%__MODULE__{} = array, columns) do
     added = Enum.map(columns, fn {name, value} -> {Options.name!(name), value} end)
     names = table_names!(array, "with_columns/2")
-    computed = for {name, %Vortex.Expr{ast: ast}} <- added, do: {name, ast}
-    kept = for name <- names, not List.keymember?(added, name, 0), do: {name, {:path, [name]}}
+    order = Enum.uniq(names ++ Enum.map(added, &elem(&1, 0)))
 
-    with {:ok, table} <- pack(array, kept ++ computed) do
-      values =
-        Map.new(for {name, value} <- added, not is_struct(value, Vortex.Expr), do: {name, value})
+    values =
+      Map.new(for {name, value} <- added, not is_struct(value, Vortex.Expr), do: {name, value})
 
-      order = Enum.uniq(names ++ Enum.map(added, &elem(&1, 0)))
+    if values == %{} do
+      computed = Map.new(for {name, %Vortex.Expr{ast: ast}} <- added, do: {name, ast})
+      fields = Enum.map(order, fn name -> {name, Map.get(computed, name, {:path, [name]})} end)
+      pack(array, fields)
+    else
+      computed = for {name, %Vortex.Expr{ast: ast}} <- added, do: {name, ast}
+      kept = for name <- names, not List.keymember?(added, name, 0), do: {name, {:path, [name]}}
 
-      if values == %{} do
-        pack(table, Enum.map(order, &{&1, {:path, [&1]}}))
-      else
+      with {:ok, table} <- pack(array, kept ++ computed) do
         order
         |> Enum.map(fn name -> {name, Map.get_lazy(values, name, fn -> table[name] end)} end)
         |> from_columns([], :with_columns)
@@ -850,7 +957,16 @@ defmodule Vortex.Array do
   @doc "Accesses a logical child by its field name or path."
   @spec child(t(), name() | [name()]) :: {:ok, t()} | {:error, Error.t()}
   def child(%__MODULE__{} = array, [_ | _] = path), do: evaluate(array, Vortex.Expr.path(path))
-  def child(%__MODULE__{} = array, name), do: evaluate(array, Vortex.Expr.col(name))
+
+  def child(%__MODULE__{} = array, name) do
+    name = Options.name!(name)
+
+    case Native.array_field(array.reference, name) do
+      {:ok, encoded} -> {:ok, wrap(encoded)}
+      {:error, :invalid_expression} -> evaluate(array, Vortex.Expr.col(name))
+      error -> Error.translate(error, :evaluate)
+    end
+  end
 
   @doc "Accesses a logical child or raises a typed error."
   @spec child!(t(), name() | [name()]) :: t()

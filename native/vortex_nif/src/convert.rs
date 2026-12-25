@@ -1,19 +1,26 @@
+use std::mem::MaybeUninit;
+
 use arrow_buffer::i256;
+use rustler::sys::{
+    ERL_NIF_TERM, ErlNifBinary, ErlNifEnv, enif_get_double, enif_get_int64, enif_get_list_cell,
+    enif_get_list_length, enif_get_map_size, enif_get_map_value, enif_get_uint64,
+    enif_inspect_binary, enif_is_atom, enif_is_map, enif_is_number,
+};
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
-use vortex::array::arrays::{ExtensionArray, FixedSizeListArray, PrimitiveArray};
+use vortex::array::arrays::{
+    BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray, StructArray,
+};
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
-use vortex::array::match_each_native_ptype;
 use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef, IntoArray};
-use vortex::buffer::{BitBufferMut, BufferMut, ByteBuffer};
+use vortex::array::{ArrayRef, IntoArray, match_each_decimal_value_type, match_each_native_ptype};
+use vortex::buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex::dtype::extension::{ExtDType, ExtDTypeRef};
 use vortex::dtype::half::f16;
-use vortex::dtype::{DType, DecimalDType, NativePType, Nullability, PType};
+use vortex::dtype::{
+    BigCast, DType, DecimalDType, FieldNames, NativeDecimalType, NativePType, Nullability, PType,
+};
 use vortex::encodings::uuid::{Uuid, UuidMetadata};
-use vortex::mask::Mask;
-use vortex::scalar::DecimalValue;
-use vortex::scalar::PValue;
-use vortex::scalar::{Scalar, ScalarValue};
+use vortex::scalar::{DecimalValue, PValue, Scalar, ScalarValue};
 use vortex::temporal::datetime::{
     AnyTemporal, Date, Duration, TemporalMetadata, Time, TimeUnit, Timestamp,
 };
@@ -25,6 +32,82 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_FIELDS: usize = 10_000;
 const MAX_INPUT_ROWS: usize = 1_000_000;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Cached raw immediate ERTS atom terms for single-cycle comparisons on hot decode loops.
+#[derive(Clone, Copy)]
+struct RawAtoms {
+    nil: ERL_NIF_TERM,
+    true_: ERL_NIF_TERM,
+    false_: ERL_NIF_TERM,
+    nan: ERL_NIF_TERM,
+    inf: ERL_NIF_TERM,
+    neg_inf: ERL_NIF_TERM,
+}
+
+impl RawAtoms {
+    #[inline]
+    fn get() -> Self {
+        Self {
+            nil: atoms::nil().as_c_arg(),
+            true_: rustler::types::atom::true_().as_c_arg(),
+            false_: rustler::types::atom::false_().as_c_arg(),
+            nan: atoms::nan().as_c_arg(),
+            inf: atoms::infinity().as_c_arg(),
+            neg_inf: atoms::neg_infinity().as_c_arg(),
+        }
+    }
+}
+
+/// Lazily allocates a `BitBufferMut` only when a nullable column actually sees its first null.
+/// For non-nullable columns, never allocates a validity bitmap.
+struct LazyValidity {
+    nullable: bool,
+    bits: Option<BitBufferMut>,
+    capacity: usize,
+}
+
+impl LazyValidity {
+    #[inline]
+    fn new(nullable: bool, capacity: usize) -> Self {
+        Self {
+            nullable,
+            bits: None,
+            capacity,
+        }
+    }
+
+    #[inline(always)]
+    fn push_valid(&mut self) {
+        if let Some(bits) = &mut self.bits {
+            bits.append_true();
+        }
+    }
+
+    #[inline]
+    fn push_null(&mut self, index: usize) -> Result<(), Atom> {
+        if !self.nullable {
+            return Err(atoms::schema_mismatch());
+        }
+        let bits = self.bits.get_or_insert_with(|| {
+            let mut b = BitBufferMut::with_capacity(self.capacity);
+            b.append_n(true, index);
+            b
+        });
+        bits.append_false();
+        Ok(())
+    }
+
+    #[inline]
+    fn finish(self) -> Validity {
+        if !self.nullable {
+            Validity::NonNullable
+        } else if let Some(bits) = self.bits {
+            Validity::from_bit_buffer(bits.freeze(), Nullability::Nullable)
+        } else {
+            Validity::AllValid
+        }
+    }
+}
 
 /// A primitive value that converts to and from a BEAM number.
 pub trait Number: NativePType {
@@ -112,6 +195,78 @@ impl Number for f16 {
 
     fn to_term(self, env: Env<'_>) -> Term<'_> {
         encode_float(env, self.to_f64())
+    }
+}
+
+trait FloatFromF64: NativePType {
+    fn from_f64_checked(wide: f64) -> Result<Self, Atom>;
+    fn nan_val() -> Self;
+    fn inf_val() -> Self;
+    fn neg_inf_val() -> Self;
+}
+
+impl FloatFromF64 for f64 {
+    #[inline(always)]
+    fn from_f64_checked(wide: f64) -> Result<Self, Atom> {
+        Ok(wide)
+    }
+    #[inline(always)]
+    fn nan_val() -> Self {
+        f64::NAN
+    }
+    #[inline(always)]
+    fn inf_val() -> Self {
+        f64::INFINITY
+    }
+    #[inline(always)]
+    fn neg_inf_val() -> Self {
+        f64::NEG_INFINITY
+    }
+}
+
+impl FloatFromF64 for f32 {
+    #[inline(always)]
+    fn from_f64_checked(wide: f64) -> Result<Self, Atom> {
+        let narrowed = wide as f32;
+        if wide.is_finite() && !narrowed.is_finite() {
+            return Err(atoms::overflow());
+        }
+        Ok(narrowed)
+    }
+    #[inline(always)]
+    fn nan_val() -> Self {
+        f32::NAN
+    }
+    #[inline(always)]
+    fn inf_val() -> Self {
+        f32::INFINITY
+    }
+    #[inline(always)]
+    fn neg_inf_val() -> Self {
+        f32::NEG_INFINITY
+    }
+}
+
+impl FloatFromF64 for f16 {
+    #[inline(always)]
+    fn from_f64_checked(wide: f64) -> Result<Self, Atom> {
+        let narrowed = f16::from_f64(wide);
+        if wide.is_finite() && !narrowed.is_finite() {
+            return Err(atoms::overflow());
+        }
+        Ok(narrowed)
+    }
+    #[inline(always)]
+    fn nan_val() -> Self {
+        f16::NAN
+    }
+    #[inline(always)]
+    fn inf_val() -> Self {
+        f16::INFINITY
+    }
+    #[inline(always)]
+    fn neg_inf_val() -> Self {
+        f16::NEG_INFINITY
     }
 }
 
@@ -372,10 +527,7 @@ pub fn is_uuid(ext: &ExtDTypeRef) -> bool {
     ext.id().as_ref() == "vortex.uuid"
 }
 
-/// Reads a UUID from its 16 bytes or its text form.
-fn uuid_input(term: Term) -> Result<[u8; UUID_BYTES], Atom> {
-    let bytes: Binary = term.decode().map_err(|_| atoms::schema_mismatch())?;
-    let bytes = bytes.as_slice();
+fn parse_uuid_bytes(bytes: &[u8]) -> Result<[u8; UUID_BYTES], Atom> {
     if let Ok(uuid) = bytes.try_into() {
         return Ok(uuid);
     }
@@ -397,6 +549,31 @@ fn uuid_input(term: Term) -> Result<[u8; UUID_BYTES], Atom> {
     Ok(uuid)
 }
 
+/// Reads a UUID from its 16 bytes or its text form.
+fn uuid_input(term: Term) -> Result<[u8; UUID_BYTES], Atom> {
+    let bytes: Binary = term.decode().map_err(|_| atoms::schema_mismatch())?;
+    parse_uuid_bytes(bytes.as_slice())
+}
+
+#[inline(always)]
+fn decode_uuid_raw(
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+) -> Result<Option<[u8; UUID_BYTES]>, Atom> {
+    let mut bin = MaybeUninit::<ErlNifBinary>::uninit();
+    if unsafe { enif_inspect_binary(raw_env, head, bin.as_mut_ptr()) } != 0 {
+        let bin = unsafe { bin.assume_init() };
+        let bytes = unsafe { std::slice::from_raw_parts(bin.data, bin.size) };
+        return parse_uuid_bytes(bytes).map(Some);
+    }
+    if head == raw_atoms.nil {
+        Ok(None)
+    } else {
+        Err(atoms::schema_mismatch())
+    }
+}
+
 /// The text of a string, or of an atom other than a boolean.
 fn text_input<T>(term: Term, read: impl FnOnce(&str) -> T) -> Result<T, Atom> {
     if term.is_atom() {
@@ -413,7 +590,7 @@ fn text_input<T>(term: Term, read: impl FnOnce(&str) -> T) -> Result<T, Atom> {
 
 pub fn scalar_input(term: Term, dtype: &DType, budget: &mut usize) -> Result<Scalar, Atom> {
     *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
-    if term.decode::<Atom>().ok() == Some(atoms::nil()) {
+    if term.as_c_arg() == atoms::nil().as_c_arg() {
         return if dtype.is_nullable() {
             Ok(Scalar::null(dtype.clone()))
         } else {
@@ -517,89 +694,458 @@ pub fn scalar_input(term: Term, dtype: &DType, budget: &mut usize) -> Result<Sca
     }
 }
 
+// ============================================================================
+// Target-decoder-first raw `enif_*` element decoders (shared by list & rows)
+// ============================================================================
+
+#[inline(always)]
+fn decode_signed_raw<T: TryFrom<i64> + Number>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    temporal: Option<&TemporalMetadata>,
+) -> Result<Option<T>, Atom> {
+    let mut v: i64 = 0;
+    if unsafe { enif_get_int64(raw_env, head, &mut v) } != 0 {
+        return T::try_from(v).map(Some).map_err(|_| atoms::overflow());
+    }
+    decode_int_cold(env, raw_env, head, raw_atoms, temporal)
+}
+
+#[inline(always)]
+fn decode_unsigned_raw<T: TryFrom<u64> + Number>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    temporal: Option<&TemporalMetadata>,
+) -> Result<Option<T>, Atom> {
+    let mut v: u64 = 0;
+    if unsafe { enif_get_uint64(raw_env, head, &mut v) } != 0 {
+        return T::try_from(v).map(Some).map_err(|_| atoms::overflow());
+    }
+    decode_int_cold(env, raw_env, head, raw_atoms, temporal)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_int_cold<T: Number>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    temporal: Option<&TemporalMetadata>,
+) -> Result<Option<T>, Atom> {
+    if head == raw_atoms.nil {
+        return Ok(None);
+    }
+    if let Some(metadata) = temporal
+        && unsafe { enif_is_map(raw_env, head) } != 0
+    {
+        let count = calendar::temporal_input(unsafe { Term::new(env, head) }, metadata)?;
+        return T::from_count(count).map(Some).ok_or_else(atoms::overflow);
+    }
+    let mut dummy: f64 = 0.0;
+    if unsafe { enif_is_number(raw_env, head) } != 0
+        && unsafe { enif_get_double(raw_env, head, &mut dummy) } == 0
+    {
+        Err(atoms::overflow())
+    } else {
+        Err(atoms::schema_mismatch())
+    }
+}
+
+#[inline(always)]
+fn decode_float_raw<T: FloatFromF64>(
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+) -> Result<Option<T>, Atom> {
+    let mut v: f64 = 0.0;
+    if unsafe { enif_get_double(raw_env, head, &mut v) } != 0 {
+        return T::from_f64_checked(v).map(Some);
+    }
+    decode_float_cold(raw_env, head, raw_atoms)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_float_cold<T: FloatFromF64>(
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+) -> Result<Option<T>, Atom> {
+    if head == raw_atoms.nil {
+        return Ok(None);
+    }
+    let mut iv: i64 = 0;
+    if unsafe { enif_get_int64(raw_env, head, &mut iv) } != 0 {
+        if iv.unsigned_abs() <= (1u64 << f64::MANTISSA_DIGITS) {
+            return T::from_f64_checked(iv as f64).map(Some);
+        }
+        return Err(atoms::overflow());
+    }
+    if head == raw_atoms.nan {
+        return Ok(Some(T::nan_val()));
+    }
+    if head == raw_atoms.inf {
+        return Ok(Some(T::inf_val()));
+    }
+    if head == raw_atoms.neg_inf {
+        return Ok(Some(T::neg_inf_val()));
+    }
+    if unsafe { enif_is_number(raw_env, head) } != 0 {
+        return Err(atoms::overflow());
+    }
+    Err(atoms::schema_mismatch())
+}
+
+#[inline(always)]
+fn decode_bool_raw(head: ERL_NIF_TERM, raw_atoms: &RawAtoms) -> Result<Option<bool>, Atom> {
+    if head == raw_atoms.true_ {
+        Ok(Some(true))
+    } else if head == raw_atoms.false_ {
+        Ok(Some(false))
+    } else if head == raw_atoms.nil {
+        Ok(None)
+    } else {
+        Err(atoms::schema_mismatch())
+    }
+}
+
+#[inline(always)]
+fn decode_varbin_raw(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    text: bool,
+    nullable: bool,
+    payload: &mut usize,
+    builder: &mut VarBinViewBuilder,
+) -> Result<(), Atom> {
+    let mut bin = MaybeUninit::<ErlNifBinary>::uninit();
+    if unsafe { enif_inspect_binary(raw_env, head, bin.as_mut_ptr()) } != 0 {
+        let bin = unsafe { bin.assume_init() };
+        let bytes = unsafe { std::slice::from_raw_parts(bin.data, bin.size) };
+        if text && std::str::from_utf8(bytes).is_err() {
+            return Err(atoms::schema_mismatch());
+        }
+        *payload += bytes.len();
+        if *payload > MAX_INPUT_BYTES {
+            return Err(atoms::resource_limit());
+        }
+        builder.append_value(bytes);
+        return Ok(());
+    }
+    decode_varbin_cold(
+        env, raw_env, head, raw_atoms, text, nullable, payload, builder,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_varbin_cold(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    text: bool,
+    nullable: bool,
+    payload: &mut usize,
+    builder: &mut VarBinViewBuilder,
+) -> Result<(), Atom> {
+    if head == raw_atoms.nil {
+        if nullable {
+            builder.append_null();
+            return Ok(());
+        }
+        return Err(atoms::schema_mismatch());
+    }
+    if text && unsafe { enif_is_atom(raw_env, head) } != 0 {
+        if head == raw_atoms.true_ || head == raw_atoms.false_ {
+            return Err(atoms::schema_mismatch());
+        }
+        let term = unsafe { Term::new(env, head) };
+        let name = term
+            .atom_to_string()
+            .map_err(|_| atoms::schema_mismatch())?;
+        let bytes = name.as_bytes();
+        *payload += bytes.len();
+        if *payload > MAX_INPUT_BYTES {
+            return Err(atoms::resource_limit());
+        }
+        builder.append_value(bytes);
+        return Ok(());
+    }
+    Err(atoms::schema_mismatch())
+}
+
+#[inline(always)]
+fn decode_decimal_raw<D: NativeDecimalType>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    scale: i8,
+    min_bound: D,
+    max_bound: D,
+) -> Result<Option<D>, Atom> {
+    let mut v: i64 = 0;
+    if unsafe { enif_get_int64(raw_env, head, &mut v) } != 0 {
+        let val = <D as BigCast>::from(v).ok_or_else(atoms::overflow)?;
+        if val < min_bound || val > max_bound {
+            return Err(atoms::overflow());
+        }
+        return Ok(Some(val));
+    }
+    decode_decimal_cold(env, raw_env, head, raw_atoms, scale, min_bound, max_bound)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_decimal_cold<D: NativeDecimalType>(
+    env: Env<'_>,
+    raw_env: *mut ErlNifEnv,
+    head: ERL_NIF_TERM,
+    raw_atoms: &RawAtoms,
+    scale: i8,
+    min_bound: D,
+    max_bound: D,
+) -> Result<Option<D>, Atom> {
+    if head == raw_atoms.nil {
+        return Ok(None);
+    }
+    let term = unsafe { Term::new(env, head) };
+    let raw: vortex::dtype::i256 = if unsafe { enif_is_map(raw_env, head) } != 0 {
+        calendar::decimal_input(term, scale)?.into()
+    } else {
+        unscaled_input(term)?.into()
+    };
+    let val = <D as BigCast>::from(raw).ok_or_else(atoms::overflow)?;
+    if val < min_bound || val > max_bound {
+        return Err(atoms::overflow());
+    }
+    Ok(Some(val))
+}
+
+// ============================================================================
+// Column list input (`vector_input`)
+// ============================================================================
+
 pub fn vector_input(
     values: Term,
     dtype: &DType,
     budget: &mut usize,
 ) -> Result<ArrayRef, (Atom, usize)> {
-    let len = values
-        .list_length()
-        .map_err(|_| (atoms::schema_mismatch(), 0))?;
-    if len > MAX_INPUT_ROWS || len > *budget / 16 {
+    let env = values.get_env();
+    let raw_env = env.as_c_arg();
+    let mut raw_len: u32 = 0;
+    if unsafe { enif_get_list_length(raw_env, values.as_c_arg(), &mut raw_len) } == 0 {
+        return Err((atoms::schema_mismatch(), 0));
+    }
+    let len = raw_len as usize;
+    let row_cost = len
+        .checked_mul(16)
+        .ok_or_else(|| (atoms::resource_limit(), 0))?;
+    if len > MAX_INPUT_ROWS || row_cost > *budget {
         return Err((atoms::resource_limit(), 0));
     }
-    let values: rustler::ListIterator =
-        values.decode().map_err(|_| (atoms::schema_mismatch(), 0))?;
-    column_input(values, len, dtype, budget)
+    column_input(env, values.as_c_arg(), len, row_cost, dtype, budget)
 }
 
-/// Decodes numbers, or calendar structs when the column is temporal.
+/// Decodes a primitive list directly into a pre-allocated `BufferMut<T>` spare capacity with
+/// lazy validity (zero `BitBufferMut` allocation for `NonNullable` or all-valid `Nullable`).
+fn decode_primitive_list<T: NativePType>(
+    raw_env: *mut ErlNifEnv,
+    mut list: ERL_NIF_TERM,
+    len: usize,
+    nullability: Nullability,
+    mut decode_elem: impl FnMut(ERL_NIF_TERM) -> Result<Option<T>, Atom>,
+) -> Result<ArrayRef, (Atom, usize)> {
+    let mut data = BufferMut::<T>::with_capacity(len);
+    let out = &mut data.spare_capacity_mut()[..len];
+    let mut head: ERL_NIF_TERM = 0;
+
+    if !nullability.is_nullable() {
+        for (index, slot) in out.iter_mut().enumerate() {
+            let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+            debug_assert_ne!(ok, 0);
+            match decode_elem(head) {
+                Ok(Some(val)) => {
+                    slot.write(val);
+                }
+                Ok(None) => return Err((atoms::schema_mismatch(), index)),
+                Err(code) => return Err((code, index)),
+            }
+        }
+        // SAFETY: every slot in `0..len` was initialized above.
+        unsafe { data.set_len(len) };
+        return Ok(PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array());
+    }
+
+    let mut valid = LazyValidity::new(true, len);
+    for (index, slot) in out.iter_mut().enumerate() {
+        let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+        debug_assert_ne!(ok, 0);
+        match decode_elem(head) {
+            Ok(Some(val)) => {
+                slot.write(val);
+                valid.push_valid();
+            }
+            Ok(None) => {
+                slot.write(T::default());
+                valid.push_null(index).map_err(|code| (code, index))?;
+            }
+            Err(code) => return Err((code, index)),
+        }
+    }
+    // SAFETY: every slot in `0..len` was initialized above.
+    unsafe { data.set_len(len) };
+    Ok(PrimitiveArray::new(data.freeze(), valid.finish()).into_array())
+}
+
 fn primitive_input(
-    values: rustler::ListIterator,
+    env: Env<'_>,
+    list: ERL_NIF_TERM,
     len: usize,
     ptype: PType,
     nullability: Nullability,
-    present: &mut impl FnMut(Term) -> Result<bool, Atom>,
+    raw_atoms: &RawAtoms,
     temporal: Option<&TemporalMetadata>,
 ) -> Result<ArrayRef, (Atom, usize)> {
-    match_each_native_ptype!(ptype, |T| {
-        let decode = |term: Term| match temporal {
-            Some(metadata) if term.is_map() => {
-                T::from_count(calendar::temporal_input(term, metadata)?).ok_or_else(atoms::overflow)
-            }
-            _ => T::from_term(term),
-        };
-        let mut data = BufferMut::<T>::with_capacity(len);
-        let mut valid = BitBufferMut::with_capacity(len);
-        for (index, term) in values.enumerate() {
-            let value = present(term)
-                .and_then(|present| present.then(|| decode(term)).transpose())
-                .map_err(|code| (code, index))?;
-            valid.append(value.is_some());
-            data.push(value.unwrap_or_default());
-        }
-        let validity = Validity::from_mask(Mask::from_buffer(valid.freeze()), nullability);
-        Ok(PrimitiveArray::new(data.freeze(), validity).into_array())
-    })
+    let raw_env = env.as_c_arg();
+    match ptype {
+        PType::I8 => decode_primitive_list::<i8>(raw_env, list, len, nullability, |h| {
+            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::I16 => decode_primitive_list::<i16>(raw_env, list, len, nullability, |h| {
+            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::I32 => decode_primitive_list::<i32>(raw_env, list, len, nullability, |h| {
+            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::I64 => decode_primitive_list::<i64>(raw_env, list, len, nullability, |h| {
+            decode_signed_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::U8 => decode_primitive_list::<u8>(raw_env, list, len, nullability, |h| {
+            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::U16 => decode_primitive_list::<u16>(raw_env, list, len, nullability, |h| {
+            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::U32 => decode_primitive_list::<u32>(raw_env, list, len, nullability, |h| {
+            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::U64 => decode_primitive_list::<u64>(raw_env, list, len, nullability, |h| {
+            decode_unsigned_raw(env, raw_env, h, raw_atoms, temporal)
+        }),
+        PType::F16 => decode_primitive_list::<f16>(raw_env, list, len, nullability, |h| {
+            decode_float_raw(raw_env, h, raw_atoms)
+        }),
+        PType::F32 => decode_primitive_list::<f32>(raw_env, list, len, nullability, |h| {
+            decode_float_raw(raw_env, h, raw_atoms)
+        }),
+        PType::F64 => decode_primitive_list::<f64>(raw_env, list, len, nullability, |h| {
+            decode_float_raw(raw_env, h, raw_atoms)
+        }),
+    }
 }
 
 /// Decodes flat columns straight into their buffers, and other columns value by value.
 fn column_input(
-    values: rustler::ListIterator,
+    env: Env<'_>,
+    mut list: ERL_NIF_TERM,
     len: usize,
+    row_cost: usize,
     dtype: &DType,
     budget: &mut usize,
 ) -> Result<ArrayRef, (Atom, usize)> {
+    let raw_env = env.as_c_arg();
+    let raw_atoms = RawAtoms::get();
     let nullability = dtype.nullability();
-    let nil = atoms::nil();
-    // Returns whether the term holds a value, after charging it to the budget.
-    let mut present = |term: Term| {
-        *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
-        if term.is_atom() && term.decode::<Atom>().is_ok_and(|atom| atom == nil) {
-            return if nullability.is_nullable() {
-                Ok(false)
-            } else {
-                Err(atoms::schema_mismatch())
-            };
-        }
-        Ok(true)
-    };
+
     match dtype {
         DType::Primitive(ptype, _) => {
-            primitive_input(values, len, *ptype, nullability, &mut present, None)
+            *budget -= row_cost;
+            primitive_input(env, list, len, *ptype, nullability, &raw_atoms, None)
+        }
+        DType::Bool(_) => {
+            *budget -= row_cost;
+            let mut data = BitBufferMut::with_capacity(len);
+            let mut valid = LazyValidity::new(nullability.is_nullable(), len);
+            let mut head: ERL_NIF_TERM = 0;
+            for index in 0..len {
+                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+                debug_assert_ne!(ok, 0);
+                match decode_bool_raw(head, &raw_atoms) {
+                    Ok(Some(val)) => {
+                        data.append(val);
+                        valid.push_valid();
+                    }
+                    Ok(None) => {
+                        valid.push_null(index).map_err(|code| (code, index))?;
+                        data.append_false();
+                    }
+                    Err(code) => return Err((code, index)),
+                }
+            }
+            Ok(BoolArray::new(data.freeze(), valid.finish()).into_array())
+        }
+        DType::Decimal(decimal, _) => {
+            *budget -= row_cost;
+            let scale = decimal.scale();
+            let precision = usize::from(decimal.precision());
+            match_each_decimal_value_type!(decimal.canonical_values_type(), |D| {
+                let min_bound = D::MIN_BY_PRECISION[precision];
+                let max_bound = D::MAX_BY_PRECISION[precision];
+                let mut data = BufferMut::<D>::with_capacity(len);
+                let out = &mut data.spare_capacity_mut()[..len];
+                let mut valid = LazyValidity::new(nullability.is_nullable(), len);
+                let mut head: ERL_NIF_TERM = 0;
+                for (index, slot) in out.iter_mut().enumerate() {
+                    let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+                    debug_assert_ne!(ok, 0);
+                    match decode_decimal_raw::<D>(
+                        env, raw_env, head, &raw_atoms, scale, min_bound, max_bound,
+                    ) {
+                        Ok(Some(val)) => {
+                            slot.write(val);
+                            valid.push_valid();
+                        }
+                        Ok(None) => {
+                            slot.write(D::default());
+                            valid.push_null(index).map_err(|code| (code, index))?;
+                        }
+                        Err(code) => return Err((code, index)),
+                    }
+                }
+                // SAFETY: every slot in `0..len` was initialized above.
+                unsafe { data.set_len(len) };
+                // SAFETY: `D` is `decimal.canonical_values_type()`, all valid values were checked
+                // against `min_bound..=max_bound`, and `valid` matches `len`.
+                Ok(unsafe {
+                    DecimalArray::new_unchecked::<D>(data.freeze(), *decimal, valid.finish())
+                }
+                .into_array())
+            })
         }
         DType::Extension(ext)
             if ext.metadata_opt::<AnyTemporal>().is_some()
                 && matches!(ext.storage_dtype(), DType::Primitive(..)) =>
         {
+            *budget -= row_cost;
             let metadata = ext.metadata_opt::<AnyTemporal>();
             let ptype = ext.storage_dtype().as_ptype();
             let storage = primitive_input(
-                values,
+                env,
+                list,
                 len,
                 ptype,
                 nullability,
-                &mut present,
+                &raw_atoms,
                 metadata.as_ref(),
             )?;
             ExtensionArray::try_new(ext.clone(), storage)
@@ -607,53 +1153,56 @@ fn column_input(
                 .map_err(|_| (atoms::schema_mismatch(), 0))
         }
         DType::Extension(ext) if is_uuid(ext) => {
+            *budget -= row_cost;
             let mut data = BufferMut::<u8>::with_capacity(len * UUID_BYTES);
-            let mut valid = BitBufferMut::with_capacity(len);
-            for (index, term) in values.enumerate() {
-                let value = present(term)
-                    .and_then(|present| present.then(|| uuid_input(term)).transpose())
-                    .map_err(|code| (code, index))?;
-                valid.append(value.is_some());
-                data.extend_from_slice(&value.unwrap_or_default());
+            let mut valid = LazyValidity::new(nullability.is_nullable(), len);
+            let mut head: ERL_NIF_TERM = 0;
+            for index in 0..len {
+                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+                debug_assert_ne!(ok, 0);
+                match decode_uuid_raw(raw_env, head, &raw_atoms) {
+                    Ok(Some(uuid)) => {
+                        data.extend_from_slice(&uuid);
+                        valid.push_valid();
+                    }
+                    Ok(None) => {
+                        valid.push_null(index).map_err(|code| (code, index))?;
+                        data.extend_from_slice(&[0u8; UUID_BYTES]);
+                    }
+                    Err(code) => return Err((code, index)),
+                }
             }
-            let validity = Validity::from_mask(Mask::from_buffer(valid.freeze()), nullability);
             let bytes = PrimitiveArray::new(data.freeze(), Validity::NonNullable).into_array();
-            FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, validity, len)
+            FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, valid.finish(), len)
                 .and_then(|storage| ExtensionArray::try_new(ext.clone(), storage.into_array()))
                 .map(IntoArray::into_array)
                 .map_err(|_| (atoms::schema_mismatch(), 0))
         }
         DType::Utf8(_) | DType::Binary(_) => {
+            *budget -= row_cost;
             let text = matches!(dtype, DType::Utf8(_));
+            let nullable = nullability.is_nullable();
             let mut builder = VarBinViewBuilder::with_capacity_in(
                 dtype.clone(),
                 len,
-                vortex::buffer::BufferAllocatorRef::statically_allocated().clone(),
+                BufferAllocatorRef::statically_allocated().clone(),
             );
-            let mut payload = 0;
-            for (index, term) in values.enumerate() {
-                if !present(term).map_err(|code| (code, index))? {
-                    builder.append_null();
-                    continue;
-                }
-                let mut append = |bytes: &[u8]| {
-                    payload += bytes.len();
-                    if payload > MAX_INPUT_BYTES {
-                        return Err(atoms::resource_limit());
-                    }
-                    builder.append_value(bytes);
-                    Ok(())
-                };
-                let result = if text {
-                    text_input(term, |text| append(text.as_bytes()))
-                } else {
-                    term.decode()
-                        .map_err(|_| atoms::schema_mismatch())
-                        .map(|bytes: Binary| append(bytes.as_slice()))
-                };
-                result
-                    .and_then(|appended| appended)
-                    .map_err(|code| (code, index))?;
+            let mut payload = 0usize;
+            let mut head: ERL_NIF_TERM = 0;
+            for index in 0..len {
+                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+                debug_assert_ne!(ok, 0);
+                decode_varbin_raw(
+                    env,
+                    raw_env,
+                    head,
+                    &raw_atoms,
+                    text,
+                    nullable,
+                    &mut payload,
+                    &mut builder,
+                )
+                .map_err(|code| (code, index))?;
             }
             // The rows were charged above.
             *budget = budget
@@ -662,13 +1211,14 @@ fn column_input(
             Ok(builder.finish_into_varbinview().into_array())
         }
         _ => {
-            let mut builder = builder_with_capacity_in(
-                dtype,
-                len,
-                &vortex::buffer::BufferAllocatorRef::statically_allocated(),
-            );
-            for (index, value) in values.enumerate() {
-                let scalar = scalar_input(value, dtype, budget).map_err(|code| (code, index))?;
+            let mut builder =
+                builder_with_capacity_in(dtype, len, &BufferAllocatorRef::statically_allocated());
+            let mut head: ERL_NIF_TERM = 0;
+            for index in 0..len {
+                let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+                debug_assert_ne!(ok, 0);
+                let term = unsafe { Term::new(env, head) };
+                let scalar = scalar_input(term, dtype, budget).map_err(|code| (code, index))?;
                 builder
                     .append_scalar(&scalar)
                     .map_err(|_| (atoms::schema_mismatch(), index))?;
@@ -678,15 +1228,676 @@ fn column_input(
     }
 }
 
+// ============================================================================
+// Single-pass row-of-maps input (`rows_input`, wired by Wave 2's `array_from_rows`)
+// ============================================================================
+
+#[allow(dead_code)]
+struct DecimalColData<D: NativeDecimalType> {
+    data: BufferMut<D>,
+    valid: LazyValidity,
+    decimal: DecimalDType,
+    min_bound: D,
+    max_bound: D,
+}
+
+#[allow(dead_code)]
+impl<D: NativeDecimalType> DecimalColData<D> {
+    fn new(decimal: DecimalDType, nullable: bool, capacity: usize) -> Self {
+        let precision = usize::from(decimal.precision());
+        Self {
+            data: BufferMut::<D>::with_capacity(capacity),
+            valid: LazyValidity::new(nullable, capacity),
+            decimal,
+            min_bound: D::MIN_BY_PRECISION[precision],
+            max_bound: D::MAX_BY_PRECISION[precision],
+        }
+    }
+
+    #[inline]
+    fn push_term(
+        &mut self,
+        env: Env<'_>,
+        raw_env: *mut ErlNifEnv,
+        term: ERL_NIF_TERM,
+        raw_atoms: &RawAtoms,
+        row_idx: usize,
+    ) -> Result<(), Atom> {
+        match decode_decimal_raw::<D>(
+            env,
+            raw_env,
+            term,
+            raw_atoms,
+            self.decimal.scale(),
+            self.min_bound,
+            self.max_bound,
+        )? {
+            Some(val) => {
+                self.data.push(val);
+                self.valid.push_valid();
+                Ok(())
+            }
+            None => self.push_null(row_idx),
+        }
+    }
+
+    #[inline]
+    fn push_null(&mut self, row_idx: usize) -> Result<(), Atom> {
+        self.valid.push_null(row_idx)?;
+        self.data.push(D::default());
+        Ok(())
+    }
+
+    fn finish(self) -> ArrayRef {
+        // SAFETY: `D` is `self.decimal.canonical_values_type()`, all valid values were checked
+        // against `min_bound..=max_bound`, and `self.valid` matches `self.data.len()`.
+        unsafe {
+            DecimalArray::new_unchecked::<D>(self.data.freeze(), self.decimal, self.valid.finish())
+        }
+        .into_array()
+    }
+}
+
+#[allow(dead_code)]
+enum DecimalColBuilder {
+    I8(DecimalColData<i8>),
+    I16(DecimalColData<i16>),
+    I32(DecimalColData<i32>),
+    I64(DecimalColData<i64>),
+    I128(DecimalColData<i128>),
+    I256(DecimalColData<vortex::dtype::i256>),
+}
+
+#[allow(dead_code)]
+impl DecimalColBuilder {
+    fn new(decimal: DecimalDType, nullable: bool, capacity: usize) -> Self {
+        use vortex::dtype::DecimalType;
+        match decimal.canonical_values_type() {
+            DecimalType::I8 => Self::I8(DecimalColData::new(decimal, nullable, capacity)),
+            DecimalType::I16 => Self::I16(DecimalColData::new(decimal, nullable, capacity)),
+            DecimalType::I32 => Self::I32(DecimalColData::new(decimal, nullable, capacity)),
+            DecimalType::I64 => Self::I64(DecimalColData::new(decimal, nullable, capacity)),
+            DecimalType::I128 => Self::I128(DecimalColData::new(decimal, nullable, capacity)),
+            DecimalType::I256 => Self::I256(DecimalColData::new(decimal, nullable, capacity)),
+        }
+    }
+
+    #[inline]
+    fn push_term(
+        &mut self,
+        env: Env<'_>,
+        raw_env: *mut ErlNifEnv,
+        term: ERL_NIF_TERM,
+        raw_atoms: &RawAtoms,
+        row_idx: usize,
+    ) -> Result<(), Atom> {
+        match self {
+            Self::I8(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+            Self::I16(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+            Self::I32(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+            Self::I64(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+            Self::I128(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+            Self::I256(b) => b.push_term(env, raw_env, term, raw_atoms, row_idx),
+        }
+    }
+
+    #[inline]
+    fn push_null(&mut self, row_idx: usize) -> Result<(), Atom> {
+        match self {
+            Self::I8(b) => b.push_null(row_idx),
+            Self::I16(b) => b.push_null(row_idx),
+            Self::I32(b) => b.push_null(row_idx),
+            Self::I64(b) => b.push_null(row_idx),
+            Self::I128(b) => b.push_null(row_idx),
+            Self::I256(b) => b.push_null(row_idx),
+        }
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::I8(b) => b.finish(),
+            Self::I16(b) => b.finish(),
+            Self::I32(b) => b.finish(),
+            Self::I64(b) => b.finish(),
+            Self::I128(b) => b.finish(),
+            Self::I256(b) => b.finish(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum ColBuilder {
+    I8(BufferMut<i8>, LazyValidity, Option<ExtDTypeRef>),
+    I16(BufferMut<i16>, LazyValidity, Option<ExtDTypeRef>),
+    I32(BufferMut<i32>, LazyValidity, Option<ExtDTypeRef>),
+    I64(BufferMut<i64>, LazyValidity, Option<ExtDTypeRef>),
+    U8(BufferMut<u8>, LazyValidity, Option<ExtDTypeRef>),
+    U16(BufferMut<u16>, LazyValidity, Option<ExtDTypeRef>),
+    U32(BufferMut<u32>, LazyValidity, Option<ExtDTypeRef>),
+    U64(BufferMut<u64>, LazyValidity, Option<ExtDTypeRef>),
+    F16(BufferMut<f16>, LazyValidity),
+    F32(BufferMut<f32>, LazyValidity),
+    F64(BufferMut<f64>, LazyValidity),
+    Bool(BitBufferMut, LazyValidity),
+    VarBin {
+        builder: VarBinViewBuilder,
+        text: bool,
+        nullable: bool,
+    },
+    Uuid(BufferMut<u8>, LazyValidity, ExtDTypeRef, usize),
+    Decimal(DecimalColBuilder),
+    Generic(Box<dyn ArrayBuilder>, DType),
+}
+
+#[allow(dead_code)]
+impl ColBuilder {
+    fn new(dtype: &DType, capacity: usize) -> Self {
+        let nullable = dtype.is_nullable();
+        match dtype {
+            DType::Primitive(ptype, _) => Self::new_primitive(*ptype, nullable, capacity, None),
+            DType::Bool(_) => Self::Bool(
+                BitBufferMut::with_capacity(capacity),
+                LazyValidity::new(nullable, capacity),
+            ),
+            DType::Utf8(_) | DType::Binary(_) => Self::VarBin {
+                builder: VarBinViewBuilder::with_capacity_in(
+                    dtype.clone(),
+                    capacity,
+                    BufferAllocatorRef::statically_allocated().clone(),
+                ),
+                text: matches!(dtype, DType::Utf8(_)),
+                nullable,
+            },
+            DType::Decimal(decimal, _) => {
+                Self::Decimal(DecimalColBuilder::new(*decimal, nullable, capacity))
+            }
+            DType::Extension(ext)
+                if ext.metadata_opt::<AnyTemporal>().is_some()
+                    && matches!(ext.storage_dtype(), DType::Primitive(..)) =>
+            {
+                let ptype = ext.storage_dtype().as_ptype();
+                Self::new_primitive(ptype, nullable, capacity, Some(ext.clone()))
+            }
+            DType::Extension(ext) if is_uuid(ext) => Self::Uuid(
+                BufferMut::<u8>::with_capacity(capacity * UUID_BYTES),
+                LazyValidity::new(nullable, capacity),
+                ext.clone(),
+                0,
+            ),
+            _ => Self::Generic(
+                builder_with_capacity_in(
+                    dtype,
+                    capacity,
+                    &BufferAllocatorRef::statically_allocated(),
+                ),
+                dtype.clone(),
+            ),
+        }
+    }
+
+    fn new_primitive(
+        ptype: PType,
+        nullable: bool,
+        capacity: usize,
+        ext: Option<ExtDTypeRef>,
+    ) -> Self {
+        let valid = LazyValidity::new(nullable, capacity);
+        match ptype {
+            PType::I8 => Self::I8(BufferMut::with_capacity(capacity), valid, ext),
+            PType::I16 => Self::I16(BufferMut::with_capacity(capacity), valid, ext),
+            PType::I32 => Self::I32(BufferMut::with_capacity(capacity), valid, ext),
+            PType::I64 => Self::I64(BufferMut::with_capacity(capacity), valid, ext),
+            PType::U8 => Self::U8(BufferMut::with_capacity(capacity), valid, ext),
+            PType::U16 => Self::U16(BufferMut::with_capacity(capacity), valid, ext),
+            PType::U32 => Self::U32(BufferMut::with_capacity(capacity), valid, ext),
+            PType::U64 => Self::U64(BufferMut::with_capacity(capacity), valid, ext),
+            PType::F16 => Self::F16(BufferMut::with_capacity(capacity), valid),
+            PType::F32 => Self::F32(BufferMut::with_capacity(capacity), valid),
+            PType::F64 => Self::F64(BufferMut::with_capacity(capacity), valid),
+        }
+    }
+
+    fn is_generic(&self) -> bool {
+        matches!(self, Self::Generic(..))
+    }
+
+    #[inline]
+    fn push_term(
+        &mut self,
+        env: Env<'_>,
+        raw_env: *mut ErlNifEnv,
+        val: ERL_NIF_TERM,
+        raw_atoms: &RawAtoms,
+        row_idx: usize,
+        payload: &mut usize,
+        budget: &mut usize,
+    ) -> Result<(), Atom> {
+        macro_rules! push_signed {
+            ($data:expr, $valid:expr, $ext:expr, $T:ty) => {{
+                let temporal = $ext.as_ref().and_then(|e| e.metadata_opt::<AnyTemporal>());
+                match decode_signed_raw::<$T>(env, raw_env, val, raw_atoms, temporal.as_ref())? {
+                    Some(v) => {
+                        $data.push(v);
+                        $valid.push_valid();
+                    }
+                    None => {
+                        $valid.push_null(row_idx)?;
+                        $data.push(0);
+                    }
+                }
+                Ok(())
+            }};
+        }
+        macro_rules! push_unsigned {
+            ($data:expr, $valid:expr, $ext:expr, $T:ty) => {{
+                let temporal = $ext.as_ref().and_then(|e| e.metadata_opt::<AnyTemporal>());
+                match decode_unsigned_raw::<$T>(env, raw_env, val, raw_atoms, temporal.as_ref())? {
+                    Some(v) => {
+                        $data.push(v);
+                        $valid.push_valid();
+                    }
+                    None => {
+                        $valid.push_null(row_idx)?;
+                        $data.push(0);
+                    }
+                }
+                Ok(())
+            }};
+        }
+        macro_rules! push_float {
+            ($data:expr, $valid:expr, $T:ty) => {{
+                match decode_float_raw::<$T>(raw_env, val, raw_atoms)? {
+                    Some(v) => {
+                        $data.push(v);
+                        $valid.push_valid();
+                    }
+                    None => {
+                        $valid.push_null(row_idx)?;
+                        $data.push(<$T>::default());
+                    }
+                }
+                Ok(())
+            }};
+        }
+
+        match self {
+            Self::I8(d, v, ext) => push_signed!(d, v, ext, i8),
+            Self::I16(d, v, ext) => push_signed!(d, v, ext, i16),
+            Self::I32(d, v, ext) => push_signed!(d, v, ext, i32),
+            Self::I64(d, v, ext) => push_signed!(d, v, ext, i64),
+            Self::U8(d, v, ext) => push_unsigned!(d, v, ext, u8),
+            Self::U16(d, v, ext) => push_unsigned!(d, v, ext, u16),
+            Self::U32(d, v, ext) => push_unsigned!(d, v, ext, u32),
+            Self::U64(d, v, ext) => push_unsigned!(d, v, ext, u64),
+            Self::F16(d, v) => push_float!(d, v, f16),
+            Self::F32(d, v) => push_float!(d, v, f32),
+            Self::F64(d, v) => push_float!(d, v, f64),
+            Self::Bool(d, v) => match decode_bool_raw(val, raw_atoms)? {
+                Some(b) => {
+                    d.append(b);
+                    v.push_valid();
+                    Ok(())
+                }
+                None => {
+                    v.push_null(row_idx)?;
+                    d.append_false();
+                    Ok(())
+                }
+            },
+            Self::VarBin {
+                builder,
+                text,
+                nullable,
+            } => decode_varbin_raw(
+                env, raw_env, val, raw_atoms, *text, *nullable, payload, builder,
+            ),
+            Self::Uuid(d, v, _, len) => match decode_uuid_raw(raw_env, val, raw_atoms)? {
+                Some(uuid) => {
+                    d.extend_from_slice(&uuid);
+                    v.push_valid();
+                    *len += 1;
+                    Ok(())
+                }
+                None => {
+                    v.push_null(row_idx)?;
+                    d.extend_from_slice(&[0u8; UUID_BYTES]);
+                    *len += 1;
+                    Ok(())
+                }
+            },
+            Self::Decimal(b) => b.push_term(env, raw_env, val, raw_atoms, row_idx),
+            Self::Generic(builder, dtype) => {
+                let term = unsafe { Term::new(env, val) };
+                let scalar = scalar_input(term, dtype, budget)?;
+                builder
+                    .append_scalar(&scalar)
+                    .map_err(|_| atoms::schema_mismatch())
+            }
+        }
+    }
+
+    #[inline]
+    fn push_null(&mut self, row_idx: usize, budget: &mut usize) -> Result<(), Atom> {
+        match self {
+            Self::I8(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::I16(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::I32(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::I64(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::U8(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::U16(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::U32(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::U64(d, v, _) => {
+                v.push_null(row_idx)?;
+                d.push(0);
+                Ok(())
+            }
+            Self::F16(d, v) => {
+                v.push_null(row_idx)?;
+                d.push(f16::default());
+                Ok(())
+            }
+            Self::F32(d, v) => {
+                v.push_null(row_idx)?;
+                d.push(0.0);
+                Ok(())
+            }
+            Self::F64(d, v) => {
+                v.push_null(row_idx)?;
+                d.push(0.0);
+                Ok(())
+            }
+            Self::Bool(d, v) => {
+                v.push_null(row_idx)?;
+                d.append_false();
+                Ok(())
+            }
+            Self::VarBin {
+                builder, nullable, ..
+            } => {
+                if !*nullable {
+                    return Err(atoms::schema_mismatch());
+                }
+                builder.append_null();
+                Ok(())
+            }
+            Self::Uuid(d, v, _, len) => {
+                v.push_null(row_idx)?;
+                d.extend_from_slice(&[0u8; UUID_BYTES]);
+                *len += 1;
+                Ok(())
+            }
+            Self::Decimal(b) => b.push_null(row_idx),
+            Self::Generic(builder, dtype) => {
+                *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
+                if !dtype.is_nullable() {
+                    return Err(atoms::schema_mismatch());
+                }
+                builder.append_null();
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef, Atom> {
+        fn wrap_ext(storage: ArrayRef, ext: Option<ExtDTypeRef>) -> Result<ArrayRef, Atom> {
+            match ext {
+                Some(ext) => ExtensionArray::try_new(ext, storage)
+                    .map(IntoArray::into_array)
+                    .map_err(|_| atoms::schema_mismatch()),
+                None => Ok(storage),
+            }
+        }
+        match self {
+            Self::I8(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::I16(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::I32(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::I64(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::U8(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::U16(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::U32(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::U64(d, v, ext) => wrap_ext(
+                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
+                ext,
+            ),
+            Self::F16(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
+            Self::F32(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
+            Self::F64(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
+            Self::Bool(d, v) => Ok(BoolArray::new(d.freeze(), v.finish()).into_array()),
+            Self::VarBin { mut builder, .. } => Ok(builder.finish_into_varbinview().into_array()),
+            Self::Uuid(d, v, ext, len) => {
+                let bytes = PrimitiveArray::new(d.freeze(), Validity::NonNullable).into_array();
+                FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, v.finish(), len)
+                    .and_then(|storage| ExtensionArray::try_new(ext, storage.into_array()))
+                    .map(IntoArray::into_array)
+                    .map_err(|_| atoms::schema_mismatch())
+            }
+            Self::Decimal(b) => Ok(b.finish()),
+            Self::Generic(mut builder, _) => Ok(builder.finish()),
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct RowColumn {
+    name: String,
+    bin_key: ERL_NIF_TERM,
+    atom_key: Option<ERL_NIF_TERM>,
+    prefer_atom: bool,
+    builder: ColBuilder,
+}
+
+/// Decodes a BEAM list of row maps directly into a `StructArray` in a single pass,
+/// using pre-encoded binary/existing-atom keys and raw `enif_*` typed column builders.
+/// Wired into `#[rustler::nif] fn array_from_rows` in Wave 2.
+#[allow(dead_code)]
+pub fn rows_input(
+    env: Env<'_>,
+    rows: Term<'_>,
+    schema: Vec<(String, DType)>,
+    missing_nil: bool,
+    budget: &mut usize,
+    max_rows: usize,
+) -> Result<ArrayRef, (Atom, Option<String>, usize)> {
+    if schema.is_empty() {
+        return Err((atoms::schema_mismatch(), None, 0));
+    }
+    if schema.len() > MAX_FIELDS {
+        return Err((atoms::resource_limit(), None, 0));
+    }
+    let raw_env = env.as_c_arg();
+    let mut raw_len: u32 = 0;
+    if unsafe { enif_get_list_length(raw_env, rows.as_c_arg(), &mut raw_len) } == 0 {
+        return Err((atoms::schema_mismatch(), None, 0));
+    }
+    let len = raw_len as usize;
+    if len > max_rows || len > MAX_INPUT_ROWS {
+        return Err((atoms::resource_limit(), None, 0));
+    }
+    let total_cells = schema
+        .len()
+        .checked_mul(len)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| (atoms::resource_limit(), None, 0))?;
+    if total_cells > *budget {
+        return Err((atoms::resource_limit(), None, 0));
+    }
+
+    let mut seen_names = std::collections::HashSet::with_capacity(schema.len());
+    let mut columns = Vec::with_capacity(schema.len());
+    let mut fast_cols = 0usize;
+    for (name, col_dtype) in schema {
+        if !seen_names.insert(name.clone()) || name.len() > 4096 {
+            return Err((atoms::schema_mismatch(), None, 0));
+        }
+        let bin_key = binary(env, name.as_bytes()).as_c_arg();
+        let atom_key = Atom::existing_from_str(env, &name).ok().map(Atom::as_c_arg);
+        let builder = ColBuilder::new(&col_dtype, len);
+        if !builder.is_generic() {
+            fast_cols += 1;
+        }
+        columns.push(RowColumn {
+            name,
+            bin_key,
+            atom_key,
+            prefer_atom: false,
+            builder,
+        });
+    }
+
+    // Charge all fast-path columns upfront; generic columns charge inside `scalar_input`.
+    let fast_cost = fast_cols
+        .checked_mul(len)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| (atoms::resource_limit(), None, 0))?;
+    *budget = budget
+        .checked_sub(fast_cost)
+        .ok_or_else(|| (atoms::resource_limit(), None, 0))?;
+
+    let raw_atoms = RawAtoms::get();
+    let struct_key = atoms::__struct__().as_c_arg();
+    let ncols = columns.len();
+    let mut list = rows.as_c_arg();
+    let mut row: ERL_NIF_TERM = 0;
+    let mut payload = 0usize;
+
+    for row_idx in 0..len {
+        let ok = unsafe { enif_get_list_cell(raw_env, list, &mut row, &mut list) };
+        debug_assert_ne!(ok, 0);
+
+        let mut map_size: usize = 0;
+        if unsafe { enif_get_map_size(raw_env, row, &mut map_size) } == 0 {
+            return Err((atoms::schema_mismatch(), None, row_idx));
+        }
+        let mut dummy: ERL_NIF_TERM = 0;
+        if unsafe { enif_get_map_value(raw_env, row, struct_key, &mut dummy) } != 0 {
+            return Err((atoms::schema_mismatch(), None, row_idx));
+        }
+        if !missing_nil && map_size != ncols {
+            return Err((atoms::schema_mismatch(), None, row_idx));
+        }
+
+        let mut found = 0usize;
+        for col in &mut columns {
+            let mut val: ERL_NIF_TERM = 0;
+            let present = if col.prefer_atom {
+                if let Some(ak) = col.atom_key
+                    && unsafe { enif_get_map_value(raw_env, row, ak, &mut val) } != 0
+                {
+                    true
+                } else {
+                    (unsafe { enif_get_map_value(raw_env, row, col.bin_key, &mut val) }) != 0
+                }
+            } else if unsafe { enif_get_map_value(raw_env, row, col.bin_key, &mut val) } != 0 {
+                true
+            } else if let Some(ak) = col.atom_key
+                && unsafe { enif_get_map_value(raw_env, row, ak, &mut val) } != 0
+            {
+                col.prefer_atom = true;
+                true
+            } else {
+                false
+            };
+            if present {
+                found += 1;
+                col.builder
+                    .push_term(env, raw_env, val, &raw_atoms, row_idx, &mut payload, budget)
+                    .map_err(|code| (code, Some(col.name.clone()), row_idx))?;
+            } else if missing_nil {
+                col.builder
+                    .push_null(row_idx, budget)
+                    .map_err(|code| (code, Some(col.name.clone()), row_idx))?;
+            } else {
+                return Err((atoms::schema_mismatch(), Some(col.name.clone()), row_idx));
+            }
+        }
+        if found != map_size {
+            return Err((atoms::schema_mismatch(), None, row_idx));
+        }
+    }
+
+    *budget = budget
+        .checked_sub(payload)
+        .ok_or_else(|| (atoms::resource_limit(), None, 0))?;
+
+    let mut names = Vec::with_capacity(ncols);
+    let mut children = Vec::with_capacity(ncols);
+    for col in columns {
+        let array = col
+            .builder
+            .finish()
+            .map_err(|code| (code, Some(col.name.clone()), 0))?;
+        names.push(col.name);
+        children.push(array);
+    }
+
+    StructArray::try_new(
+        FieldNames::from_iter(names.iter().map(String::as_str)),
+        children,
+        len,
+        Nullability::NonNullable.into(),
+    )
+    .map(IntoArray::into_array)
+    .map_err(|_| (atoms::schema_mismatch(), None, 0))
+}
+
 fn encode_float(env: Env<'_>, value: f64) -> Term<'_> {
-    if value.is_nan() {
-        atoms::nan().encode(env)
-    } else if value == f64::INFINITY {
-        atoms::infinity().encode(env)
-    } else if value == f64::NEG_INFINITY {
-        atoms::neg_infinity().encode(env)
-    } else {
+    if value.is_finite() {
         value.encode(env)
+    } else if value.is_nan() {
+        atoms::nan().encode(env)
+    } else if value.is_sign_positive() {
+        atoms::infinity().encode(env)
+    } else {
+        atoms::neg_infinity().encode(env)
     }
 }
 
@@ -812,11 +2023,12 @@ fn decode_unit(term: Term) -> Result<TimeUnit, Atom> {
 }
 
 pub fn unscaled_input(term: Term) -> Result<i256, Atom> {
+    let mut v: i64 = 0;
+    if unsafe { enif_get_int64(term.get_env().as_c_arg(), term.as_c_arg(), &mut v) } != 0 {
+        return Ok(i256::from(v));
+    }
     if !term.is_integer() {
         return Err(atoms::schema_mismatch());
-    }
-    if let Ok(value) = term.decode::<i64>() {
-        return Ok(i256::from(value));
     }
     // SMALL_BIG_EXT is the Erlang external form of integers below 256 magnitude bytes.
     // Vortex decimals use at most 32 of those bytes.
@@ -848,7 +2060,7 @@ fn unscaled_output<'a>(env: Env<'a>, value: &DecimalValue) -> Result<Term<'a>, A
         return Err(atoms::internal());
     };
     let value: i256 = value.into();
-    let sign = u8::from(value.is_negative());
+    let sign = if value.is_negative() { 1u8 } else { 0u8 };
     let absolute = if sign == 1 {
         value.wrapping_neg()
     } else {

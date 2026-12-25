@@ -27,6 +27,22 @@ pub struct File {
 #[rustler::resource_impl]
 impl Resource for File {}
 
+pub(crate) struct EncodedFile(pub(crate) ResourceArc<File>);
+
+impl std::panic::UnwindSafe for EncodedFile {}
+impl std::panic::RefUnwindSafe for EncodedFile {}
+
+impl Encoder for EncodedFile {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        (
+            self.0.clone(),
+            self.0.rows,
+            convert::schema(env, &self.0.dtype, 0),
+        )
+            .encode(env)
+    }
+}
+
 impl File {
     pub fn new(
         inner: VortexFile,
@@ -121,7 +137,11 @@ fn file_open_path(
             .open(reader.clone())
             .await
             .map_err(read_error)?;
-        Ok(File::new(file, reader, Some(engine::LOCAL_TAKE_SPLITS)))
+        Ok(EncodedFile(File::new(
+            file,
+            reader,
+            Some(engine::LOCAL_TAKE_SPLITS),
+        )))
     })
 }
 
@@ -140,16 +160,52 @@ fn file_open_buffer(
         async move {
             let session = &request::executor()?.session;
             let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
-            Ok(File::new(
+            Ok(EncodedFile(File::new(
                 file,
                 Arc::new(bytes),
                 Some(engine::LOCAL_TAKE_SPLITS),
-            ))
+            )))
         }
     })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
+fn file_open_buffer_sync(bytes: Binary<'_>) -> Result<EncodedFile, Atom> {
+    request::caught(|| {
+        if bytes.len() > convert::MAX_INPUT_BYTES {
+            return Err(atoms::resource_limit());
+        }
+        let session = &request::executor()?.session;
+        let bytes = ByteBuffer::copy_from(bytes.as_slice());
+        let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
+        Ok(EncodedFile(File::new(
+            file,
+            Arc::new(bytes),
+            Some(engine::LOCAL_TAKE_SPLITS),
+        )))
+    })
+}
+
+#[rustler::nif]
+fn file_count_unfiltered(
+    file: ResourceArc<File>,
+    range: Option<(u64, u64)>,
+    limit: Option<u64>,
+) -> Result<u64, Atom> {
+    let lease = file.lease()?;
+    let total = lease.row_count();
+    let rows = match range {
+        None => total,
+        Some((start, count)) => {
+            let clamped_start = start.min(total);
+            let clamped_end = start.saturating_add(count).min(total);
+            clamped_end - clamped_start
+        }
+    };
+    Ok(rows.min(limit.unwrap_or(u64::MAX)))
+}
+
+#[rustler::nif]
 fn file_info(env: Env<'_>, file: ResourceArc<File>) -> (u64, Term<'_>) {
     (file.rows, convert::schema(env, &file.dtype, 0))
 }

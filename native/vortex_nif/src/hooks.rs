@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
+use futures::future::BoxFuture;
 use rustler::{Atom, LocalPid, OwnedEnv, Resource, ResourceArc};
 use tokio::sync::Notify;
 
@@ -68,6 +69,14 @@ impl Gate {
     }
 }
 
+/// Fast check for whether any test barrier is currently armed.
+#[inline]
+pub fn is_armed() -> bool {
+    ANY_ARMED.load(Ordering::Acquire)
+}
+
+#[cold]
+#[inline(never)]
 fn take(stage: Stage) -> Option<ResourceArc<Gate>> {
     if !ANY_ARMED.load(Ordering::Acquire) {
         return None;
@@ -90,15 +99,20 @@ fn take(stage: Stage) -> Option<ResourceArc<Gate>> {
 }
 
 /// Parks an async task at `stage` when a test armed it.
-pub async fn barrier(stage: Stage) {
-    let Some(gate) = take(stage) else { return };
-    loop {
-        let notified = gate.notify.notified();
-        if gate.is_open() {
-            return;
+/// Returns a boxed future so caller state machines remain compact when no barrier is armed.
+#[cold]
+#[inline(never)]
+pub fn barrier(stage: Stage) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let Some(gate) = take(stage) else { return };
+        loop {
+            let notified = gate.notify.notified();
+            if gate.is_open() {
+                return;
+            }
+            notified.await;
         }
-        notified.await;
-    }
+    })
 }
 
 /// Parks a blocking thread at `stage` when a test armed it.

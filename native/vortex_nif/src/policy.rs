@@ -123,13 +123,23 @@ fn edition_session(edition: EditionId) -> Result<VortexSession, Atom> {
     Ok(session)
 }
 
+fn parse_edition(name: &str) -> Option<EditionId> {
+    match name {
+        "core2025.05.0" => Some(CORE_2025_05_0),
+        "core2025.06.0" => Some(CORE_2025_06_0),
+        "core2025.10.0" => Some(CORE_2025_10_0),
+        "core2026.08.0" => Some(CORE_2026_08_0),
+        "core2026.08.1" => Some(CORE_2026_08_1),
+        "core2026.08.2" => Some(CORE_2026_08_2),
+        "core2026.08.3" => Some(CORE_2026_08_3),
+        _ => None,
+    }
+}
+
 impl Policy {
     pub fn decode(settings: Settings) -> Result<Self, Atom> {
         let (edition, compression, rows, bytes, columns, unknown_extensions, metadata) = settings;
-        let edition = EDITIONS
-            .into_iter()
-            .find(|id| id.to_string() == edition)
-            .ok_or_else(atoms::unsupported_operation)?;
+        let edition = parse_edition(&edition).ok_or_else(atoms::unsupported_operation)?;
         if rows == 0 || rows > 1_000_000 || bytes == 0 || columns.len() > MAX_COLUMN_OVERRIDES {
             return Err(atoms::resource_limit());
         }
@@ -216,4 +226,17 @@ fn writer_policies(env: Env<'_>) -> Term<'_> {
         vec![atoms::default(), atoms::compact(), atoms::none()],
     )
         .encode(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edition_names_match_display() {
+        for id in EDITIONS {
+            assert_eq!(parse_edition(&id.to_string()), Some(id));
+        }
+        assert_eq!(parse_edition("core2099.01.0"), None);
+    }
 }

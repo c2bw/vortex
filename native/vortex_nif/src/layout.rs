@@ -6,7 +6,7 @@
 //! scan (see `array_tree`).
 
 use crate::request::caught;
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{self, Display, Formatter, Write};
 
 use rustler::{Atom, Encoder, Env, ResourceArc, Term};
 use vortex::array::stats::Precision;
@@ -22,6 +22,42 @@ struct Metadata<'a>(&'a LayoutRef);
 impl Display for Metadata<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.0.metadata_fmt(f)
+    }
+}
+
+/// Formatter sink that stops accepting bytes once `limit` is reached, preventing unbounded
+/// intermediate allocations when formatting large layout metadata.
+struct BoundedWriter {
+    buf: String,
+    limit: usize,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: String::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            return Err(fmt::Error);
+        }
+        if s.len() <= remaining {
+            self.buf.push_str(s);
+            Ok(())
+        } else {
+            let mut cut = remaining;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.buf.push_str(&s[..cut]);
+            Err(fmt::Error)
+        }
     }
 }
 
@@ -41,14 +77,9 @@ impl<'a> Walk<'a, '_> {
         let id = self.next_id;
         self.next_id += 1;
 
-        let mut metadata = Metadata(layout).to_string();
-        if metadata.len() > MAX_METADATA_BYTES {
-            let mut cut = MAX_METADATA_BYTES;
-            while !metadata.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            metadata.truncate(cut);
-        }
+        let mut writer = BoundedWriter::new(MAX_METADATA_BYTES);
+        let _ = write!(writer, "{}", Metadata(layout));
+        let metadata = writer.buf;
 
         let segments: Vec<Term> = layout
             .segment_ids()

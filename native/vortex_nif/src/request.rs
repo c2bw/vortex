@@ -1,13 +1,18 @@
 use std::future::Future;
+use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use rustler::{Atom, Encoder, Env, LocalPid, Monitor, OwnedEnv, Resource, ResourceArc, Term};
+use rustler::sys::{ErlNifEnv, enif_alloc_env, enif_free_env, enif_send};
+use rustler::{Atom, Encoder, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use vortex::session::VortexSession;
 
 use crate::hooks::{self, Fault, Stage};
@@ -16,6 +21,37 @@ use crate::{atoms, engine, stats};
 const PENDING: u8 = 0;
 const CANCELLED: u8 = 1;
 const FINISHED: u8 = 2;
+const ABANDONED: u8 = 3;
+
+struct RawEnv(*mut ErlNifEnv);
+
+impl Drop for RawEnv {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `enif_alloc_env` and has not been freed yet.
+        unsafe { enif_free_env(self.0) };
+    }
+}
+
+/// Sends `message` to `recipient` from a non-BEAM worker thread without `OwnedEnv`'s
+/// two `Arc` allocations and redundant `enif_clear_env`.
+fn send_reply<T: Encoder>(recipient: &LocalPid, message: T) {
+    // SAFETY: `enif_alloc_env` may be called from any thread.
+    let c_env = unsafe { enif_alloc_env() };
+    if c_env.is_null() {
+        return;
+    }
+    let raw = RawEnv(c_env);
+    let marker = ();
+    // SAFETY: `raw.0` is a fresh process-independent environment valid until `raw` drops,
+    // and `&marker` provides a unique lifetime for `env`.
+    let env = unsafe { Env::new(&marker, raw.0) };
+    let msg = message.encode(env).as_c_arg();
+    // SAFETY: Called from a non-BEAM Tokio worker thread; `raw.0` holds `msg`.
+    unsafe {
+        enif_send(ptr::null_mut(), recipient.as_c_arg(), raw.0, msg);
+    }
+    drop(raw);
+}
 /// Runs a computation on data that may be damaged. A panic in a decoder becomes an error, as it
 /// does for jobs.
 pub fn caught<T>(work: impl FnOnce() -> Result<T, Atom>) -> Result<T, Atom> {
@@ -89,7 +125,7 @@ fn take_panics() -> Vec<String> {
 /// it overruns by one step at most.
 pub struct Watch {
     until: Option<Instant>,
-    cancelled: Option<Arc<AtomicBool>>,
+    cancelled: Option<CancelFlag>,
 }
 
 impl Watch {
@@ -133,12 +169,73 @@ const DEFAULT_MAX_WORKERS: usize = 8;
 pub struct Executor {
     pub runtime: Runtime,
     pub session: VortexSession,
-    permits: Arc<Semaphore>,
-    queue: Queue,
+    permits: Semaphore,
+    queue: StaticQueue,
     workers: usize,
 }
 
-/// Counts requests waiting for admission and bounds how many may wait.
+/// Counts requests waiting for admission on the `'static` process executor without `Arc` wrapping.
+struct StaticQueue {
+    waiting: AtomicUsize,
+    limit: usize,
+}
+
+struct StaticWaiting(&'static AtomicUsize);
+
+impl StaticQueue {
+    fn new(limit: usize) -> Self {
+        Self {
+            waiting: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    fn enter(&'static self) -> Option<StaticWaiting> {
+        self.waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                (waiting < self.limit).then_some(waiting + 1)
+            })
+            .ok()
+            .map(|_| StaticWaiting(&self.waiting))
+    }
+}
+
+impl Drop for StaticWaiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Admission claim on the `'static` process executor (no `Arc` refcount traffic).
+enum StaticAdmission {
+    Admitted(SemaphorePermit<'static>),
+    Queued(&'static Semaphore, StaticWaiting),
+}
+
+impl StaticAdmission {
+    fn request(executor: &'static Executor) -> Option<Self> {
+        match executor.permits.try_acquire() {
+            Ok(permit) => Some(Self::Admitted(permit)),
+            Err(_) => executor
+                .queue
+                .enter()
+                .map(|place| Self::Queued(&executor.permits, place)),
+        }
+    }
+
+    async fn wait(self) -> Result<SemaphorePermit<'static>, Atom> {
+        match self {
+            Self::Admitted(permit) => Ok(permit),
+            Self::Queued(permits, _place) => permits.acquire().await.map_err(|_| atoms::internal()),
+        }
+    }
+}
+
+/// Counts requests waiting for admission and bounds how many may wait (for per-session `Limiter`).
 struct Queue {
     waiting: Arc<AtomicUsize>,
     limit: usize,
@@ -293,8 +390,8 @@ pub fn load(_env: Env, info: rustler::Term) -> bool {
         .set(Executor {
             runtime,
             session,
-            permits: Arc::new(Semaphore::new(CAPACITY)),
-            queue: Queue::new(max_queued),
+            permits: Semaphore::new(CAPACITY),
+            queue: StaticQueue::new(max_queued),
             workers,
         })
         .is_ok()
@@ -302,9 +399,22 @@ pub fn load(_env: Env, info: rustler::Term) -> bool {
 
 pub struct Job {
     state: AtomicU8,
-    cancelled_flag: Arc<AtomicBool>,
+    cancelled_flag: AtomicBool,
     cancelled: Notify,
     _tracked: stats::Tracked,
+}
+
+/// Lightweight handle to a `Job`'s inline cancellation flag (no separate `Arc<AtomicBool>` alloc).
+#[derive(Clone)]
+pub struct CancelFlag(ResourceArc<Job>);
+
+impl Deref for CancelFlag {
+    type Target = AtomicBool;
+
+    #[inline]
+    fn deref(&self) -> &AtomicBool {
+        &self.0.cancelled_flag
+    }
 }
 
 impl Job {
@@ -318,6 +428,112 @@ impl Job {
             stats::CANCELLATIONS.fetch_add(1, Ordering::Relaxed);
             self.cancelled.notify_one();
         }
+    }
+
+    /// Transitions `PENDING | CANCELLED -> ABANDONED` so the worker skips sending a reply.
+    /// Returns `true` if the reply is suppressed, or `false` if already `FINISHED` (reply sent).
+    pub fn abandon(&self) -> bool {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                PENDING | CANCELLED => {
+                    match self.state.compare_exchange_weak(
+                        current,
+                        ABANDONED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.cancelled_flag.store(true, Ordering::Release);
+                            if current == PENDING {
+                                stats::CANCELLATIONS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.cancelled.notify_one();
+                            self.cancelled.notify_waiters();
+                            return true;
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
+                ABANDONED => return true,
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Polls `work` once before allocating/registering a Tokio `Sleep` timer and `Notify` waiter.
+/// Fast operations that complete on their first poll pay zero timer-wheel and waiter overhead.
+struct TimedWork<'a, F> {
+    work: F,
+    job: &'a Job,
+    timeout_ms: u64,
+    sleep: Option<tokio::time::Sleep>,
+    notified: Option<tokio::sync::futures::Notified<'a>>,
+}
+
+impl<'a, T, F> Future for TimedWork<'a, F>
+where
+    F: Future<Output = Result<T, Atom>>,
+{
+    type Output = Result<T, Atom>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `work`, `sleep`, and `notified` are structurally pinned; once pinned, none of
+        // them are moved out of `self` (`Option::insert` is only called when `is_none()`).
+        let this = unsafe { self.get_unchecked_mut() };
+
+        if this.job.state.load(Ordering::Acquire) != PENDING {
+            return Poll::Ready(Err(atoms::cancelled()));
+        }
+        if this.timeout_ms == 0 {
+            return Poll::Ready(Err(atoms::timeout()));
+        }
+
+        if let Some(notified) = this.notified.as_mut() {
+            // SAFETY: `notified` is structurally pinned inside `self`.
+            let notified = unsafe { Pin::new_unchecked(notified) };
+            if notified.poll(cx).is_ready() {
+                return Poll::Ready(Err(atoms::cancelled()));
+            }
+        }
+        if let Some(sleep) = this.sleep.as_mut() {
+            // SAFETY: `sleep` is structurally pinned inside `self`.
+            let sleep = unsafe { Pin::new_unchecked(sleep) };
+            if sleep.poll(cx).is_ready() {
+                return Poll::Ready(Err(atoms::timeout()));
+            }
+        }
+
+        // SAFETY: `work` is structurally pinned inside `self`.
+        let work = unsafe { Pin::new_unchecked(&mut this.work) };
+        if let Poll::Ready(result) = work.poll(cx) {
+            return Poll::Ready(result);
+        }
+
+        if this.notified.is_none() {
+            let notified = this.notified.insert(this.job.cancelled.notified());
+            // SAFETY: `notified` is structurally pinned inside `self` from this point on.
+            let notified = unsafe { Pin::new_unchecked(notified) };
+            if notified.poll(cx).is_ready() {
+                return Poll::Ready(Err(atoms::cancelled()));
+            }
+            if this.job.state.load(Ordering::Acquire) != PENDING {
+                return Poll::Ready(Err(atoms::cancelled()));
+            }
+        }
+        if this.sleep.is_none() {
+            let sleep = this
+                .sleep
+                .insert(tokio::time::sleep(Duration::from_millis(this.timeout_ms)));
+            // SAFETY: `sleep` is structurally pinned inside `self` from this point on.
+            let sleep = unsafe { Pin::new_unchecked(sleep) };
+            if sleep.poll(cx).is_ready() {
+                return Poll::Ready(Err(atoms::timeout()));
+            }
+        }
+
+        Poll::Pending
     }
 }
 
@@ -353,22 +569,21 @@ where
     T: Encoder + Send + 'static,
     F: Future<Output = Result<T, Atom>> + Send + 'static,
 {
-    submit_operation(env, owner, timeout_ms, None, prepare)
+    submit_operation(env, owner, timeout_ms, None, |_| prepare())
 }
 
 pub fn submit_cancellable<T, F>(
     env: Env,
     owner: LocalPid,
     timeout_ms: u64,
-    operation: impl FnOnce(Arc<AtomicBool>) -> F,
+    operation: impl FnOnce(CancelFlag) -> F,
 ) -> Result<ResourceArc<Job>, Atom>
 where
     T: Encoder + Send + 'static,
     F: Future<Output = Result<T, Atom>> + Send + 'static,
 {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    submit_operation_with_cancel(env, owner, timeout_ms, None, cancelled.clone(), || {
-        operation(cancelled)
+    submit_operation(env, owner, timeout_ms, None, |job| {
+        operation(CancelFlag(job.clone()))
     })
 }
 
@@ -402,7 +617,7 @@ where
     F: Future<Output = Result<T, Atom>> + Send + 'static,
 {
     let publishing = Arc::new(AtomicBool::new(false));
-    submit_operation(env, owner, timeout_ms, Some(publishing.clone()), || {
+    submit_operation(env, owner, timeout_ms, Some(publishing.clone()), |_| {
         operation(publishing)
     })
 }
@@ -412,36 +627,14 @@ fn submit_operation<T, F>(
     owner: LocalPid,
     timeout_ms: u64,
     publishing: Option<Arc<AtomicBool>>,
-    prepare: impl FnOnce() -> F,
-) -> Result<ResourceArc<Job>, Atom>
-where
-    T: Encoder + Send + 'static,
-    F: Future<Output = Result<T, Atom>> + Send + 'static,
-{
-    submit_operation_with_cancel(
-        env,
-        owner,
-        timeout_ms,
-        publishing,
-        Arc::new(AtomicBool::new(false)),
-        prepare,
-    )
-}
-
-fn submit_operation_with_cancel<T, F>(
-    env: Env,
-    owner: LocalPid,
-    timeout_ms: u64,
-    publishing: Option<Arc<AtomicBool>>,
-    cancelled_flag: Arc<AtomicBool>,
-    prepare: impl FnOnce() -> F,
+    prepare: impl FnOnce(&ResourceArc<Job>) -> F,
 ) -> Result<ResourceArc<Job>, Atom>
 where
     T: Encoder + Send + 'static,
     F: Future<Output = Result<T, Atom>> + Send + 'static,
 {
     let executor = executor()?;
-    let admission = Admission::request(&executor.permits, &executor.queue).ok_or_else(|| {
+    let admission = StaticAdmission::request(executor).ok_or_else(|| {
         stats::BUSY_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         atoms::busy()
     })?;
@@ -449,16 +642,18 @@ where
     let job = ResourceArc::new(Job {
         _tracked: stats::Tracked::new(stats::Kind::Job),
         state: AtomicU8::new(PENDING),
-        cancelled_flag,
+        cancelled_flag: AtomicBool::new(false),
         cancelled: Notify::new(),
     });
     let owner_monitor = job
         .monitor(Some(env), &owner)
         .ok_or_else(atoms::cancelled)?;
     let task_job = job.clone();
-    let operation = prepare();
+    let operation = prepare(&job);
     let operation = async move {
-        hooks::barrier(Stage::FirstPoll).await;
+        if hooks::is_armed() {
+            hooks::barrier(Stage::FirstPoll).await;
+        }
         if hooks::fault(Fault::TaskPanic) {
             panic!("injected native task panic");
         }
@@ -476,18 +671,22 @@ where
         // Holds the admission until the operation is dropped. The operation is not polled
         // before that, so a request that leaves the queue early has had no effect.
         let mut permit = None;
-        let work = async {
-            permit = Some(admission.wait().await?);
-            AssertUnwindSafe(operation)
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err(atoms::internal()))
-        };
-        let result = tokio::select! {
-            biased;
-            _ = task_job.cancelled.notified() => Err(atoms::cancelled()),
-            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => Err(atoms::timeout()),
-            result = work => result,
+        let result = {
+            let work = async {
+                permit = Some(admission.wait().await?);
+                AssertUnwindSafe(operation)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(atoms::internal()))
+            };
+            TimedWork {
+                work,
+                job: &task_job,
+                timeout_ms,
+                sleep: None,
+                notified: None,
+            }
+            .await
         };
         let expired = result.as_ref().is_err_and(|code| *code == atoms::timeout());
         let result = if expired && permit.is_none() {
@@ -500,28 +699,53 @@ where
             result
         };
         let op_done_us = poll_start.map(|(t, q)| (t, q, t.elapsed().as_micros()));
-        hooks::barrier(Stage::Delivery).await;
+        if hooks::is_armed() {
+            hooks::barrier(Stage::Delivery).await;
+        }
+
+        // Atomically claim terminal delivery unless the caller already abandoned the job.
+        let prev = {
+            let mut cur = task_job.state.load(Ordering::Acquire);
+            loop {
+                if cur == ABANDONED {
+                    break ABANDONED;
+                }
+                match task_job.state.compare_exchange_weak(
+                    cur,
+                    FINISHED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(p) => break p,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
 
         // Release admission after dropping the operation and before notifying the caller.
-        let result = if task_job.state.swap(FINISHED, Ordering::AcqRel) == CANCELLED {
-            Err(atoms::cancelled())
-        } else {
-            result
-        };
-        let result = result.map_err(|code| {
-            if (code == atoms::timeout() || code == atoms::cancelled() || code == atoms::internal())
-                && publishing.is_some_and(|phase| phase.load(Ordering::Acquire))
-            {
-                atoms::commit_unknown()
-            } else {
-                code
-            }
-        });
         task_job.demonitor(None, &owner_monitor);
         drop(permit);
 
-        let _ =
-            OwnedEnv::new().send_and_clear(&reply, |_| (atoms::vortex_reply(), task_job, result));
+        if prev != ABANDONED {
+            let result = if prev == CANCELLED {
+                Err(atoms::cancelled())
+            } else {
+                result
+            };
+            let result = result.map_err(|code| {
+                if (code == atoms::timeout()
+                    || code == atoms::cancelled()
+                    || code == atoms::internal())
+                    && publishing.is_some_and(|phase| phase.load(Ordering::Acquire))
+                {
+                    atoms::commit_unknown()
+                } else {
+                    code
+                }
+            });
+            send_reply(&reply, (atoms::vortex_reply(), task_job, result));
+        }
+
         if let Some((t, q_us, op_us)) = op_done_us {
             let total_us = t.elapsed().as_micros();
             eprintln!(
@@ -530,7 +754,9 @@ where
                 total_us.saturating_sub(op_us),
             );
         }
-        hooks::barrier(Stage::Teardown).await;
+        if hooks::is_armed() {
+            hooks::barrier(Stage::Teardown).await;
+        }
     });
     Ok(job)
 }
@@ -539,6 +765,15 @@ where
 fn job_cancel(job: ResourceArc<Job>) -> Atom {
     job.cancel();
     atoms::ok()
+}
+
+#[rustler::nif]
+fn job_abandon(job: ResourceArc<Job>) -> Atom {
+    if job.abandon() {
+        atoms::ok()
+    } else {
+        atoms::sent()
+    }
 }
 
 #[rustler::nif]
@@ -613,7 +848,7 @@ fn limiter_acquire(
     let job = ResourceArc::new(Job {
         _tracked: stats::Tracked::new(stats::Kind::Job),
         state: AtomicU8::new(PENDING),
-        cancelled_flag: Arc::new(AtomicBool::new(false)),
+        cancelled_flag: AtomicBool::new(false),
         cancelled: Notify::new(),
     });
     let monitor = job
@@ -629,8 +864,7 @@ fn limiter_acquire(
         };
         job.state.store(FINISHED, Ordering::Release);
         job.demonitor(None, &monitor);
-        let _ =
-            OwnedEnv::new().send_and_clear(&reply, |_| (atoms::vortex_reply(), limiter, result));
+        send_reply(&reply, (atoms::vortex_reply(), limiter, result));
     });
     Ok((atoms::queued(), None))
 }

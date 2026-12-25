@@ -5,17 +5,20 @@
 //! distinct message, so the remaining upstream failure can only be an overflow. The guard
 //! is registered in this library's sessions only; it is never persisted.
 
-use vortex::array::arrays::BoolArray;
-use vortex::array::arrays::bool::BoolArrayExt;
+use std::cmp::Ordering;
+
+use vortex::array::arrays::PrimitiveArray;
 use vortex::array::kernel::SupportsFn;
 use vortex::array::scalar_fn::{
     Arity, ChildName, EmptyOptions, ExecutionArgs, ScalarFnId, ScalarFnVTable,
 };
-use vortex::array::{ArrayRef, ExecutionCtx};
+use vortex::array::stats::{Precision, Stat, StatsProvider};
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex::dtype::DType;
 use vortex::error::{VortexResult, vortex_bail};
-use vortex::expr::{self, ArrayExprExt, Expression, ScalarFnExprExt};
-use vortex::scalar::Scalar;
+use vortex::expr::{Expression, ScalarFnExprExt};
+use vortex::mask::AllOr;
+use vortex::scalar::{PValue, Scalar, ScalarValue};
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
@@ -26,6 +29,20 @@ pub struct NonZero;
 
 pub fn non_zero(input: Expression) -> Expression {
     NonZero.new_expr(EmptyOptions, [input])
+}
+
+fn pvalue_cmp_zero(value: &PValue) -> Ordering {
+    match value {
+        PValue::U8(v) => v.cmp(&0),
+        PValue::U16(v) => v.cmp(&0),
+        PValue::U32(v) => v.cmp(&0),
+        PValue::U64(v) => v.cmp(&0),
+        PValue::I8(v) => v.cmp(&0),
+        PValue::I16(v) => v.cmp(&0),
+        PValue::I32(v) => v.cmp(&0),
+        PValue::I64(v) => v.cmp(&0),
+        _ => Ordering::Equal,
+    }
 }
 
 impl ScalarFnVTable for NonZero {
@@ -80,23 +97,45 @@ impl ScalarFnVTable for NonZero {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?;
+        if input.is_empty() {
+            return Ok(input);
+        }
         if let Some(scalar) = input.as_constant() {
             if !scalar.is_null() && *scalar == Scalar::zero_value(scalar.dtype()) {
                 vortex_bail!("{MESSAGE}");
             }
             return Ok(input);
         }
-        let zero = Scalar::zero_value(&input.dtype().as_nonnullable());
-        let test = expr::eq(expr::root(), expr::lit(zero)).bind(input.dtype())?;
-        let matches = input
-            .clone()
-            .apply_bound(&test)?
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)?;
-        if matches.true_count() > 0 {
+        let stats = input.statistics();
+        if let Precision::Exact(min) = stats.get(Stat::Min)
+            && let Some(ScalarValue::Primitive(p)) = min.value()
+            && pvalue_cmp_zero(p) == Ordering::Greater
+        {
+            return Ok(input);
+        }
+        if let Precision::Exact(max) = stats.get(Stat::Max)
+            && let Some(ScalarValue::Primitive(p)) = max.value()
+            && pvalue_cmp_zero(p) == Ordering::Less
+        {
+            return Ok(input);
+        }
+        let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+        if valid.all_false() {
+            return Ok(input);
+        }
+        let prim = input.execute::<PrimitiveArray>(ctx)?;
+        let has_zero = match_each_integer_ptype!(prim.ptype(), |T| {
+            let slice = prim.as_slice::<T>();
+            match valid.bit_buffer() {
+                AllOr::All => slice.iter().any(|&v| v == 0),
+                AllOr::None => false,
+                AllOr::Some(bits) => bits.set_indices().any(|i| slice[i] == 0),
+            }
+        });
+        if has_zero {
             vortex_bail!("{MESSAGE}");
         }
-        Ok(input)
+        Ok(prim.into_array())
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {

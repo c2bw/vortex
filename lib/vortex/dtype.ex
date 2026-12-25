@@ -330,26 +330,156 @@ defmodule Vortex.DType do
   defp infer([%module{} | _] = values, nullable), do: calendar(module, values, nullable)
   defp infer(_values, _nullable), do: :error
 
-  defp calendar(module, values, nullable) do
-    dtype =
-      case hd(values) do
-        %Date{} -> {:date, :days}
-        %Time{} -> {:time, :us}
-        %NaiveDateTime{} -> {:timestamp, :us, nil}
-        %DateTime{time_zone: "Etc/UTC"} -> {:timestamp, :us, "UTC"}
-        %DateTime{time_zone: zone} -> {:timestamp, :us, zone}
-        _ -> nil
-      end
+  defp calendar(_module, [first | rest], nullable) do
+    case first do
+      %Date{} ->
+        calendar_rest(rest, Date, nil, {:date, :days}, nullable)
 
-    zone = Map.get(hd(values), :time_zone)
-    same? = &(is_struct(&1, module) and Map.get(&1, :time_zone) == zone)
+      %Time{} ->
+        calendar_rest(rest, Time, nil, {:time, :us}, nullable)
 
-    cond do
-      is_nil(dtype) or not Enum.all?(values, &(is_nil(&1) or same?.(&1))) -> :error
-      nullable or nil in values -> {:ok, {:nullable, dtype}}
-      true -> {:ok, dtype}
+      %NaiveDateTime{} ->
+        calendar_rest(rest, NaiveDateTime, nil, {:timestamp, :us, nil}, nullable)
+
+      %DateTime{time_zone: "Etc/UTC"} ->
+        calendar_rest(rest, DateTime, "Etc/UTC", {:timestamp, :us, "UTC"}, nullable)
+
+      %DateTime{time_zone: zone} ->
+        calendar_rest(rest, DateTime, zone, {:timestamp, :us, zone}, nullable)
+
+      _ ->
+        :error
     end
   end
+
+  defp calendar_rest([], _module, _zone, dtype, false), do: {:ok, dtype}
+  defp calendar_rest([], _module, _zone, dtype, true), do: {:ok, {:nullable, dtype}}
+
+  defp calendar_rest([nil | rest], module, zone, dtype, _nullable),
+    do: calendar_rest(rest, module, zone, dtype, true)
+
+  defp calendar_rest([%DateTime{time_zone: zone} | rest], DateTime, zone, dtype, nullable),
+    do: calendar_rest(rest, DateTime, zone, dtype, nullable)
+
+  defp calendar_rest([%module{} | rest], module, nil, dtype, nullable),
+    do: calendar_rest(rest, module, nil, dtype, nullable)
+
+  defp calendar_rest(_rest, _module, _zone, _dtype, _nullable), do: :error
+
+  @doc false
+  # Single-pass schema inference over uniform row maps (missing: :error).
+  def infer_rows(rows, key_pairs, expected_size) do
+    initial = Enum.map(key_pairs, fn {key, name} -> {key, name, {false, :none}} end)
+    infer_rows_loop(rows, 0, expected_size, initial)
+  end
+
+  defp infer_rows_loop([], _idx, _size, cols), do: finish_inferred_cols(cols, [])
+
+  defp infer_rows_loop([row | rest], idx, size, cols)
+       when is_map(row) and not is_struct(row) and map_size(row) == size do
+    case update_row_cols(cols, row, []) do
+      {:ok, next_cols} -> infer_rows_loop(rest, idx + 1, size, next_cols)
+      :mismatch_keys -> {:mismatch_keys, idx}
+      {:infer_error, name, key} -> {:infer_error, name, key}
+    end
+  end
+
+  defp infer_rows_loop([_row | _rest], idx, _size, _cols), do: {:mismatch_keys, idx}
+
+  defp update_row_cols([], _row, acc), do: {:ok, :lists.reverse(acc)}
+
+  defp update_row_cols([{key, name, type} | rest], row, acc) do
+    case row do
+      %{^key => value} ->
+        case merge_value(type, value) do
+          :error -> {:infer_error, name, key}
+          next_type -> update_row_cols(rest, row, [{key, name, next_type} | acc])
+        end
+
+      _ ->
+        :mismatch_keys
+    end
+  end
+
+  defp finish_inferred_cols([], acc), do: {:ok, :lists.reverse(acc)}
+
+  defp finish_inferred_cols([{key, name, type} | rest], acc) do
+    case dtype_of(type) do
+      {:ok, dtype} -> finish_inferred_cols(rest, [{name, dtype} | acc])
+      :error -> {:infer_error, name, key}
+    end
+  end
+
+  @doc false
+  # Single-pass schema inference over sparse row maps (missing: nil).
+  def infer_filled_rows(rows), do: infer_filled_loop(rows, 0, %{})
+
+  defp infer_filled_loop([], total, acc) do
+    if map_size(acc) == 0 do
+      :no_keys
+    else
+      acc
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.reduce_while([], fn {name, {key, {nullable?, kind}, seen}}, fields ->
+        case dtype_of({nullable? or seen < total, kind}) do
+          {:ok, dtype} -> {:cont, [{name, dtype} | fields]}
+          :error -> {:halt, {:infer_error, name, key}}
+        end
+      end)
+      |> case do
+        {:infer_error, _, _} = error -> error
+        fields -> {:ok, :lists.reverse(fields)}
+      end
+    end
+  end
+
+  defp infer_filled_loop([row | rest], idx, acc) when is_map(row) and not is_struct(row) do
+    case merge_filled_row(Map.to_list(row), acc) do
+      {:ok, next_acc} -> infer_filled_loop(rest, idx + 1, next_acc)
+      error -> error
+    end
+  end
+
+  defp infer_filled_loop([_row | _rest], idx, _acc), do: {:not_map, idx}
+
+  defp merge_filled_row([], acc), do: {:ok, acc}
+
+  defp merge_filled_row([{key, value} | rest], acc) do
+    name = Vortex.Options.name!(key)
+
+    if not String.valid?(name) do
+      {:bad_name, "a column name is not valid UTF-8"}
+    else
+      case acc do
+        %{^name => {^key, type, seen}} ->
+          case merge_value(type, value) do
+            :error -> {:infer_error, name, key}
+            next_type -> merge_filled_row(rest, %{acc | name => {key, next_type, seen + 1}})
+          end
+
+        %{^name => {_other_key, _type, _seen}} ->
+          {:bad_name, "a column name appears twice"}
+
+        _ ->
+          case merge_value({false, :none}, value) do
+            :error -> {:infer_error, name, key}
+            next_type -> merge_filled_row(rest, Map.put(acc, name, {key, next_type, 1}))
+          end
+      end
+    end
+  end
+
+  defp merge_value({_, :i64} = t, v) when is_integer(v), do: t
+  defp merge_value({_, :f64} = t, v) when is_float(v), do: t
+  defp merge_value({_, :utf8} = t, v) when is_binary(v), do: t
+  defp merge_value({_, :bool} = t, v) when is_boolean(v), do: t
+  defp merge_value({true, _} = t, nil), do: t
+  defp merge_value({false, kind}, nil), do: {true, kind}
+  defp merge_value({n, :none}, v) when is_integer(v), do: {n, :i64}
+  defp merge_value({n, :none}, v) when is_float(v), do: {n, :f64}
+  defp merge_value({n, :none}, v) when is_binary(v), do: {n, :utf8}
+  defp merge_value({n, :none}, v) when is_boolean(v), do: {n, :bool}
+  defp merge_value(type, value), do: merge(type, type_of(value))
 
   for {name, guard, dtype} <- [
         {:floats, :is_float, :f64},
@@ -403,13 +533,19 @@ defmodule Vortex.DType do
 
   # Columns by name, of which a read may have selected only some.
   defp converter({:columns, fields}) do
-    converters = Map.new(fields, fn {name, dtype} -> {name, converter(dtype)} end)
+    case for {name, dtype} <- fields, convert = converter(dtype), do: {name, convert} do
+      [] ->
+        nil
 
-    fn columns ->
-      Map.new(columns, fn {name, values} ->
-        convert = converters[name]
-        {name, if(convert, do: convert.(values), else: values)}
-      end)
+      converters ->
+        fn columns ->
+          Enum.reduce(converters, columns, fn {name, convert}, acc ->
+            case acc do
+              %{^name => values} -> %{acc | name => convert.(values)}
+              _ -> acc
+            end
+          end)
+        end
     end
   end
 

@@ -17,7 +17,12 @@ defmodule Vortex.Cursor do
   @doc "Requests the next batch or returns `:eof`."
   @spec next(t(), keyword()) :: {:ok, Array.t()} | :eof | {:error, Error.t()}
   def next(%__MODULE__{reference: reference} = cursor, opts \\ []) do
-    timeout = Options.request!(opts)[:timeout]
+    timeout =
+      case opts do
+        [] -> 30_000
+        [timeout: t] when is_integer(t) and t >= 1 and t <= 3_600_000 -> t
+        _ -> Options.request!(opts)[:timeout]
+      end
 
     # Rows that are already decoded need no native job.
     result =

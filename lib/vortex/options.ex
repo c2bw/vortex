@@ -4,23 +4,53 @@ defmodule Vortex.Options do
   @default_limits [max_rows: 1_000_000, max_bytes: 64 * 1024 * 1024]
   @max_uint64 18_446_744_073_709_551_615
 
+  def validate!([], defaults), do: defaults
+
   def validate!(options, defaults) do
-    options = Keyword.validate!(options, defaults)
-
-    if length(options) != length(Enum.uniq_by(options, &elem(&1, 0))) do
-      raise ArgumentError, "duplicate options are not allowed"
-    end
-
-    options
+    validated = Keyword.validate!(options, defaults)
+    check_no_duplicates!(options)
+    validated
   end
 
-  def request!(options, defaults \\ []) do
-    options = validate!(options, [timeout: 30_000] ++ defaults)
+  defp check_no_duplicates!([_]), do: :ok
+  defp check_no_duplicates!([{k1, _}, {k2, _}]) when k1 != k2, do: :ok
+
+  defp check_no_duplicates!([{k1, _}, {k2, _}, {k3, _}])
+       when k1 != k2 and k1 != k3 and k2 != k3,
+       do: :ok
+
+  defp check_no_duplicates!([{_, _}, {_, _}]), do: duplicate!()
+  defp check_no_duplicates!([{_, _}, {_, _}, {_, _}]), do: duplicate!()
+
+  defp check_no_duplicates!(options) do
+    Enum.reduce(options, MapSet.new(), fn {key, _}, seen ->
+      if MapSet.member?(seen, key), do: duplicate!(), else: MapSet.put(seen, key)
+    end)
+
+    :ok
+  end
+
+  defp duplicate!, do: raise(ArgumentError, "duplicate options are not allowed")
+
+  def request!(options, defaults \\ [])
+  def request!([], []), do: [timeout: 30_000]
+
+  def request!([timeout: t], []) when is_integer(t) and t >= 1 and t <= 3_600_000,
+    do: [timeout: t]
+
+  def request!(options, defaults) do
+    options = validate!(options, [{:timeout, 30_000} | defaults])
     uint!(options[:timeout], :timeout, 1, 3_600_000)
     options
   end
 
-  def limits!(options, additional \\ []) do
+  def limits!(options, additional \\ [])
+  def limits!([], []), do: {{1_000_000, 64 * 1024 * 1024}, @default_limits}
+
+  def limits!([], additional),
+    do: {{1_000_000, 64 * 1024 * 1024}, @default_limits ++ additional}
+
+  def limits!(options, additional) do
     options = validate!(options, @default_limits ++ additional)
 
     limits = {

@@ -1,23 +1,29 @@
 use crate::request::guarded;
+use std::ffi::c_int;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 
 use futures::{FutureExt, StreamExt};
+use rustler::sys::{
+    ERL_NIF_TERM, ErlNifBinary, enif_get_int64, enif_get_list_cell, enif_get_list_length,
+    enif_get_tuple, enif_get_uint64, enif_inspect_binary,
+};
 use rustler::{Atom, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tokio::sync::{Notify, Semaphore, mpsc};
-use vortex::array::ArrayRef;
 use vortex::array::stream::SendableArrayStream;
+use vortex::array::{ArrayRef, VortexSessionExecute};
 use vortex::dtype::Nullability;
 use vortex::expr::{BoundExpression, bound::pack as bound_pack, root};
 use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 
-use crate::compact::compact_sparse;
+use crate::compact::compact_sparse_with_bytes;
 use crate::expr::{Compiler, Failure};
 use crate::local::{File, engine_error, read_error};
 use crate::selection::Selection;
-use crate::{Array, atoms, convert, engine, request, stats};
+use crate::{EncodedArray, atoms, convert, engine, request, stats};
 
 pub struct Plan {
     file: ResourceArc<File>,
@@ -114,7 +120,7 @@ fn compile(
     }))
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn scan_dtype(env: Env<'_>, plan: ResourceArc<Plan>) -> Term<'_> {
     convert::schema(env, plan.projection.dtype(), 0)
 }
@@ -158,21 +164,135 @@ pub struct PreparedSelection(Selection);
 #[rustler::resource_impl]
 impl Resource for PreparedSelection {}
 
-/// Decodes an Elixir list of non-negative integers in a single `ListIterator` pass after one
-/// `list_length` check (which also validates proper-list structure and row limits upfront).
+/// Decodes row indices from an Elixir list, a native-endian `u64` binary, or a
+/// `{:range, first, count, step}` tuple directly into a pre-sized `Vec<u64>`.
 pub fn decode_indices_fast(indices: Term, limits: (u64, u64)) -> Result<Vec<u64>, Atom> {
-    let len = indices.list_length().map_err(|_| atoms::out_of_bounds())?;
-    if len > 1_000_000 {
-        return Err(atoms::resource_limit());
+    let raw_env = indices.get_env().as_c_arg();
+    let raw_term = indices.as_c_arg();
+
+    // 1. Elixir list of non-negative integers.
+    let mut raw_len: u32 = 0;
+    if unsafe { enif_get_list_length(raw_env, raw_term, &mut raw_len) } != 0 {
+        let len = raw_len as usize;
+        if len > 1_000_000 {
+            return Err(atoms::resource_limit());
+        }
+        Selection::check_index_budget(len, limits).map_err(engine_error)?;
+        let mut out = Vec::<u64>::with_capacity(len);
+        let spare = &mut out.spare_capacity_mut()[..len];
+        let mut list = raw_term;
+        let mut head: ERL_NIF_TERM = 0;
+        for slot in spare.iter_mut() {
+            let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
+            debug_assert_ne!(ok, 0);
+            let mut val: u64 = 0;
+            if unsafe { enif_get_uint64(raw_env, head, &mut val) } == 0 {
+                return Err(atoms::out_of_bounds());
+            }
+            slot.write(val);
+        }
+        // SAFETY: Every slot in `0..len` was initialized above.
+        unsafe { out.set_len(len) };
+        return Ok(out);
     }
-    Selection::check_index_budget(len, limits).map_err(engine_error)?;
-    let iter: rustler::ListIterator = indices.decode().map_err(|_| atoms::out_of_bounds())?;
-    let mut out = Vec::with_capacity(len);
-    for item in iter {
-        let val: u64 = item.decode().map_err(|_| atoms::out_of_bounds())?;
-        out.push(val);
+
+    // 2. Native-endian `u64` binary.
+    let mut bin = MaybeUninit::<ErlNifBinary>::uninit();
+    if unsafe { enif_inspect_binary(raw_env, raw_term, bin.as_mut_ptr()) } != 0 {
+        let bin = unsafe { bin.assume_init() };
+        if !bin.size.is_multiple_of(8) {
+            return Err(atoms::out_of_bounds());
+        }
+        let len = bin.size / 8;
+        if len > 1_000_000 {
+            return Err(atoms::resource_limit());
+        }
+        Selection::check_index_budget(len, limits).map_err(engine_error)?;
+        let mut out = Vec::<u64>::with_capacity(len);
+        if len > 0 {
+            // SAFETY: `bin.data` has `bin.size` readable bytes and `out` has capacity `len` u64s
+            // (`bin.size` bytes); `copy_nonoverlapping` handles arbitrary binary alignment.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bin.data, out.as_mut_ptr().cast::<u8>(), bin.size);
+                out.set_len(len);
+            }
+        }
+        return Ok(out);
     }
-    Ok(out)
+
+    // 3. `{:range, first, count, step}` tuple.
+    let mut arity: c_int = 0;
+    let mut elems_ptr = MaybeUninit::<*const ERL_NIF_TERM>::uninit();
+    if unsafe { enif_get_tuple(raw_env, raw_term, &mut arity, elems_ptr.as_mut_ptr()) } != 0 {
+        if arity != 4 {
+            return Err(atoms::out_of_bounds());
+        }
+        // SAFETY: `enif_get_tuple` succeeded with `arity == 4`.
+        let elems = unsafe { std::slice::from_raw_parts(elems_ptr.assume_init(), 4) };
+        if elems[0] != atoms::range().as_c_arg() {
+            return Err(atoms::out_of_bounds());
+        }
+        let mut count: u64 = 0;
+        if unsafe { enif_get_uint64(raw_env, elems[2], &mut count) } == 0 {
+            return Err(atoms::out_of_bounds());
+        }
+        let mut step: i64 = 0;
+        if unsafe { enif_get_int64(raw_env, elems[3], &mut step) } == 0 {
+            return Err(atoms::out_of_bounds());
+        }
+        if count == 0 {
+            let mut dummy_u: u64 = 0;
+            let mut dummy_i: i64 = 0;
+            if unsafe {
+                enif_get_uint64(raw_env, elems[1], &mut dummy_u) == 0
+                    && enif_get_int64(raw_env, elems[1], &mut dummy_i) == 0
+            } {
+                return Err(atoms::out_of_bounds());
+            }
+            return Ok(Vec::new());
+        }
+        if count > 1_000_000 {
+            return Err(atoms::resource_limit());
+        }
+        let len = count as usize;
+        Selection::check_index_budget(len, limits).map_err(engine_error)?;
+        let mut first: u64 = 0;
+        if unsafe { enif_get_uint64(raw_env, elems[1], &mut first) } == 0 {
+            return Err(atoms::out_of_bounds());
+        }
+        let mut out = Vec::<u64>::with_capacity(len);
+        let spare = &mut out.spare_capacity_mut()[..len];
+        if step >= 0 {
+            let ustep = step as u64;
+            ustep
+                .checked_mul(count - 1)
+                .and_then(|span| first.checked_add(span))
+                .ok_or_else(atoms::out_of_bounds)?;
+            let mut cur = first;
+            for slot in spare.iter_mut() {
+                slot.write(cur);
+                cur = cur.wrapping_add(ustep);
+            }
+        } else {
+            let ustep = step.unsigned_abs();
+            let span = ustep
+                .checked_mul(count - 1)
+                .ok_or_else(atoms::out_of_bounds)?;
+            if span > first {
+                return Err(atoms::out_of_bounds());
+            }
+            let mut cur = first;
+            for slot in spare.iter_mut() {
+                slot.write(cur);
+                cur = cur.wrapping_sub(ustep);
+            }
+        }
+        // SAFETY: Every slot in `0..len` was initialized above.
+        unsafe { out.set_len(len) };
+        return Ok(out);
+    }
+
+    Err(atoms::out_of_bounds())
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -210,18 +330,18 @@ fn file_take_prepared(
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
         let t0 = request::trace_spans().then(std::time::Instant::now);
         let session = &request::executor()?.session;
-        let array = engine::file_take_with_cancel(
+        let (array, nbytes) = engine::file_take_with_cancel_with_nbytes(
             session,
             &file,
             &selection.0,
             limits,
             splits,
-            Some(&cancelled),
+            Some(&*cancelled),
         )
         .await
         .map_err(engine_error)?;
         let t1 = t0.map(|t| t.elapsed().as_micros());
-        let wrapped = ResourceArc::new(Array::new(array));
+        let wrapped = EncodedArray::with_nbytes(array, nbytes);
         if let (Some(t0), Some(take_us)) = (t0, t1) {
             let wrap_us = t0.elapsed().as_micros().saturating_sub(take_us);
             eprintln!("[file_take] take_us={take_us} wrap_us={wrap_us}");
@@ -241,7 +361,7 @@ fn scan_collect(
     let lease = plan.file.lease()?;
     request::submit(env, owner, timeout, async move {
         let t0 = request::trace_spans().then(std::time::Instant::now);
-        let array = engine::scan_collect(
+        let (array, nbytes) = engine::scan_collect_with_nbytes(
             &lease,
             plan.filter.as_ref(),
             &plan.projection,
@@ -252,7 +372,7 @@ fn scan_collect(
         .await
         .map_err(engine_error)?;
         let t1 = t0.map(|t| t.elapsed().as_micros());
-        let wrapped = ResourceArc::new(Array::new(array));
+        let wrapped = EncodedArray::with_nbytes(array, nbytes);
         if let (Some(t0), Some(collect_us)) = (t0, t1) {
             let wrap_us = t0.elapsed().as_micros().saturating_sub(collect_us);
             eprintln!("[scan_collect] collect_us={collect_us} wrap_us={wrap_us}");
@@ -293,28 +413,34 @@ fn file_take(
     let splits = file.take_splits;
     let file = file.lease()?;
     let indices = decode_indices_fast(indices, limits)?;
-    let selection = Selection::new(indices, file.row_count(), limits).map_err(engine_error)?;
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
+        let selection = Selection::new(indices, file.row_count(), limits).map_err(engine_error)?;
         let session = &request::executor()?.session;
-        let array = engine::file_take_with_cancel(
+        let (array, nbytes) = engine::file_take_with_cancel_with_nbytes(
             session,
             &file,
             &selection,
             limits,
             splits,
-            Some(&cancelled),
+            Some(&*cancelled),
         )
         .await
         .map_err(engine_error)?;
-        Ok(ResourceArc::new(Array::new(array)))
+        Ok(EncodedArray::with_nbytes(array, nbytes))
     })
+}
+
+struct Tail {
+    array: ArrayRef,
+    /// True when the tail is already guaranteed to have `nbytes() <= max_bytes`.
+    within_budget: bool,
 }
 
 struct BatchStream {
     stream: SendableArrayStream,
     /// Set for filtered scans, whose batches may retain far more than their rows.
     sparse: Option<VortexSession>,
-    tail: Option<ArrayRef>,
+    tail: Option<Tail>,
 }
 
 const PREFETCH_WORKERS: usize = 16;
@@ -322,7 +448,7 @@ const PREFETCH_WORKERS: usize = 16;
 const READ_AHEAD: u64 = 4;
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WORKERS);
 
-type PendingBatch = Result<ArrayRef, Atom>;
+type PendingBatch = Result<(ArrayRef, u64), Atom>;
 
 enum BatchSource {
     Direct(BatchStream),
@@ -335,13 +461,24 @@ impl BatchSource {
         match self {
             Self::Direct(stream) => {
                 let tail = stream.tail.take()?;
-                Some(cut(stream, tail, max_rows, max_bytes))
+                Some(cut(
+                    stream,
+                    tail.array,
+                    None,
+                    tail.within_budget,
+                    max_rows,
+                    max_bytes,
+                ))
             }
             Self::Prefetched(receiver) => receiver.try_recv().ok(),
         }
     }
 
-    async fn next(&mut self, max_rows: usize, max_bytes: u64) -> Result<Option<ArrayRef>, Atom> {
+    async fn next(
+        &mut self,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> Result<Option<(ArrayRef, u64)>, Atom> {
         match self {
             Self::Direct(stream) => pull(stream, max_rows, max_bytes).await,
             Self::Prefetched(receiver) => receiver.recv().await.transpose(),
@@ -525,47 +662,101 @@ async fn pull(
     stream: &mut BatchStream,
     max_rows: usize,
     max_bytes: u64,
-) -> Result<Option<ArrayRef>, Atom> {
-    let array = loop {
+) -> Result<Option<(ArrayRef, u64)>, Atom> {
+    let (array, known_bytes, within_budget) = loop {
         if let Some(tail) = stream.tail.take() {
-            break tail;
+            break (tail.array, None, tail.within_budget);
         }
         match stream.stream.next().await {
             None => return Ok(None),
             Some(Ok(array)) if array.is_empty() => {}
             Some(Ok(array)) => {
-                break match &stream.sparse {
-                    Some(session) => compact_sparse(session, array).map_err(read_error)?,
-                    None => array,
+                let (array, bytes) = match &stream.sparse {
+                    Some(session) => {
+                        compact_sparse_with_bytes(session, array).map_err(read_error)?
+                    }
+                    None => {
+                        let bytes = array.nbytes();
+                        (array, bytes)
+                    }
                 };
+                break (array, Some(bytes), bytes <= max_bytes);
             }
             Some(Err(error)) => return Err(read_error(error)),
         }
     };
-    cut(stream, array, max_rows, max_bytes).map(Some)
+    cut(
+        stream,
+        array,
+        known_bytes,
+        within_budget,
+        max_rows,
+        max_bytes,
+    )
+    .map(Some)
 }
 
 /// Returns the first rows of `array` within both limits and keeps the rest as the tail.
-fn cut(stream: &mut BatchStream, array: ArrayRef, max_rows: usize, max_bytes: u64) -> PendingBatch {
-    let mut len = array.len().min(max_rows);
-    let result = loop {
-        let batch = if len == array.len() {
+fn cut(
+    stream: &mut BatchStream,
+    array: ArrayRef,
+    known_bytes: Option<u64>,
+    within_budget: bool,
+    max_rows: usize,
+    max_bytes: u64,
+) -> PendingBatch {
+    let total = array.len();
+    let mut len = total.min(max_rows);
+    let array_bytes = if within_budget {
+        known_bytes
+    } else {
+        Some(known_bytes.unwrap_or_else(|| array.nbytes()))
+    };
+    let fits = within_budget || array_bytes.is_some_and(|b| b <= max_bytes);
+
+    if fits {
+        if len == total {
+            let bytes = array_bytes.unwrap_or_else(|| array.nbytes());
+            return Ok((array, bytes));
+        }
+        let batch = array.slice(0..len).map_err(read_error)?;
+        let batch_bytes = batch.nbytes();
+        stream.tail = Some(Tail {
+            array: array.slice(len..total).map_err(read_error)?,
+            within_budget: true,
+        });
+        return Ok((batch, batch_bytes));
+    }
+
+    let session = &request::executor()?.session;
+    let mut ctx = session.create_execution_ctx();
+    let (result, result_bytes) = loop {
+        let batch = if len == total {
             array.clone()
         } else {
             array.slice(0..len).map_err(read_error)?
         };
-        if batch.nbytes() <= max_bytes {
-            break batch;
+        let batch_bytes = batch.nbytes();
+        if batch_bytes <= max_bytes {
+            break (batch, batch_bytes);
+        }
+        let compacted = crate::compact::compact(batch, &mut ctx).map_err(read_error)?;
+        let compacted_bytes = compacted.nbytes();
+        if compacted_bytes <= max_bytes {
+            break (compacted, compacted_bytes);
         }
         if len <= 1 {
             return Err(atoms::resource_limit());
         }
         len /= 2;
     };
-    if len < array.len() {
-        stream.tail = Some(array.slice(len..array.len()).map_err(read_error)?);
+    if len < total {
+        stream.tail = Some(Tail {
+            array: array.slice(len..total).map_err(read_error)?,
+            within_budget: false,
+        });
     }
-    Ok(result)
+    Ok((result, result_bytes))
 }
 
 #[rustler::nif]
@@ -595,17 +786,17 @@ fn cursor_next(
         } else {
             CursorState::Exhausted
         };
-        Ok(batch.map(|array| ResourceArc::new(Array::new(array))))
+        Ok(batch.map(|(array, nbytes)| EncodedArray::with_nbytes(array, nbytes)))
     })
 }
 
 /// Returns the next batch without a job when its rows are already decoded, or nil.
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn cursor_ready(env: Env<'_>, cursor: ResourceArc<Cursor>) -> Term<'_> {
     guarded(env, || ready_batch(env, cursor))
 }
 
-fn ready_batch(env: Env, cursor: ResourceArc<Cursor>) -> Result<Option<ResourceArc<Array>>, Atom> {
+fn ready_batch(env: Env, cursor: ResourceArc<Cursor>) -> Result<Option<EncodedArray>, Atom> {
     cursor.check_owner(env.pid())?;
     let mut state = cursor.state.lock().map_err(|_| atoms::internal())?;
     let CursorState::Ready(source) = &mut *state else {
@@ -613,7 +804,7 @@ fn ready_batch(env: Env, cursor: ResourceArc<Cursor>) -> Result<Option<ResourceA
     };
     match source.ready(cursor.batch_size, cursor.max_bytes) {
         None => Ok(None),
-        Some(Ok(array)) => Ok(Some(ResourceArc::new(Array::new(array)))),
+        Some(Ok((array, nbytes))) => Ok(Some(EncodedArray::with_nbytes(array, nbytes))),
         Some(Err(code)) => {
             let failed = std::mem::replace(&mut *state, CursorState::Failed);
             drop(state);

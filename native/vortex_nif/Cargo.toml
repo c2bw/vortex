@@ -37,3 +37,4 @@ incremental = false
 [profile.release]
 # Keeps the exported symbols that the BEAM loads and drops the rest, about a quarter of the size.
 strip = "symbols"
+lto = "thin"

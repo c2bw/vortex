@@ -114,57 +114,112 @@ defmodule Vortex.Telemetry do
   defp stop_units(:open), do: %{duration: :native}
   defp stop_units(_), do: %{duration: :native, rows: :count, estimated_bytes: :byte}
 
+  @transfer_event [:vortex, :storage, :transfer]
+  @admission_rejected_event [:vortex, :runtime, :admission_rejected]
+  @cancelled_event [:vortex, :runtime, :cancelled]
+  @panic_event [:vortex, :runtime, :panic]
+  @writer_outcome_event [:vortex, :writer, :outcome]
+
+  @doc false
+  def probe, do: {true, :ignore}
+
+  @doc false
+  def writer_outcome_enabled?, do: has_handlers?(@writer_outcome_event)
+
+  defp has_handlers?(event), do: :telemetry.execute_lazy(event, false, &__MODULE__.probe/0)
+
+  defp span_events(:open),
+    do: {[:vortex, :open, :start], [:vortex, :open, :stop], [:vortex, :open, :exception]}
+
+  defp span_events(:scan),
+    do: {[:vortex, :scan, :start], [:vortex, :scan, :stop], [:vortex, :scan, :exception]}
+
+  defp span_events(:take),
+    do: {[:vortex, :take, :start], [:vortex, :take, :stop], [:vortex, :take, :exception]}
+
+  defp span_events(:write),
+    do: {[:vortex, :write, :start], [:vortex, :write, :stop], [:vortex, :write, :exception]}
+
+  defp span_events(:compute),
+    do: {[:vortex, :compute, :start], [:vortex, :compute, :stop], [:vortex, :compute, :exception]}
+
+  defp span_events(operation),
+    do:
+      {[:vortex, operation, :start], [:vortex, operation, :stop],
+       [:vortex, operation, :exception]}
+
   @doc false
   def span(operation, backend, fun) do
-    started = System.monotonic_time()
-    metadata = %{backend: backend}
+    {start_event, stop_event, exception_event} = span_events(operation)
+    start? = has_handlers?(start_event)
+    stop? = has_handlers?(stop_event)
+    exception? = has_handlers?(exception_event)
 
-    :telemetry.execute(
-      [:vortex, operation, :start],
-      %{system_time: System.system_time()},
-      metadata
-    )
+    if not (start? or stop? or exception?) do
+      fun.()
+    else
+      started = if stop? or exception?, do: System.monotonic_time()
+      metadata = %{backend: backend}
 
-    try do
-      result = fun.()
-      duration = System.monotonic_time() - started
-
-      case result do
-        {:error, %Error{code: code}} ->
-          :telemetry.execute(
-            [:vortex, operation, :exception],
-            %{duration: duration},
-            Map.put(metadata, :code, code)
-          )
-
-        _ ->
-          measurements = Map.put(measurements(result), :duration, duration)
-          :telemetry.execute([:vortex, operation, :stop], measurements, metadata)
+      if start? do
+        :telemetry.execute(
+          start_event,
+          %{system_time: System.system_time()},
+          metadata
+        )
       end
 
-      result
-    rescue
-      exception ->
-        duration = System.monotonic_time() - started
+      try do
+        result = fun.()
 
-        :telemetry.execute(
-          [:vortex, operation, :exception],
-          %{duration: duration},
-          Map.put(metadata, :code, exception_code(exception))
-        )
+        case result do
+          {:error, %Error{code: code}} ->
+            if exception? do
+              duration = System.monotonic_time() - started
 
-        reraise exception, __STACKTRACE__
-    catch
-      kind, reason ->
-        duration = System.monotonic_time() - started
+              :telemetry.execute(
+                exception_event,
+                %{duration: duration},
+                Map.put(metadata, :code, code)
+              )
+            end
 
-        :telemetry.execute(
-          [:vortex, operation, :exception],
-          %{duration: duration},
-          Map.put(metadata, :code, :internal)
-        )
+          _ ->
+            if stop? do
+              duration = System.monotonic_time() - started
+              measurements = Map.put(measurements(result), :duration, duration)
+              :telemetry.execute(stop_event, measurements, metadata)
+            end
+        end
 
-        :erlang.raise(kind, reason, __STACKTRACE__)
+        result
+      rescue
+        exception ->
+          if exception? do
+            duration = System.monotonic_time() - started
+
+            :telemetry.execute(
+              exception_event,
+              %{duration: duration},
+              Map.put(metadata, :code, exception_code(exception))
+            )
+          end
+
+          reraise exception, __STACKTRACE__
+      catch
+        kind, reason ->
+          if exception? do
+            duration = System.monotonic_time() - started
+
+            :telemetry.execute(
+              exception_event,
+              %{duration: duration},
+              Map.put(metadata, :code, :internal)
+            )
+          end
+
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
     end
   end
 
@@ -172,51 +227,35 @@ defmodule Vortex.Telemetry do
   def with_storage(nil, _operation, fun), do: fun.()
 
   def with_storage(%Storage{} = client, operation, fun) do
-    before = snapshot(client)
+    if has_handlers?(@transfer_event) do
+      before = snapshot(client)
 
-    try do
-      result = fun.()
-      outcome = if match?({:error, _}, result), do: :error, else: :ok
-      emit_transfer(client, operation, before, outcome)
-      result
-    rescue
-      exception ->
-        emit_transfer(client, operation, before, :error)
-        reraise exception, __STACKTRACE__
-    catch
-      kind, reason ->
-        emit_transfer(client, operation, before, :error)
-        :erlang.raise(kind, reason, __STACKTRACE__)
+      try do
+        result = fun.()
+        outcome = if match?({:error, _}, result), do: :error, else: :ok
+        emit_transfer(client, operation, before, outcome)
+        result
+      rescue
+        exception ->
+          emit_transfer(client, operation, before, :error)
+          reraise exception, __STACKTRACE__
+      catch
+        kind, reason ->
+          emit_transfer(client, operation, before, :error)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    else
+      fun.()
     end
   end
 
   @doc false
   def admission_rejected(operation, scope) when scope in [:session, :runtime] do
-    :telemetry.execute(
-      [:vortex, :runtime, :admission_rejected],
-      %{count: 1},
-      %{operation: operation, scope: scope}
-    )
-  end
-
-  @doc false
-  def cancelled(operation, reason) when reason in [:explicit, :timeout, :native] do
-    :telemetry.execute(
-      [:vortex, :runtime, :cancelled],
-      %{count: 1},
-      %{operation: operation, reason: reason}
-    )
-  end
-
-  @doc false
-  # Reports the panics behind an error. Under concurrent failures, one call may report those of
-  # another, but each is reported once.
-  def panics(operation) do
-    for location <- Vortex.Native.take_panics() do
+    if has_handlers?(@admission_rejected_event) do
       :telemetry.execute(
-        [:vortex, :runtime, :panic],
+        @admission_rejected_event,
         %{count: 1},
-        %{operation: operation, location: location}
+        %{operation: operation, scope: scope}
       )
     end
 
@@ -224,30 +263,66 @@ defmodule Vortex.Telemetry do
   end
 
   @doc false
-  def writer_outcome(backend, started, result) do
-    duration = System.monotonic_time() - started
+  def cancelled(operation, reason) when reason in [:explicit, :timeout, :native] do
+    if has_handlers?(@cancelled_event) do
+      :telemetry.execute(
+        @cancelled_event,
+        %{count: 1},
+        %{operation: operation, reason: reason}
+      )
+    end
 
-    {measurements, metadata} =
-      case result do
-        {:ok, %{rows: rows, bytes: bytes}} ->
-          {%{duration: duration, rows: rows, bytes_written: bytes},
-           %{backend: backend, outcome: :committed, code: nil}}
+    :ok
+  end
 
-        :aborted ->
-          {%{duration: duration}, %{backend: backend, outcome: :aborted, code: nil}}
+  @doc false
+  # Reports the panics behind an error. Under concurrent failures, one call may report those of
+  # another, but each is reported once.
+  def panics(operation) do
+    locations = Vortex.Native.take_panics()
 
-        {:error, %Error{code: :commit_unknown}} ->
-          {%{duration: duration},
-           %{backend: backend, outcome: :commit_unknown, code: :commit_unknown}}
-
-        {:error, %Error{code: code, details: %{published: false}}} ->
-          {%{duration: duration}, %{backend: backend, outcome: :rolled_back, code: code}}
-
-        {:error, %Error{code: code}} ->
-          {%{duration: duration}, %{backend: backend, outcome: :failed, code: code}}
+    if locations != [] and has_handlers?(@panic_event) do
+      for location <- locations do
+        :telemetry.execute(
+          @panic_event,
+          %{count: 1},
+          %{operation: operation, location: location}
+        )
       end
+    end
 
-    :telemetry.execute([:vortex, :writer, :outcome], measurements, metadata)
+    :ok
+  end
+
+  @doc false
+  def writer_outcome(backend, started, result) do
+    if has_handlers?(@writer_outcome_event) do
+      duration = System.monotonic_time() - started
+
+      {measurements, metadata} =
+        case result do
+          {:ok, %{rows: rows, bytes: bytes}} ->
+            {%{duration: duration, rows: rows, bytes_written: bytes},
+             %{backend: backend, outcome: :committed, code: nil}}
+
+          :aborted ->
+            {%{duration: duration}, %{backend: backend, outcome: :aborted, code: nil}}
+
+          {:error, %Error{code: :commit_unknown}} ->
+            {%{duration: duration},
+             %{backend: backend, outcome: :commit_unknown, code: :commit_unknown}}
+
+          {:error, %Error{code: code, details: %{published: false}}} ->
+            {%{duration: duration}, %{backend: backend, outcome: :rolled_back, code: code}}
+
+          {:error, %Error{code: code}} ->
+            {%{duration: duration}, %{backend: backend, outcome: :failed, code: code}}
+        end
+
+      :telemetry.execute(@writer_outcome_event, measurements, metadata)
+    end
+
+    :ok
   end
 
   defp snapshot(client) do

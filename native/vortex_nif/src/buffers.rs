@@ -3,12 +3,15 @@
 use crate::request::guarded;
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, ResourceArc, Term};
 use vortex::array::arrays::bool::BoolArrayExt;
+use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
-use vortex::array::arrays::{BoolArray, ExtensionArray, FixedSizeListArray, PrimitiveArray};
+use vortex::array::arrays::{
+    BoolArray, Chunked, ExtensionArray, FixedSizeListArray, PrimitiveArray,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex::buffer::{Alignment, BitBuffer, ByteBuffer};
+use vortex::buffer::{Alignment, BitBuffer, ByteBuffer, ByteBufferMut};
 use vortex::dtype::{DType, Nullability};
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
@@ -33,46 +36,303 @@ fn layout(dtype: &DType) -> Option<(usize, usize)> {
     }
 }
 
-/// The bytes of a column's elements and which of them are valid.
-struct Column {
-    data: ByteBuffer,
-    valid: Mask,
+#[inline]
+fn ensure_validity<'a, 'b>(
+    env: Env<'a>,
+    validity: &'b mut Option<NewBinary<'a>>,
+    elements: usize,
+) -> &'b mut [u8] {
+    validity
+        .get_or_insert_with(|| {
+            let mut bin = NewBinary::new(env, elements);
+            bin.as_mut_slice().fill(1);
+            bin
+        })
+        .as_mut_slice()
 }
 
-fn column(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Column> {
-    let len = array.len();
-    let valid = array.validity()?.execute_mask(len, ctx)?;
-    Ok(match array.execute::<Canonical>(ctx)? {
-        Canonical::Bool(array) => Column {
-            data: array.to_bit_buffer().iter().map(u8::from).collect(),
-            valid,
-        },
-        Canonical::Primitive(array) => Column {
-            data: array.into_data_parts().buffer.to_host_sync(),
-            valid,
-        },
-        Canonical::Extension(array) => Column {
-            data: column(array.storage_array().clone(), ctx)?.data,
-            valid,
-        },
-        Canonical::FixedSizeList(array) => {
-            let size = array.list_size() as usize;
-            let elements = column(array.elements().clone(), ctx)?;
-            let valid = if valid.all_true() {
-                elements.valid
-            } else {
-                Mask::from_iter(
-                    (0..len * size)
-                        .map(|index| valid.value(index / size) && elements.valid.value(index)),
-                )
-            };
-            Column {
-                data: elements.data,
-                valid,
+#[inline]
+fn fill_one(dst: &mut [u8], fill: Option<&[u8]>) {
+    match fill {
+        Some(fill) => dst.copy_from_slice(fill),
+        None => dst.fill(0),
+    }
+}
+
+#[inline]
+fn fill_bytes(dst: &mut [u8], width: usize, fill: Option<&[u8]>) {
+    match fill {
+        Some(fill) => {
+            for slot in dst.chunks_exact_mut(width) {
+                slot.copy_from_slice(fill);
             }
         }
-        _ => vortex::error::vortex_bail!("not a fixed-width column"),
-    })
+        None => dst.fill(0),
+    }
+}
+
+fn apply_mask<'a>(
+    env: Env<'a>,
+    mask: &Mask,
+    row_offset: usize,
+    chunk_rows: usize,
+    position: usize,
+    stride: usize,
+    width: usize,
+    elements: usize,
+    fill: Option<&[u8]>,
+    data: &mut [u8],
+    validity: &mut Option<NewBinary<'a>>,
+) {
+    match mask {
+        Mask::AllTrue(_) => {}
+        Mask::AllFalse(_) => {
+            let v_slice = ensure_validity(env, validity, elements);
+            if stride == 1 {
+                v_slice[row_offset..row_offset + chunk_rows].fill(0);
+                fill_bytes(
+                    &mut data[row_offset * width..(row_offset + chunk_rows) * width],
+                    width,
+                    fill,
+                );
+            } else {
+                for r in 0..chunk_rows {
+                    let idx = (row_offset + r) * stride + position;
+                    v_slice[idx] = 0;
+                    fill_one(&mut data[idx * width..(idx + 1) * width], fill);
+                }
+            }
+        }
+        Mask::Values(values) => {
+            let v_slice = ensure_validity(env, validity, elements);
+            let bits = values.bit_buffer();
+            if stride == 1 {
+                for (r, is_valid) in bits.iter().enumerate() {
+                    if !is_valid {
+                        let idx = row_offset + r;
+                        v_slice[idx] = 0;
+                        fill_one(&mut data[idx * width..(idx + 1) * width], fill);
+                    }
+                }
+            } else {
+                for (r, is_valid) in bits.iter().enumerate() {
+                    if !is_valid {
+                        let idx = (row_offset + r) * stride + position;
+                        v_slice[idx] = 0;
+                        fill_one(&mut data[idx * width..(idx + 1) * width], fill);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transpose_primitive(
+    src: &[u8],
+    data: &mut [u8],
+    row_offset: usize,
+    position: usize,
+    stride: usize,
+    width: usize,
+) {
+    match width {
+        1 => {
+            for (r, &v) in src.iter().enumerate() {
+                data[(row_offset + r) * stride + position] = v;
+            }
+        }
+        2 => {
+            let (src_chunks, _) = src.as_chunks::<2>();
+            let (dst_chunks, _) = data.as_chunks_mut::<2>();
+            for (r, &v) in src_chunks.iter().enumerate() {
+                dst_chunks[(row_offset + r) * stride + position] = v;
+            }
+        }
+        4 => {
+            let (src_chunks, _) = src.as_chunks::<4>();
+            let (dst_chunks, _) = data.as_chunks_mut::<4>();
+            for (r, &v) in src_chunks.iter().enumerate() {
+                dst_chunks[(row_offset + r) * stride + position] = v;
+            }
+        }
+        8 => {
+            let (src_chunks, _) = src.as_chunks::<8>();
+            let (dst_chunks, _) = data.as_chunks_mut::<8>();
+            for (r, &v) in src_chunks.iter().enumerate() {
+                dst_chunks[(row_offset + r) * stride + position] = v;
+            }
+        }
+        _ => {
+            for (r, value) in src.chunks_exact(width).enumerate() {
+                let start = ((row_offset + r) * stride + position) * width;
+                data[start..start + width].copy_from_slice(value);
+            }
+        }
+    }
+}
+
+/// Streams a column (including `ChunkedArray` chunks and `Bool`) directly into the output
+/// `NewBinary` buffers without allocating an intermediate full-column `ByteBuffer`.
+#[allow(clippy::too_many_arguments)]
+fn write_column<'a>(
+    env: Env<'a>,
+    array: &ArrayRef,
+    position: usize,
+    stride: usize,
+    width: usize,
+    per_row: usize,
+    elements: usize,
+    fill: Option<&[u8]>,
+    data: &mut [u8],
+    validity: &mut Option<NewBinary<'a>>,
+    row_offset: &mut usize,
+    ctx: &mut ExecutionCtx,
+) -> Result<(), Atom> {
+    if array.is_empty() {
+        return Ok(());
+    }
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        for chunk in ChunkedArraySlotsExt::chunks(&chunked).iter() {
+            write_column(
+                env, chunk, position, stride, width, per_row, elements, fill, data, validity,
+                row_offset, ctx,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let chunk_rows = array.len();
+    match array
+        .clone()
+        .execute::<Canonical>(ctx)
+        .map_err(read_error)?
+    {
+        Canonical::Bool(bool_arr) => {
+            let valid = array
+                .validity()
+                .and_then(|v| v.execute_mask(chunk_rows, ctx))
+                .map_err(read_error)?;
+            let bits = bool_arr.to_bit_buffer();
+            let base = *row_offset;
+            if stride == 1 {
+                let dst = &mut data[base..base + chunk_rows];
+                for (d, b) in dst.iter_mut().zip(bits.iter()) {
+                    *d = u8::from(b);
+                }
+            } else {
+                for (r, b) in bits.iter().enumerate() {
+                    data[(base + r) * stride + position] = u8::from(b);
+                }
+            }
+            apply_mask(
+                env, &valid, base, chunk_rows, position, stride, width, elements, fill, data,
+                validity,
+            );
+            *row_offset += chunk_rows;
+            Ok(())
+        }
+        Canonical::Primitive(prim_arr) => {
+            let valid = array
+                .validity()
+                .and_then(|v| v.execute_mask(chunk_rows, ctx))
+                .map_err(read_error)?;
+            let host = prim_arr.into_data_parts().buffer.to_host_sync();
+            let src = host.as_slice();
+            if src.len() != chunk_rows * width {
+                return Err(atoms::internal());
+            }
+            let base = *row_offset;
+            if stride == 1 {
+                let start = base * width;
+                data[start..start + src.len()].copy_from_slice(src);
+            } else {
+                transpose_primitive(src, data, base, position, stride, width);
+            }
+            apply_mask(
+                env, &valid, base, chunk_rows, position, stride, width, elements, fill, data,
+                validity,
+            );
+            *row_offset += chunk_rows;
+            Ok(())
+        }
+        Canonical::Extension(ext) => write_column(
+            env,
+            ext.storage_array(),
+            position,
+            stride,
+            width,
+            per_row,
+            elements,
+            fill,
+            data,
+            validity,
+            row_offset,
+            ctx,
+        ),
+        Canonical::FixedSizeList(fsl) => {
+            let valid = array
+                .validity()
+                .and_then(|v| v.execute_mask(chunk_rows, ctx))
+                .map_err(read_error)?;
+            let size = fsl.list_size() as usize;
+            if size != per_row || stride != 1 {
+                return Err(atoms::internal());
+            }
+            let base = *row_offset;
+            let mut elem_offset = base * size;
+            write_column(
+                env,
+                fsl.elements(),
+                0,
+                1,
+                width,
+                1,
+                elements,
+                fill,
+                data,
+                validity,
+                &mut elem_offset,
+                ctx,
+            )?;
+            if elem_offset != (base + chunk_rows) * size {
+                return Err(atoms::internal());
+            }
+            // Apply outer FixedSizeList nulls row-by-row (no `index / size` division).
+            match &valid {
+                Mask::AllTrue(_) => {}
+                Mask::AllFalse(_) => {
+                    let v_slice = ensure_validity(env, validity, elements);
+                    let start = base * size;
+                    let count = chunk_rows * size;
+                    v_slice[start..start + count].fill(0);
+                    fill_bytes(
+                        &mut data[start * width..(start + count) * width],
+                        width,
+                        fill,
+                    );
+                }
+                Mask::Values(values) => {
+                    let v_slice = ensure_validity(env, validity, elements);
+                    let elem_base = base * size;
+                    for (row, is_valid) in values.bit_buffer().iter().enumerate() {
+                        if !is_valid {
+                            let start = elem_base + row * size;
+                            v_slice[start..start + size].fill(0);
+                            fill_bytes(
+                                &mut data[start * width..(start + size) * width],
+                                width,
+                                fill,
+                            );
+                        }
+                    }
+                }
+            }
+            *row_offset += chunk_rows;
+            Ok(())
+        }
+        _ => Err(atoms::unsupported_type()),
+    }
 }
 
 /// Copies fixed-width columns of one dtype into one binary, row by row, together with a byte
@@ -123,47 +383,28 @@ fn export<'a>(
     }
 
     let mut ctx = request::executor()?.session.create_execution_ctx();
-    let columns = arrays
-        .iter()
-        .map(|array| column(array.0.clone(), &mut ctx))
-        .collect::<VortexResult<Vec<_>>>()
-        .map_err(read_error)?;
-    if columns
-        .iter()
-        .any(|column| column.data.len() != rows * per_row * width)
-    {
-        return Err(atoms::internal());
-    }
-
     let mut data = NewBinary::new(env, size);
-    let nulls = columns.iter().any(|column| !column.valid.all_true());
-    let mut validity = nulls.then(|| NewBinary::new(env, elements));
-    let stride = columns.len();
-    for (position, column) in columns.iter().enumerate() {
-        let target = data.as_mut_slice();
-        if stride == 1 {
-            target.copy_from_slice(column.data.as_slice());
-        } else {
-            for (row, value) in column.data.as_slice().chunks_exact(width).enumerate() {
-                let start = (row * stride + position) * width;
-                target[start..start + width].copy_from_slice(value);
-            }
-        }
-        let Some(validity) = &mut validity else {
-            continue;
-        };
-        let validity = validity.as_mut_slice();
-        for (row, valid) in column.valid.to_bit_buffer().iter().enumerate() {
-            let index = row * stride + position;
-            validity[index] = u8::from(valid);
-            if !valid {
-                // Whatever the column stored below a null must not leak out.
-                let value = &mut target[index * width..(index + 1) * width];
-                match fill {
-                    Some(fill) => value.copy_from_slice(fill),
-                    None => value.fill(0),
-                }
-            }
+    let mut validity: Option<NewBinary<'a>> = None;
+    let stride = arrays.len();
+    let target = data.as_mut_slice();
+    for (position, array) in arrays.iter().enumerate() {
+        let mut row_offset = 0usize;
+        write_column(
+            env,
+            &array.0,
+            position,
+            stride,
+            width,
+            per_row,
+            elements,
+            fill,
+            target,
+            &mut validity,
+            &mut row_offset,
+            &mut ctx,
+        )?;
+        if row_offset != rows {
+            return Err(atoms::internal());
         }
     }
     Ok((data.into(), validity.map(Into::into)))
@@ -215,10 +456,31 @@ fn build(data: &[u8], valid: Mask, dtype: &DType) -> VortexResult<ArrayRef> {
     }
     Ok(match dtype {
         DType::Bool(_) => {
-            if data.iter().any(|byte| *byte > 1) {
+            // Single-pass validation (every byte must be 0 or 1) + LSB-first bit-packing.
+            let mut packed = ByteBufferMut::zeroed(data.len().div_ceil(8));
+            let dst = packed.as_mut_slice();
+            let (chunks, rem) = data.as_chunks::<8>();
+            let mut invalid = 0u8;
+            for (out_byte, chunk) in dst.iter_mut().zip(chunks) {
+                let mut word = 0u8;
+                for (bit, &b) in chunk.iter().enumerate() {
+                    invalid |= b;
+                    word |= (b & 1) << bit;
+                }
+                *out_byte = word;
+            }
+            if !rem.is_empty() {
+                let mut word = 0u8;
+                for (bit, &b) in rem.iter().enumerate() {
+                    invalid |= b;
+                    word |= (b & 1) << bit;
+                }
+                dst[chunks.len()] = word;
+            }
+            if invalid > 1 {
                 vortex::error::vortex_bail!("booleans are 0 or 1");
             }
-            let bits = BitBuffer::from_iter(data.iter().map(|byte| *byte == 1));
+            let bits = BitBuffer::new(packed.freeze(), data.len());
             BoolArray::try_new(bits, Validity::from_mask(valid, nullability))?.into_array()
         }
         DType::Extension(ext) => {

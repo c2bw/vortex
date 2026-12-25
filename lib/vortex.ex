@@ -124,6 +124,14 @@ defmodule Vortex do
 
   defp open_source(source, timeout, session) do
     case source do
+      {:binary, bytes}
+      when is_binary(bytes) and is_nil(session) and byte_size(bytes) <= 64 * 1024 * 1024 ->
+        Telemetry.span(:open, :binary, fn ->
+          with {:ok, opened} <- Error.translate(Native.file_open_buffer_sync(bytes), :open) do
+            {:ok, File.new(opened, :binary, nil, nil)}
+          end
+        end)
+
       {:binary, bytes} when is_binary(bytes) ->
         open_with(:binary, timeout, session, nil, &Native.file_open_buffer(bytes, &1, &2))
 
@@ -278,7 +286,7 @@ defmodule Vortex do
     {limits, opts} =
       Options.limits!(opts, columns: nil, where: nil, limit: nil, timeout: 30_000, session: nil)
 
-    timeout = Options.request!(Keyword.take(opts, [:timeout]))[:timeout]
+    timeout = Options.uint!(opts[:timeout], :timeout, 1, 3_600_000)
 
     if is_struct(source) do
       source |> query(opts) |> collect_plan(limits, timeout)
@@ -377,7 +385,12 @@ defmodule Vortex do
     plan = scan(source)
     predicate = plan.predicate
     expression = %Expr{ast: Scan.resolve(plan, expression.ast)}
-    %{plan | predicate: if(predicate, do: Expr.all_of(predicate, expression), else: expression)}
+
+    %{
+      plan
+      | predicate: if(predicate, do: Expr.all_of(predicate, expression), else: expression),
+        prepared: nil
+    }
   end
 
   def filter(_source, _expression) do
@@ -410,7 +423,7 @@ defmodule Vortex do
     if length(names) != length(Enum.uniq(names)),
       do: raise(ArgumentError, "duplicate projection name")
 
-    %{plan | projection: projected}
+    %{plan | projection: projected, prepared: nil}
   end
 
   def select(_source, _fields),
@@ -449,7 +462,7 @@ defmodule Vortex do
       do: raise(ArgumentError, "duplicate column name")
 
     projection = Enum.reduce(added, selected(plan), &List.keystore(&2, elem(&1, 0), 0, &1))
-    %{plan | projection: projection}
+    %{plan | projection: projection, prepared: nil}
   end
 
   @doc """
@@ -468,7 +481,7 @@ defmodule Vortex do
 
     case Array.renamed(selected(plan), names, :rename) do
       {:ok, projection} ->
-        %{plan | projection: projection}
+        %{plan | projection: projection, prepared: nil}
 
       {:error, %Error{details: %{path: [name]}}} ->
         raise ArgumentError, "there is no column #{inspect(name)} to rename"
@@ -490,7 +503,7 @@ defmodule Vortex do
   def row_range(source, start, count) do
     plan = source |> scan() |> Scan.single_file!("row_range/3")
     if plan.range, do: raise(ArgumentError, "row range is already set")
-    %{plan | range: {Options.uint!(start, :offset), Options.uint!(count, :count)}}
+    %{plan | range: {Options.uint!(start, :offset), Options.uint!(count, :count)}, prepared: nil}
   end
 
   @doc "Caps the number of returned rows."
@@ -498,7 +511,7 @@ defmodule Vortex do
   def limit(source, count) do
     plan = scan(source)
     count = Options.uint!(count, :limit)
-    %{plan | limit: Kernel.min(plan.limit || count, count)}
+    %{plan | limit: Kernel.min(plan.limit || count, count), prepared: nil}
   end
 
   @doc """
@@ -509,7 +522,7 @@ defmodule Vortex do
   def collect(source, opts \\ []) do
     plan = scan(source)
     {limits, opts} = Options.limits!(opts, timeout: 30_000)
-    timeout = Options.request!(Keyword.take(opts, [:timeout]))[:timeout]
+    timeout = Options.uint!(opts[:timeout], :timeout, 1, 3_600_000)
     collect_plan(plan, limits, timeout)
   end
 
@@ -618,7 +631,7 @@ defmodule Vortex do
     deadline = Request.deadline(opts[:timeout])
 
     with {:ok, ast} <- Scan.column(plan, column, operation) do
-      plan = %{plan | projection: ast}
+      plan = %{plan | projection: ast, prepared: nil}
 
       case plan.file do
         %Dataset{} -> Dataset.reduce(plan, operation, opts[:timeout])
@@ -637,7 +650,7 @@ defmodule Vortex do
   # so they settle whether it is a real overflow.
   defp wide_sum(plan, ast, opts, deadline) do
     aggregates = [total: {:sum, %Expr{ast: ast}}]
-    plan = %{plan | projection: nil}
+    plan = %{plan | projection: nil, prepared: nil}
 
     with {:ok, %{total: total}} <-
            plan
@@ -723,7 +736,7 @@ defmodule Vortex do
   def group_by(source, keys, aggregates \\ [], opts \\ []) do
     plan = scan(source)
     {limits, opts} = Options.limits!(opts, timeout: 30_000, order_by: nil, limit: nil)
-    timeout = Options.request!(Keyword.take(opts, [:timeout]))[:timeout]
+    timeout = Options.uint!(opts[:timeout], :timeout, 1, 3_600_000)
     limit = opts[:limit] && Options.uint!(opts[:limit], :limit)
     if keys == [], do: raise(ArgumentError, "expected a key; use aggregate/3 for all rows")
     deadline = Request.deadline(timeout)
@@ -742,7 +755,7 @@ defmodule Vortex do
     with {:ok, groups} <-
            Vortex.Groups.new(keys, aggregates, plan, limits, operation),
          :ok <- Vortex.Groups.check_order(groups, order_by, operation),
-         plan = %{plan | projection: groups.fields},
+         plan = %{plan | projection: groups.fields, prepared: nil},
          {:ok, part} <-
            Request.within(deadline, operation, fn left ->
              case plan.file do
@@ -785,7 +798,7 @@ defmodule Vortex do
     rows = if plan.projection, do: {:pack, plan.projection}, else: :expr_root
 
     {fields, descending} = Array.sort_fields(plan, keys)
-    plan = %{plan | projection: [{"keys", {:pack, fields}}, {"rows", rows}]}
+    plan = %{plan | projection: [{"keys", {:pack, fields}}, {"rows", rows}], prepared: nil}
     deadline = Request.deadline(opts[:timeout])
 
     with {:ok, best} <-
@@ -836,39 +849,75 @@ defmodule Vortex do
   restored, so `take(file, List.duplicate(i, n))` counts row `i` `n` times. Exceeding any
   bound returns `resource_limit` without a partial value.
   """
-  @spec take(File.t(), [non_neg_integer()], keyword()) :: {:ok, Array.t()} | {:error, Error.t()}
-  def take(%File{} = file, indices, opts \\ []) when is_list(indices) do
+  @spec take(File.t(), [non_neg_integer()] | Range.t() | binary(), keyword()) ::
+          {:ok, Array.t()} | {:error, Error.t()}
+  def take(%File{} = file, indices, opts \\ [])
+      when is_list(indices) or is_binary(indices) or is_struct(indices, Range) do
     {limits, opts} = Options.limits!(opts, timeout: 30_000)
-    timeout = Options.request!(Keyword.take(opts, [:timeout]))[:timeout]
+    timeout = Options.uint!(opts[:timeout], :timeout, 1, 3_600_000)
 
     Telemetry.span(:take, file.source, fn ->
       Telemetry.with_storage(file.storage, :take, fn ->
-        with {:ok, prepared} <-
-               Native.selection_prepare(file.reference, indices, limits)
-               |> Error.translate(:take)
-               |> limited_take(limits, indices) do
-          Request.call(
-            :take,
-            timeout,
-            &Native.file_take_prepared(file.reference, prepared, limits, &1, &2),
-            :timeout,
-            file.session
-          )
-          |> Array.from_native(:take)
-          |> limited_take(limits, indices)
+        case encode_take_indices(indices) do
+          {:ok, encoded} ->
+            do_take(file, encoded, limits, timeout)
+            |> Array.from_native(:take)
+            |> limited_take(limits, indices)
+
+          {:error, _} = error ->
+            error
         end
       end)
     end)
   end
 
+  defp do_take(%File{session: nil} = file, encoded, limits, timeout) do
+    Request.call(
+      :take,
+      timeout,
+      &Native.file_take(file.reference, encoded, limits, &1, &2),
+      :timeout,
+      nil
+    )
+  end
+
+  defp do_take(%File{} = file, encoded, limits, timeout) do
+    with {:ok, prepared} <-
+           Native.selection_prepare(file.reference, encoded, limits)
+           |> Error.translate(:take) do
+      Request.call(
+        :take,
+        timeout,
+        &Native.file_take_prepared(file.reference, prepared, limits, &1, &2),
+        :timeout,
+        file.session
+      )
+    end
+  end
+
+  defp encode_take_indices(indices) when is_list(indices) or is_binary(indices),
+    do: {:ok, indices}
+
+  defp encode_take_indices(%Range{first: first, last: last, step: step} = range) do
+    case Range.size(range) do
+      0 -> {:ok, []}
+      count when first >= 0 and last >= 0 -> {:ok, {:range, first, count, step}}
+      _ -> {:error, Error.new(:out_of_bounds, :take)}
+    end
+  end
+
   # A take accepts at most a million positions, whatever `:max_rows` says.
   defp limited_take({:error, %Error{code: :resource_limit}} = error, {rows, bytes}, indices),
-    do: Error.limited(error, {Kernel.min(rows, 1_000_000), bytes}, length(indices))
+    do: Error.limited(error, {Kernel.min(rows, 1_000_000), bytes}, index_count(indices))
 
   defp limited_take(result, _limits, _indices), do: result
 
+  defp index_count(indices) when is_list(indices), do: length(indices)
+  defp index_count(indices) when is_binary(indices), do: div(byte_size(indices), 8)
+  defp index_count(%Range{} = range), do: Range.size(range)
+
   @doc "Takes positions or raises a typed error. See `take/3`."
-  @spec take!(File.t(), [non_neg_integer()], keyword()) :: Array.t()
+  @spec take!(File.t(), [non_neg_integer()] | Range.t() | binary(), keyword()) :: Array.t()
   def take!(file, indices, opts \\ []), do: Error.unwrap!(take(file, indices, opts))
 
   @doc "Reads a clamped, contiguous slice using a zero-based offset."
