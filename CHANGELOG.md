@@ -2,22 +2,21 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## Unreleased
-
-- **Fixed**: reading a block in many small batches, such as with `batch_size: 1`, crashed the VM. So did slicing or filtering the result of the last slice or filter some hundreds of times. Such arrays no longer nest, and one that would nest too deeply is decoded or gives `:resource_limit`.
-- **Improved**: small batches of a cursor or `Vortex.stream!/2` decode a block once instead of once for each batch. With long text, 64 rows at a time took as many times longer as there were batches in a block.
-- **Improved**: `Vortex.collect/2` of a range or limit keeps only its rows when they are a small part of a block, and `:max_bytes` counts only those. A range that covers most of a block is copied only if it is over the budget otherwise.
-- **Improved**: writing columns of long text or bytes that hardly repeat no longer gets slower with their length. 21 MB of random Base64 text with 4,000 bytes a row is written at about 100 MB/s instead of 13. Such a column is written in blocks of about 6 MiB instead of 8,192 rows, so fewer rows are read together, and its file can be a few percent larger. Older versions read these files. With `compression: :compact`, files stay the same and are written faster.
-- **Fixed**: `Vortex.group_by/4` of a file by one integer key gave the groups in a varying order. They now come in the order in which they first appear, as documented.
-- **Improved**: `Vortex.group_by/4` by text, or by several keys, is three to five times faster when there are few groups, as threads now number the keys of each batch. Peak memory can be 10 to 20 MB higher.
-- **Fixed**: On a busy machine, up to 100 MB of free native memory could stay with the library after its work was done. All of its threads now give theirs back.
-- **Improved**: Long text of which some repeats is written three to ten times faster. If at least half of it repeats, the file can also be several times smaller, while reading a single row can take twice as long.
+## 0.1.7 (2026-12-25)
 
 - **Added**: `Vortex.Array.is_sorted/3` checks whether rows are in the order of some keys, and `Vortex.Array.search_sorted/3` finds where a value belongs in a sorted column.
 - **Added**: `Vortex.Array.from_buffer/3` also builds text and bytes, from the values one after the other and their `:offsets`, as in Arrow.
+- **Fixed**: reading a block in many small batches, such as with `batch_size: 1`, crashed the VM. So did slicing or filtering the result of the last slice or filter some hundreds of times. Such arrays no longer nest, and one that would nest too deeply is decoded or gives `:resource_limit`.
+- **Fixed**: `Vortex.group_by/4` of a file by one integer key gave the groups in a varying order. They now come in the order in which they first appear, as documented.
+- **Fixed**: on a busy machine, up to 100 MB of free native memory could stay with the library after its work was done. All of its threads now give theirs back.
+- **Improved**: small batches of a cursor or `Vortex.stream!/2` decode a block once instead of once for each batch. With long text, 64 rows at a time took as many times longer as there were batches in a block.
+- **Improved**: `Vortex.collect/2` of a range or limit keeps only its rows when they are a small part of a block, and `:max_bytes` counts only those. A range that covers most of a block is copied only if it is over the budget otherwise.
+- **Improved**: writing columns of long text or bytes that hardly repeat no longer gets slower with their length. 21 MB of random Base64 text with 4,000 bytes a row is written at about 100 MB/s instead of 13. Such a column is written in blocks of about 6 MiB instead of 8,192 rows, so fewer rows are read together, and its file can be a few percent larger. Older versions read these files. With `compression: :compact`, files stay the same and are written faster.
+- **Improved**: `Vortex.group_by/4` by text, or by several keys, is three to five times faster when there are few groups, as threads now number the keys of each batch. Peak memory can be 10 to 20 MB higher.
+- **Improved**: long text of which some repeats is written three to ten times faster. If at least half of it repeats, the file can also be several times smaller, while reading a single row can take twice as long.
 - **Improved**: `Vortex.aggregate/2` of a whole file takes counts, minimums and maximums from its footer if it has them exactly, without reading rows.
 - **Improved**: `Vortex.Array.sort/2` returns rows that are in order already as they are, and merges tables that consist of a few sorted parts. Both are several times faster.
-- **Improved**: `Vortex.Array.group_by/3` is two to three times faster by text or several keys, and dividing 64-bit integers by a constant, such as for windows of time, about four times.
+- **Improved**: `Vortex.Array.group_by/4` is two to three times faster by text or several keys, and dividing 64-bit integers by a constant, such as for windows of time, about four times.
 - **Improved**: text columns that a file stores as dictionaries convert to Elixir terms two to three times faster.
 - **Improved**: many calls of less than a millisecond each now also give their free memory back.
 

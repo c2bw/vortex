@@ -679,7 +679,7 @@
         "tokio"
       ],
       "limitations": [
-        "Values are copied, native-endian; decimals, strings and nested lists are not fixed-width columns"
+        "Values are copied, native-endian; text and bytes take `:offsets`; decimals and nested lists are not supported"
       ],
       "class": "upstream",
       "execution": "native",
@@ -690,7 +690,7 @@
       "id": "array-shape",
       "tier": 2,
       "symbol": "ArrayRef::slice",
-      "binding": "Vortex.Array.slice/3, Vortex.Array.take/3, Vortex.Array.concat/2, Vortex.Array.sort/2, Vortex.Array.with_columns/2, Vortex.Array.rename/2",
+      "binding": "Vortex.Array.slice/3, Vortex.Array.take/3, Vortex.Array.concat/2, Vortex.Array.sort/2, Vortex.Array.is_sorted/3, Vortex.Array.search_sorted/3, Vortex.Array.with_columns/2, Vortex.Array.rename/2",
       "source": "https://docs.rs/vortex/0.97.0/vortex/array/index.html",
       "status": "implemented",
       "stability": "stable",
