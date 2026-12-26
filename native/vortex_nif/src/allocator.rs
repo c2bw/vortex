@@ -248,11 +248,20 @@ mod tests {
 
     #[test]
     fn every_worker_leaves_on_a_busy_machine() {
+        let started = std::sync::Arc::new(std::sync::Barrier::new(9));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
+            .on_thread_start({
+                let started = started.clone();
+                move || {
+                    started.wait();
+                }
+            })
             .enable_time()
             .build()
             .unwrap();
+        // A worker that the system has not started yet holds no memory, and cannot be reached.
+        started.wait();
         let busy = AtomicBool::new(true);
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         std::thread::scope(|scope| {
