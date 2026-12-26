@@ -290,3 +290,48 @@ pub fn engine_error(error: engine::EngineError) -> Atom {
         engine::EngineError::Vortex(err) => read_error(err),
     }
 }
+
+/// The `.vortex` files below a folder, sorted by path. Names that start with a dot are left out,
+/// and so are names that are not UTF-8, which no path from Elixir can hold. Links are followed,
+/// as `File.dir?/1` does. A folder that cannot be read counts as empty.
+pub(crate) fn files_below(folder: String) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        let separator = if folder.ends_with('/') { "" } else { "/" };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            // Most file systems tell the type with the name, which saves asking for each file.
+            let kind = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => {
+                    std::fs::metadata(entry.path()).map(|found| found.file_type())
+                }
+                kind => kind,
+            };
+            let Ok(kind) = kind else {
+                continue;
+            };
+            let path = || format!("{folder}{separator}{name}");
+            if kind.is_dir() {
+                folders.push(path());
+            } else if kind.is_file() && name.ends_with(".vortex") {
+                files.push(path());
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn folder_files(env: Env<'_>, folder: String) -> Term<'_> {
+    request::guarded(env, || Ok::<_, Atom>(files_below(folder)))
+}

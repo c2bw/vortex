@@ -64,6 +64,8 @@ defmodule Vortex.Native do
   def array_from_list(_values, _dtype), do: :erlang.nif_error(:nif_not_loaded)
   def array_from_columns(_columns), do: :erlang.nif_error(:nif_not_loaded)
   def array_from_rows(_rows, _schema, _missing_nil), do: :erlang.nif_error(:nif_not_loaded)
+  def array_infer_rows(_rows), do: :erlang.nif_error(:nif_not_loaded)
+  def folder_files(_folder), do: :erlang.nif_error(:nif_not_loaded)
   def array_buffer(_arrays, _fill, _limits), do: :erlang.nif_error(:nif_not_loaded)
   def array_from_buffer(_data, _validity, _dtype), do: :erlang.nif_error(:nif_not_loaded)
 

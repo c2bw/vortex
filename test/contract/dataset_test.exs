@@ -117,6 +117,40 @@ defmodule Vortex.DatasetTest do
       assert columns(Vortex.read!(Dataset.open!(dir))) == %{"id" => [1]}
     end
 
+    test "are searched below links, in order, as the pattern does", %{tmp_dir: dir} do
+      base = Path.join(dir, "base")
+      write(dir, "elsewhere/linked.vortex", id: [1])
+
+      for name <- [
+            "b.vortex",
+            "a/z.vortex",
+            "a.vortex",
+            "a/b/c.vortex",
+            "é/日.vortex",
+            "a b/x.vortex"
+          ],
+          do: write(base, name, id: [1])
+
+      File.write!(Path.join(base, "a/notes.txt"), "")
+      File.write!(Path.join(base, "a/x.VORTEX"), "")
+      File.ln_s!(Path.join(dir, "elsewhere"), Path.join(base, "folder"))
+      File.ln_s!(Path.join(dir, "elsewhere/linked.vortex"), Path.join(base, "file.vortex"))
+      File.ln_s!(Path.join(dir, "nowhere"), Path.join(base, "broken.vortex"))
+      File.mkdir_p!(Path.join(base, "empty.vortex"))
+
+      found = Dataset.sources(Dataset.open!(base))
+      names = ["b.vortex", "a/z.vortex", "a.vortex", "a/b/c.vortex", "é/日.vortex", "a b/x.vortex"]
+      names = names ++ ["folder/linked.vortex", "file.vortex"]
+      assert found == names |> Enum.map(&Path.join(base, &1)) |> Enum.sort()
+      # One slash at the end does not show in the names.
+      assert Dataset.sources(Dataset.open!(base <> "/")) == found
+      # A link to a folder around it ends when the system refuses to follow it any further.
+      File.ln_s!(base, Path.join(base, "loop"))
+      assert found -- Dataset.sources(Dataset.open!(base)) == []
+      File.rm!(Path.join(base, "loop"))
+      assert code(Dataset.open(Path.join(base, "empty.vortex"))) == :not_found
+    end
+
     test "are chosen by the value that was written", %{tmp_dir: dir} do
       base = Path.join(dir, "values")
       kinds = ["a:b", "c/d", "50%", "", nil, "plain"]
@@ -324,6 +358,36 @@ defmodule Vortex.DatasetTest do
 
     none = Vortex.filter(dataset, Vortex.expr(g == 9))
     assert top.(none, 2, :v) == %{"v" => [], "g" => []}
+  end
+
+  test "the processes that read files get no copy of the list of files", %{tmp_dir: dir} do
+    base = Path.join(dir, "many")
+    Vortex.write!(base, [g: [1, 2], id: [10, 20]], partition_by: :g)
+    write(base, "g=1/other.vortex", id: [11])
+    dataset = Dataset.open!(base)
+    # As many files as a large dataset has, of which the filter leaves two.
+    {[skipped], _} = Dataset.prune(Vortex.filter(dataset, Vortex.expr(g == 2)))
+    many = %{dataset | files: dataset.files ++ List.duplicate(skipped, 50_000)}
+
+    id = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(id, [:vortex, :scan, :stop], &__MODULE__.heap/4, self())
+    on_exit(fn -> :telemetry.detach(id) end)
+    table = many |> Vortex.filter(Vortex.expr(g == 1)) |> Vortex.collect!()
+    assert Enum.sort(Array.to_columns!(table)["id"]) == [10, 11]
+
+    # In words. Each file of the list takes more than five.
+    for _ <- 1..2 do
+      assert_received {:heap, pid, words} when pid != self()
+      assert words < 100_000
+    end
+  end
+
+  # Other tests run queries at the same time.
+  def heap(_event, _measurements, _metadata, test) do
+    if test in Process.get(:"$callers", []) do
+      {:total_heap_size, words} = Process.info(self(), :total_heap_size)
+      send(test, {:heap, self(), words})
+    end
   end
 
   test "a filtered stream starts on later files early", %{tmp_dir: dir} do

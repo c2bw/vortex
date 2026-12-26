@@ -7,6 +7,10 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Improved**: UUIDs are converted to text natively, about 30 times faster.
 - **Improved**: `Vortex.Array.to_rows/2` and `Vortex.stream_rows!/2` with `keys: :atoms` or `:atoms!` build each row once, and are more than twice as fast.
 - **Improved**: `Vortex.Array.from_rows/2` without a `:schema` no longer turns the rows into columns first. It takes about a third less time with 5 columns, and a quarter of the time with 50.
+- **Improved**: `Vortex.Array.from_rows/2` with `missing: nil` and no `:schema` infers the types of plain values natively. It takes 30 to 60% less time with 5 to 50 columns.
+- **Improved**: opening a folder as a dataset finds its files natively, three to four times faster with thousands of files.
+- **Improved**: columns with many equal dates convert to `Date` about five times faster.
+- **Fixed**: queries over a dataset took time that grew with the square of its files, such as 5 seconds for 3,650 small ones, which now take 0.3.
 - **Fixed**: reading a column with long runs of the same UUID and of nulls took time that grew with the square of its rows, such as 10 seconds for 40,000.
 - **Fixed**: maps inside rows and columns may have atom keys of any alphabet, such as `%{a: %{日: 1}}`. Keys with characters outside of Latin-1 gave an error below the top level.
 - **Improved**: timestamps are converted to `DateTime` and `NaiveDateTime` in 30 to 45% less time.

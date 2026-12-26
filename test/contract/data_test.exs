@@ -305,6 +305,125 @@ defmodule Vortex.DataTest do
     end
   end
 
+  test "rows with gaps give the same table and errors as filled columns" do
+    same = fn rows ->
+      keys = rows |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
+      columns = Enum.map(keys, fn key -> {key, Enum.map(rows, &Map.get(&1, key))} end)
+      expected = Array.from_columns(Enum.sort_by(columns, &"#{elem(&1, 0)}"))
+
+      case Array.from_rows(rows, missing: nil) do
+        {:ok, table} ->
+          expected = Error.unwrap!(expected)
+          assert Array.dtype(table) == Array.dtype(expected)
+          assert Array.to_rows!(table) == Array.to_rows!(expected)
+          table
+
+        {:error, error} ->
+          assert {:error, %{code: code, details: details}} = expected
+          assert {error.code, error.details} == {code, details}
+          error
+      end
+    end
+
+    paris = %{~U[2026-01-01 00:00:00Z] | time_zone: "Europe/Paris", utc_offset: 3600}
+
+    # Every pair of these, so that each type meets each other type, nulls and gaps.
+    values = [
+      1,
+      2 ** 70,
+      2.5,
+      true,
+      nil,
+      "text",
+      <<255>>,
+      <<1::3>>,
+      :atom,
+      :nan,
+      ~D[2026-01-01],
+      ~T[10:00:00],
+      ~N[2026-01-01 00:00:00],
+      ~U[2026-01-01 00:00:00.5Z],
+      paris,
+      %{paris | time_zone: "Europe/Berlin"},
+      Decimal.new("1.5"),
+      [1, nil],
+      [2.5],
+      %{x: 1},
+      %{y: "a"},
+      {1, 2},
+      1..2
+    ]
+
+    for a <- values, b <- values do
+      same.([%{v: a, n: 1}, %{v: b}, %{}])
+      same.([%{n: 1}, %{v: a, m: 1}, %{v: b, l: "x"}])
+    end
+
+    # Keys in any order, of both kinds, of other alphabets, and more than a small map holds.
+    same.([%{"b" => 1}, %{"a" => 2, "c" => true}, %{"c" => nil, "b" => 3}])
+    same.([%{"a" => 1}, %{z: 4}, %{:é => 1, "ключ" => 2, :日本 => "x"}])
+    same.(for i <- 1..200, do: Map.new(1..rem(i * 37, 90)//1, &{:"key_#{rem(&1 * i, 97)}", &1}))
+    same.(for i <- 1..200, do: %{"only #{i}" => i})
+
+    assert Array.dtype(same.([%{a: 1}, %{a: 2, b: "x"}])) ==
+             {:struct, [{"a", :i64}, {"b", {:nullable, :utf8}}]}
+
+    # More cells than one native call takes.
+    wide = for i <- 1..60_000, do: Map.new(1..40, fn c -> {:"c#{c + rem(i, 2)}", i * c} end)
+    table = Array.from_rows!(wide, missing: nil)
+    assert Array.length(table) == 60_000
+    assert Array.null_count(table[:c41]) == {:ok, 30_000}
+
+    for {rows, text} <- [
+          {[%{a: nil}, %{}], ~r/no values to infer/},
+          {[%{}, %{}], ~r/the rows have no keys/},
+          {[%{a: 1}, :x], ~r/row 1 is not a plain map/},
+          {[%{a: 1}, ~D[2026-01-01]], ~r/row 1 is not a plain map/},
+          {[%{:a => 1}, %{"a" => 2}], ~r/appears twice/}
+        ] do
+      assert {:error, %Error{code: :schema_mismatch, message: message}} =
+               Array.from_rows(rows, missing: nil)
+
+      assert message =~ text
+    end
+
+    for key <- [1, nil, {:a}] do
+      assert_raise ArgumentError, ~r/expected a column name/, fn ->
+        Array.from_rows([%{key => 1}], missing: nil)
+      end
+    end
+
+    assert {:error, :schema_mismatch} = Vortex.Native.array_infer_rows([%{a: 1} | :tail])
+  end
+
+  test "dates are the same however often they repeat" do
+    first = -3_652_059
+    last = 2_932_896
+    # Every day of 12 years around a century without and one with a leap day, and both ends.
+    days =
+      Enum.concat([
+        Enum.to_list(first..(first + 800)),
+        Enum.to_list(-27_000..-24_000),
+        Enum.to_list(9_000..12_000),
+        Enum.to_list((last - 800)..last)
+      ])
+
+    expected = Enum.map(days, &Date.add(~D[1970-01-01], &1))
+    assert hd(expected) == ~D[-8029-01-02] and List.last(expected) == ~D[9999-12-31]
+
+    # More distinct dates than are kept, repeated, with nulls between them.
+    days = days ++ [nil] ++ Enum.reverse(days) ++ [nil | days]
+    expected = expected ++ [nil] ++ Enum.reverse(expected) ++ [nil | expected]
+    type = {:nullable, {:date, :days}}
+    array = Array.from_list!(expected, dtype: type)
+    assert Array.to_list!(array, structs: false) == days
+    assert Array.to_list!(array) == expected
+    table = Array.from_columns!(d: array, l: Array.from_list!(Enum.map(expected, &[&1, &1])))
+    assert Array.to_columns!(table)["d"] == expected
+    assert Array.to_columns!(table)["l"] == Enum.map(expected, &[&1, &1])
+    assert Array.to_rows!(table) == Enum.map(expected, &%{"d" => &1, "l" => [&1, &1]})
+  end
+
   test "columns are read with [] and Enum explains itself" do
     table = Array.from_columns!(id: 1..3, at: [%{x: 1}, %{x: 2}, %{x: 3}])
     assert Array.to_list!(table["id"]) == [1, 2, 3]

@@ -142,12 +142,10 @@ defmodule Vortex.Dataset do
   def sources(%__MODULE__{files: files}), do: Enum.map(files, &elem(&1, 0))
 
   defp sources_of(path, _session, _timeout) when is_binary(path) do
-    files =
-      if File.dir?(path),
-        do: files_below(path),
-        else: path |> Path.wildcard() |> Enum.filter(&File.regular?/1)
-
-    {:ok, Enum.sort(files)}
+    # As the pattern `**/*.vortex` does, but the name of the folder may hold any character.
+    if File.dir?(path),
+      do: path |> Vortex.Native.folder_files() |> Error.translate(:open),
+      else: {:ok, path |> Path.wildcard() |> Enum.filter(&File.regular?/1) |> Enum.sort()}
   end
 
   defp sources_of({:object, %Storage{} = client, prefix}, session, timeout) do
@@ -160,24 +158,6 @@ defmodule Vortex.Dataset do
   end
 
   defp sources_of(sources, _session, _timeout) when is_list(sources), do: {:ok, sources}
-
-  # As the pattern `**/*.vortex` does, but the name of the folder itself may hold any character.
-  defp files_below(folder) do
-    names =
-      case File.ls(folder) do
-        {:ok, names} -> names
-        _ -> []
-      end
-
-    for name <- names, not String.starts_with?(name, "."), path = Path.join(folder, name) do
-      cond do
-        File.dir?(path) -> files_below(path)
-        String.ends_with?(name, ".vortex") and File.regular?(path) -> [path]
-        true -> []
-      end
-    end
-    |> Enum.concat()
-  end
 
   defp nonempty([]),
     do: {:error, Error.new(:not_found, :open, %{hint: "no file matches the dataset"})}
@@ -612,6 +592,8 @@ defmodule Vortex.Dataset do
   defp run(plan, timeout, operation, acc, work, join) do
     deadline = Request.deadline(timeout)
     {files, plan} = prune(plan)
+    # Every file runs in its own process, which gets a copy of the plan.
+    plan = %{plan | file: %{plan.file | files: []}}
 
     one = fn file, left ->
       open = &open_file(%{plan | limit: left}, file, &1)

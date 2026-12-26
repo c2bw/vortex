@@ -420,7 +420,33 @@ defmodule Vortex.Array do
     end
   end
 
+  # Rows whose keys may differ. Columns that the native library does not type are inferred here.
+  defp inferred_rows(rows, nil, nil) do
+    with {:ok, [_ | _] = columns} <- Native.array_infer_rows(rows),
+         columns = Enum.map(columns, fn {key, _, _} = column -> {Options.name!(key), column} end),
+         names = Enum.map(columns, &elem(&1, 0)),
+         true <- Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
+         {:ok, fields} <- filled_fields(Enum.sort_by(columns, &elem(&1, 0)), rows, []),
+         {:ok, encoded} <- decode_rows(rows, fields, true) do
+      {:ok, wrap(encoded)}
+    else
+      _ -> :error
+    end
+  end
+
   defp inferred_rows(_rows, _schema, _missing), do: :error
+
+  defp filled_fields([], _rows, fields), do: {:ok, Enum.reverse(fields)}
+
+  defp filled_fields([{name, {key, _nullable, nil}} | rest], rows, fields) do
+    with {:ok, dtype} <- rows |> Enum.map(&Map.get(&1, key)) |> DType.infer(),
+         do: filled_fields(rest, rows, [{name, dtype} | fields])
+  end
+
+  defp filled_fields([{name, {_key, nullable, dtype}} | rest], rows, fields) do
+    dtype = if nullable, do: {:nullable, dtype}, else: dtype
+    filled_fields(rest, rows, [{name, dtype} | fields])
+  end
 
   defp decode_rows(rows, fields, missing_nil) do
     part_rows = div(@call_bytes, Kernel.length(fields) * 32)

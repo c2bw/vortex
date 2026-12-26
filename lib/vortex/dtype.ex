@@ -416,65 +416,6 @@ defmodule Vortex.DType do
     end
   end
 
-  @doc false
-  # Single-pass schema inference over sparse row maps (missing: nil).
-  def infer_filled_rows(rows), do: infer_filled_loop(rows, 0, %{})
-
-  defp infer_filled_loop([], total, acc) do
-    if map_size(acc) == 0 do
-      :no_keys
-    else
-      acc
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.reduce_while([], fn {name, {key, {nullable?, kind}, seen}}, fields ->
-        case dtype_of({nullable? or seen < total, kind}) do
-          {:ok, dtype} -> {:cont, [{name, dtype} | fields]}
-          :error -> {:halt, {:infer_error, name, key}}
-        end
-      end)
-      |> case do
-        {:infer_error, _, _} = error -> error
-        fields -> {:ok, :lists.reverse(fields)}
-      end
-    end
-  end
-
-  defp infer_filled_loop([row | rest], idx, acc) when is_map(row) and not is_struct(row) do
-    case merge_filled_row(Map.to_list(row), acc) do
-      {:ok, next_acc} -> infer_filled_loop(rest, idx + 1, next_acc)
-      error -> error
-    end
-  end
-
-  defp infer_filled_loop([_row | _rest], idx, _acc), do: {:not_map, idx}
-
-  defp merge_filled_row([], acc), do: {:ok, acc}
-
-  defp merge_filled_row([{key, value} | rest], acc) do
-    name = Vortex.Options.name!(key)
-
-    if not String.valid?(name) do
-      {:bad_name, "a column name is not valid UTF-8"}
-    else
-      case acc do
-        %{^name => {^key, type, seen}} ->
-          case merge_value(type, value) do
-            :error -> {:infer_error, name, key}
-            next_type -> merge_filled_row(rest, %{acc | name => {key, next_type, seen + 1}})
-          end
-
-        %{^name => {_other_key, _type, _seen}} ->
-          {:bad_name, "a column name appears twice"}
-
-        _ ->
-          case merge_value({false, :none}, value) do
-            :error -> {:infer_error, name, key}
-            next_type -> merge_filled_row(rest, Map.put(acc, name, {key, next_type, 1}))
-          end
-      end
-    end
-  end
-
   defp merge_value({_, :i64} = t, v) when is_integer(v), do: t
   defp merge_value({_, :f64} = t, v) when is_float(v), do: t
   defp merge_value({_, :utf8} = t, v) when is_binary(v), do: t
@@ -502,11 +443,14 @@ defmodule Vortex.DType do
     defp unquote(name)(_values, _nullable), do: :error
   end
 
+  # Dates of one column that are kept while it is converted, about 11 years of them.
+  @kept_dates 4096
+
   @doc false
   # Replaces stored values with calendar structs and Decimals, wherever a dtype has an exact one.
   # Nanoseconds and durations have none and stay integers. The native library writes UUIDs as text.
   def structs({:ok, values}, dtype, operation) do
-    case converter(dtype) do
+    case column_converter(dtype) do
       nil -> {:ok, values}
       convert -> {:ok, convert.(values)}
     end
@@ -517,6 +461,14 @@ defmodule Vortex.DType do
   end
 
   def structs(error, _dtype, _operation), do: error
+
+  # Converts all values of a column. The lists inside one may be too short to keep dates for.
+  defp column_converter({:list, {:nullable, dtype}}), do: column_converter({:list, dtype})
+
+  defp column_converter({:list, {:date, :days}}),
+    do: present(&dates(&1, %{}, @kept_dates, []))
+
+  defp column_converter(dtype), do: converter(dtype)
 
   # The function that converts one value, or nil when the dtype has nothing to convert.
   defp converter({:nullable, dtype}), do: converter(dtype)
@@ -539,7 +491,7 @@ defmodule Vortex.DType do
 
   # Columns by name, of which a read may have selected only some.
   defp converter({:columns, fields}) do
-    case for {name, dtype} <- fields, convert = converter(dtype), do: {name, convert} do
+    case for {name, dtype} <- fields, convert = column_converter(dtype), do: {name, convert} do
       [] ->
         nil
 
@@ -655,6 +607,25 @@ defmodule Vortex.DType do
 
     {year, month, day, div(second, 3600), div(rem(second, 3600), 60), rem(second, 60),
      count - seconds * per_second}
+  end
+
+  # Most dates of a column repeat, so some are kept, and shared by all rows that have them. Each
+  # one found gives a credit for one that is not. Without credit, they are no longer looked up.
+  defp dates([], _kept, _credit, dates), do: :lists.reverse(dates)
+  defp dates([nil | rest], kept, credit, dates), do: dates(rest, kept, credit, [nil | dates])
+
+  defp dates([days | rest], kept, 0, dates), do: dates(rest, kept, 0, [date(days) | dates])
+
+  defp dates([days | rest], kept, credit, dates) do
+    case kept do
+      %{^days => date} ->
+        dates(rest, kept, credit + 1, [date | dates])
+
+      _ ->
+        date = date(days)
+        kept = if map_size(kept) < @kept_dates, do: Map.put(kept, days, date), else: kept
+        dates(rest, kept, credit - 1, [date | dates])
+    end
   end
 
   defp date(days) when days in -3_652_059..2_932_896, do: Date.add(~D[1970-01-01], days)

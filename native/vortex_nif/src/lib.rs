@@ -14,6 +14,7 @@ mod functions;
 mod group;
 mod guard;
 mod hooks;
+mod infer;
 mod keys;
 mod layout;
 mod local;
@@ -63,7 +64,7 @@ mod atoms {
         division_by_zero, depth, nodes, if_else, coalesce, like, ilike, strpos, lower,
         timestamp_to_date, timestamp_to_time, convert_time_zone, replace_time_zone, byte_length, list_length, is_nan, list_contains, type_mismatch, invalid_cast, upstream,
         lz4, zstd, field, operator, left, right, unknown_field, literal_mismatch, infer, pack, exclude, list_sum,
-        __struct__, calendar, year, month, day, hour, minute, second, microsecond, utc_offset, std_offset, sign, coef, exp,
+        __struct__, time_zone, true_ = "true", false_ = "false", calendar, year, month, day, hour, minute, second, microsecond, utc_offset, std_offset, sign, coef, exp,
         iso = "Elixir.Calendar.ISO", date_module = "Elixir.Date", time_module = "Elixir.Time",
         naive_module = "Elixir.NaiveDateTime", datetime_module = "Elixir.DateTime", decimal_module = "Elixir.Decimal",
         queue_expired, permit, queued, dtype_mismatch, reason, name, rows, metadata, segments, segment_count, segment_bytes, footer_bytes, statistics, layout, edition, unavailable, busy, cancelled, timeout, internal, invalid_format, io, sent, range,
