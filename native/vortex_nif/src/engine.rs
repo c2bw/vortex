@@ -45,6 +45,7 @@ pub fn session() -> VortexSession {
         session.register_scalar_fn(crate::guard::NonZero);
         session.register_scalar_fn(crate::functions::Call);
     }
+    crate::sparse::initialize(&session);
     session
 }
 

@@ -158,6 +158,24 @@ defmodule Vortex.DataTest do
     assert_raise ArgumentError, ~r/:structs/, fn -> Array.to_list(table, structs: 1) end
   end
 
+  # Took a minute in a debug build, as each stored row decoded all of them again.
+  @tag timeout: 20_000
+  test "long runs of UUIDs and nulls are read quickly", %{tmp_dir: dir} do
+    path = Path.join(dir, "runs.vortex")
+    column = List.duplicate(uuid(1), 20_000) ++ List.duplicate(nil, 20_000) ++ [uuid(2)]
+    :ok = Vortex.write(path, [id: column], schema: [id: {:nullable, :uuid}])
+    table = Vortex.read!(path)
+    assert Array.to_columns!(table) == %{"id" => column}
+    assert Array.to_list!(Array.slice!(table[:id], 19_999, 2)) == [uuid(1), nil]
+    assert Array.at!(table[:id], 40_000) == uuid(2)
+
+    assert table |> Array.group_by!(:id, n: :count) |> Array.to_rows!() |> Enum.sort() ==
+             Enum.sort(
+               for {id, n} <- [{uuid(1), 20_000}, {nil, 20_000}, {uuid(2), 1}],
+                   do: %{"id" => id, "n" => n}
+             )
+  end
+
   test "timestamps are those of DateTime.from_unix/2" do
     days = [-719_529, -719_528, -719_469, -719_468, -719_163, -1, 0, 59, 11_016, 47_541]
     edges = [-377_705_116_800, -377_705_116_799, 253_402_300_799]

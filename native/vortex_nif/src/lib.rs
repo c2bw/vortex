@@ -26,6 +26,7 @@ mod remote;
 mod request;
 mod scan;
 pub mod selection;
+mod sparse;
 mod stats;
 mod text;
 mod writer;
