@@ -41,23 +41,25 @@ defmodule Vortex.DecimalTest do
     [Vortex.sum(source, :d), aggregate, array]
   end
 
-  test "totals are exact for every width, scale and sign", %{tmp_dir: dir} do
-    :rand.seed(:exsss, {26, 12, 23})
-
-    # Stored in 8, 16, 32, 64, 128 and 256 bits.
-    for precision <- [2, 4, 9, 18, 38, 60],
-        scale <- Enum.uniq([0, 1, div(precision, 2), precision]) do
+  # Stored in 8, 16, 32, 64, 128 and 256 bits. Each is a test of its own, as they write a hundred
+  # files together, which takes a busy machine longer than one test may take.
+  for precision <- [2, 4, 9, 18, 38, 60] do
+    test "totals of #{precision} digits are exact for every scale and sign", %{tmp_dir: dir} do
+      precision = unquote(precision)
+      :rand.seed(:exsss, {26, 12, precision})
       most = Integer.pow(10, precision) - 1
 
-      values =
-        [most, -most, most, 0, nil, 1, -1] ++
-          for(_ <- 1..60, do: :rand.uniform(2 * most + 1) - most - 1)
+      for scale <- Enum.uniq([0, 1, div(precision, 2), precision]) do
+        values =
+          [most, -most, most, 0, nil, 1, -1] ++
+            for(_ <- 1..60, do: :rand.uniform(2 * most + 1) - most - 1)
 
-      total = values |> Enum.reject(&is_nil/1) |> Enum.sum()
+        total = values |> Enum.reject(&is_nil/1) |> Enum.sum()
 
-      for source <- sources(dir, precision, scale, values), result <- totals(source) do
-        assert {:ok, %Decimal{} = sum} = result
-        assert unscaled(sum, scale) == total, "#{precision}, #{scale}"
+        for source <- sources(dir, precision, scale, values), result <- totals(source) do
+          assert {:ok, %Decimal{} = sum} = result
+          assert unscaled(sum, scale) == total, "#{precision}, #{scale}"
+        end
       end
     end
   end

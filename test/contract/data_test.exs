@@ -181,14 +181,15 @@ defmodule Vortex.DataTest do
     edges = [-377_705_116_800, -377_705_116_799, 253_402_300_799]
     :rand.seed(:exsss, {1, 2, 3})
     random = for _ <- 1..5_000, do: Enum.random(-377_705_116_800..253_402_300_799)
-    # Every day of 800 years, on both sides of 1970 and of leap years.
-    seconds =
-      edges ++ random ++ for(day <- days ++ Enum.to_list(-146_097..146_097), do: day * 86_400)
+    some = edges ++ random ++ Enum.map(days, &(&1 * 86_400))
+    # Every day of 800 years, on both sides of 1970 and of leap years. The unit only changes how
+    # the time of day is split, so one of them is enough.
+    every_day = Enum.map(-146_097..146_097, &(&1 * 86_400))
 
-    for {unit, name, factor} <- [
-          {:seconds, :second, 1},
-          {:ms, :millisecond, 1_000},
-          {:us, :microsecond, 1_000_000}
+    for {unit, name, factor, seconds} <- [
+          {:seconds, :second, 1, some},
+          {:ms, :millisecond, 1_000, some},
+          {:us, :microsecond, 1_000_000, some ++ every_day}
         ] do
       counts = Enum.flat_map(seconds, &[&1 * factor, &1 * factor + factor - 1])
       times = Enum.map(counts, &DateTime.from_unix!(&1, name))
