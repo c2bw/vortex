@@ -385,10 +385,7 @@ defmodule Vortex.Array do
         fields = DType.normalize_fields(schema)
         missing_nil = is_nil(missing)
 
-        part_rows =
-          Kernel.max(1, Kernel.min(@part_rows, div(@call_bytes, Kernel.length(fields) * 32)))
-
-        case decode_rows(rows, fields, missing_nil, part_rows) do
+        case decode_rows(rows, fields, missing_nil) do
           {:ok, encoded} ->
             {:ok, wrap(encoded)}
 
@@ -400,8 +397,34 @@ defmodule Vortex.Array do
         end
 
       _ ->
-        from_rows_fallback(rows, schema, missing, opts)
+        # The slower path also explains what is wrong.
+        with :error <- inferred_rows(rows, schema, missing),
+             do: from_rows_fallback(rows, schema, missing, opts)
     end
+  end
+
+  # Rows that all have the keys of the first are read twice, for their types and their values,
+  # without building columns.
+  defp inferred_rows([first | _] = rows, nil, :error)
+       when is_map(first) and not is_struct(first) and map_size(first) > 0 do
+    keys = first |> Map.keys() |> Enum.sort()
+
+    with true <- Enum.all?(keys, &(is_atom(&1) or is_binary(&1))),
+         names = Enum.map(keys, &Options.name!/1),
+         true <- Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
+         {:ok, fields} <- DType.infer_rows(rows, Enum.zip(keys, names), map_size(first)),
+         {:ok, encoded} <- decode_rows(rows, fields, false) do
+      {:ok, wrap(encoded)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp inferred_rows(_rows, _schema, _missing), do: :error
+
+  defp decode_rows(rows, fields, missing_nil) do
+    part_rows = div(@call_bytes, Kernel.length(fields) * 32)
+    decode_rows(rows, fields, missing_nil, Kernel.max(1, Kernel.min(@part_rows, part_rows)))
   end
 
   defp decode_rows(rows, fields, missing_nil, part_rows) do
@@ -520,7 +543,8 @@ defmodule Vortex.Array do
     position = Options.uint!(position, :position)
     opts = Options.validate!(opts, structs: true)
 
-    Error.translate(Native.array_at(array.reference, position, 64 * 1024 * 1024), :at)
+    Native.array_at(array.reference, position, 64 * 1024 * 1024, opts[:structs] != false)
+    |> Error.translate(:at)
     |> structs(array.dtype, opts, :at)
   end
 
@@ -534,12 +558,16 @@ defmodule Vortex.Array do
   `structs: false` to read their stored integers.
   """
   @spec to_list(t(), keyword()) :: {:ok, list()} | {:error, Error.t()}
-  def to_list(%__MODULE__{} = array, opts \\ []) do
+  def to_list(%__MODULE__{} = array, opts \\ []), do: to_terms(array, array.dtype, %{}, opts)
+
+  # `dtype` has the names of the fields as they are in the result, and `keys` those to replace.
+  defp to_terms(array, dtype, keys, opts) do
     {limits, opts} = Options.limits!(opts, structs: true)
 
-    Error.translate(Native.array_values(array.reference, limits), :to_list)
+    Native.array_values(array.reference, limits, opts[:structs] != false, keys)
+    |> Error.translate(:to_list)
     |> Error.limited(limits, array.length)
-    |> structs({:list, array.dtype}, opts, :to_list)
+    |> structs({:list, dtype}, opts, :to_list)
   end
 
   @doc "Copies an array into BEAM terms or raises a typed error."
@@ -564,10 +592,8 @@ defmodule Vortex.Array do
 
     case DType.fields(dtype(array)) do
       fields when is_list(fields) ->
-        rename = DType.key_names(array.dtype, keys)
-
-        with {:ok, rows} when rename != nil <- to_list(array, opts),
-             do: {:ok, Enum.map(rows, rename)}
+        {dtype, keys} = DType.key_names(array.dtype, keys)
+        to_terms(array, dtype, keys, opts)
 
       _ ->
         not_a_table(:to_rows)
@@ -604,7 +630,7 @@ defmodule Vortex.Array do
     case DType.fields(dtype(array)) do
       dtype_fields when is_list(dtype_fields) ->
         with {:ok, pairs} <-
-               Native.array_columns(array.reference, columns, limits)
+               Native.array_columns(array.reference, columns, limits, opts[:structs] != false)
                |> Error.translate(:to_columns)
                |> Error.limited(limits, array.length) do
           if opts[:structs] == false do

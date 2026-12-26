@@ -201,6 +201,26 @@ defmodule Vortex.ShapingTest do
       table = Array.from_rows!([row], schema: schema)
       assert Array.to_rows!(table, keys: :atoms) == [row]
       assert Array.to_rows!(table, keys: :atoms!, structs: false) == [%{row | at: 20_454}]
+
+      # The same name at two depths, other alphabets, and types read value by value or as structs.
+      row = %{
+        日本: 1,
+        é: %{日本: ~U[2026-01-01 00:00:00.000000Z], d: Decimal.new("1.50")},
+        f: [%{é: nil}]
+      }
+
+      strings = %{"日本" => 1, "é" => Map.new(row.é, fn {k, v} -> {"#{k}", v} end), "f" => row.f}
+      extra = [f: {:list, {:struct, [é: {:nullable, :i64}]}}]
+
+      inner = [日本: {:timestamp, :us, "UTC"}, d: {:decimal, 5, 2}]
+      nested = Array.from_rows!([strings], schema: [日本: :i64, é: {:struct, inner}] ++ extra)
+      assert Array.to_rows!(nested, keys: :atoms) == [row]
+      assert Array.to_rows!(nested, keys: :atoms!) == [row]
+      assert Array.to_rows!(nested) == Array.to_list!(nested)
+
+      assert {:error, %{code: :resource_limit}} =
+               Array.to_rows(nested, keys: :atoms, max_bytes: 8)
+
       odd = Array.from_columns!([{"no such atom #{System.unique_integer()}", [1]}])
       assert_raise ArgumentError, fn -> Array.to_rows(odd, keys: :atoms!) end
       assert_raise ArgumentError, ~r/:keys/, fn -> Array.to_rows(table, keys: :other) end

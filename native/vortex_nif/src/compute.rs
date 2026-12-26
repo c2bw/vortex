@@ -171,7 +171,7 @@ fn array_reduce(
             {
                 return Ok(atoms::nil().encode(env));
             }
-            return convert::scalar_output(env, &sum, &mut budget, 0);
+            return convert::scalar_output(env, &sum, &mut budget, 0, &convert::Style::default());
         }
         if operation == atoms::min() || operation == atoms::max() {
             if !crate::aggregate::has_extrema(array.dtype()) {
@@ -191,7 +191,7 @@ fn array_reduce(
                     } else {
                         extrema.max
                     };
-                    convert::scalar_output(env, &value, &mut budget, 0)
+                    convert::scalar_output(env, &value, &mut budget, 0, &convert::Style::default())
                 }
             };
         }
@@ -211,8 +211,9 @@ fn array_stats(env: Env<'_>, array: ResourceArc<Array>) -> Result<Term<'_>, Atom
                 Precision::Inexact(value) => (atoms::inexact(), value),
                 Precision::Absent => continue,
             };
-            let term = convert::scalar_output(env, &value, &mut budget, 0)
-                .unwrap_or_else(|_| atoms::unknown().encode(env));
+            let term =
+                convert::scalar_output(env, &value, &mut budget, 0, &convert::Style::default())
+                    .unwrap_or_else(|_| atoms::unknown().encode(env));
             pairs.push((stat.to_string(), (precision, term)));
         }
         Term::map_from_pairs(env, &pairs).map_err(|_| atoms::internal())

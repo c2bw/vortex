@@ -148,7 +148,9 @@ impl Encoder for Value {
         let mut budget = convert::MAX_INPUT_BYTES;
         self.0
             .as_ref()
-            .and_then(|scalar| convert::scalar_output(env, scalar, &mut budget, 0).ok())
+            .and_then(|scalar| {
+                convert::scalar_output(env, scalar, &mut budget, 0, &convert::Style::default()).ok()
+            })
             .unwrap_or_else(|| atoms::nil().encode(env))
     }
 }

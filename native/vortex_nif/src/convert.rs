@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 
 use arrow_buffer::i256;
@@ -519,6 +520,47 @@ pub fn binary<'a>(env: Env<'a>, data: &[u8]) -> Term<'a> {
 }
 
 const UUID_BYTES: usize = 16;
+
+/// How stored values are written as terms.
+#[derive(Default)]
+pub struct Style {
+    /// UUIDs become text instead of their 16 bytes.
+    pub uuid_text: bool,
+    /// The atoms to use as map keys. Other names become strings.
+    pub keys: HashMap<String, Atom>,
+}
+
+impl Style {
+    pub fn key<'a>(&self, env: Env<'a>, name: &str) -> Term<'a> {
+        match self.keys.get(name) {
+            Some(atom) => atom.to_term(env),
+            None => binary(env, name.as_bytes()),
+        }
+    }
+
+    pub fn uuid<'a>(&self, env: Env<'a>, bytes: &[u8]) -> Term<'a> {
+        match <&[u8; UUID_BYTES]>::try_from(bytes) {
+            Ok(bytes) if self.uuid_text => binary(env, &uuid_text(bytes)),
+            _ => binary(env, bytes),
+        }
+    }
+}
+
+/// The lowercase text of a UUID, such as `550e8400-e29b-41d4-a716-446655440000`.
+fn uuid_text(bytes: &[u8; UUID_BYTES]) -> [u8; 36] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [b'-'; 36];
+    let mut at = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            at += 1;
+        }
+        text[at] = DIGITS[usize::from(byte >> 4)];
+        text[at + 1] = DIGITS[usize::from(byte & 15)];
+        at += 2;
+    }
+    text
+}
 
 /// The UUID type without a declared version. Others keep their metadata as extension types.
 fn uuid_dtype() -> DType {
@@ -2386,6 +2428,7 @@ pub fn scalar_output<'a>(
     scalar: &Scalar,
     budget: &mut usize,
     depth: usize,
+    style: &Style,
 ) -> Result<Term<'a>, Atom> {
     if depth >= MAX_DEPTH {
         return Err(atoms::resource_limit());
@@ -2405,7 +2448,7 @@ pub fn scalar_output<'a>(
                     _ => None,
                 })
                 .collect();
-            return Ok(binary(env, &bytes));
+            return Ok(style.uuid(env, &bytes));
         }
         if ext.metadata_opt::<AnyTemporal>().is_none() {
             return Err(atoms::unsupported_type());
@@ -2415,6 +2458,7 @@ pub fn scalar_output<'a>(
             &scalar.as_extension().to_storage_scalar(),
             budget,
             depth + 1,
+            style,
         );
     }
     Ok(match scalar.value() {
@@ -2456,7 +2500,8 @@ pub fn scalar_output<'a>(
                     .map(|((name, child), value)| {
                         let scalar = Scalar::try_new(child, value.clone())
                             .map_err(|_| atoms::invalid_format())?;
-                        Ok((name, scalar_output(env, &scalar, budget, depth + 1)?))
+                        let term = scalar_output(env, &scalar, budget, depth + 1, style)?;
+                        Ok((style.key(env, name.as_ref()), term))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Term::map_from_pairs(env, &pairs).map_err(|_| atoms::internal())?
@@ -2467,7 +2512,7 @@ pub fn scalar_output<'a>(
                     .map(|value| {
                         let scalar = Scalar::try_new(child.as_ref().clone(), value.clone())
                             .map_err(|_| atoms::invalid_format())?;
-                        scalar_output(env, &scalar, budget, depth + 1)
+                        scalar_output(env, &scalar, budget, depth + 1, style)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 values.encode(env)

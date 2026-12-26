@@ -68,36 +68,42 @@ defmodule Vortex.DType do
   def first_difference(a, b, path), do: {path, "type #{inspect(a)} becomes #{inspect(b)}"}
 
   @doc false
-  # A function that turns the string keys of a row, also of the structs inside it, into atoms.
-  # Returns nil when there is nothing to change.
-  def key_names(_dtype, :strings), do: nil
-  def key_names(dtype, :atoms), do: renamer(dtype, &String.to_atom/1)
-  def key_names(dtype, :atoms!), do: renamer(dtype, &String.to_existing_atom/1)
+  # The type with the names of its fields as `keys` asks, at every depth, and a map from each name
+  # that becomes an atom. All atoms are created here.
+  def key_names(dtype, :strings), do: {dtype, %{}}
+  def key_names(dtype, :atoms), do: rename(dtype, &String.to_atom/1, %{})
+  def key_names(dtype, :atoms!), do: rename(dtype, &String.to_existing_atom/1, %{})
 
   def key_names(_dtype, _keys),
     do: raise(ArgumentError, ":keys must be :strings, :atoms or :atoms!")
 
-  defp renamer({:nullable, dtype}, to_atom) do
-    with inner when inner != nil <- renamer(dtype, to_atom), do: &(&1 && inner.(&1))
-  end
-
-  defp renamer({:struct, fields}, to_atom) do
-    fields = for {name, dtype} <- fields, do: {name, to_atom.(name), renamer(dtype, to_atom)}
-
-    fn row ->
-      Map.new(fields, fn
-        {name, key, nil} -> {key, Map.fetch!(row, name)}
-        {name, key, inner} -> {key, inner.(Map.fetch!(row, name))}
+  defp rename({:struct, fields}, to_atom, names) do
+    {fields, names} =
+      Enum.map_reduce(fields, names, fn {name, dtype}, names ->
+        key = to_atom.(name)
+        {dtype, names} = rename(dtype, to_atom, Map.put(names, name, key))
+        {{key, dtype}, names}
       end)
-    end
+
+    {{:struct, fields}, names}
   end
 
-  defp renamer({:list, dtype}, to_atom), do: rename_each(renamer(dtype, to_atom))
-  defp renamer({:fixed_size_list, dtype, _}, to_atom), do: rename_each(renamer(dtype, to_atom))
-  defp renamer(_dtype, _to_atom), do: nil
+  defp rename({:nullable, dtype}, to_atom, names) do
+    {dtype, names} = rename(dtype, to_atom, names)
+    {{:nullable, dtype}, names}
+  end
 
-  defp rename_each(nil), do: nil
-  defp rename_each(inner), do: &Enum.map(&1, inner)
+  defp rename({:list, dtype}, to_atom, names) do
+    {dtype, names} = rename(dtype, to_atom, names)
+    {{:list, dtype}, names}
+  end
+
+  defp rename({:fixed_size_list, dtype, size}, to_atom, names) do
+    {dtype, names} = rename(dtype, to_atom, names)
+    {{:fixed_size_list, dtype, size}, names}
+  end
+
+  defp rename(dtype, _to_atom, names), do: {dtype, names}
 
   @doc false
   # The same type with nulls allowed everywhere but in the row itself.
@@ -497,8 +503,8 @@ defmodule Vortex.DType do
   end
 
   @doc false
-  # Replaces stored values with calendar structs, Decimals and UUID text, wherever a dtype has an
-  # exact one. Nanoseconds and durations have none and stay integers.
+  # Replaces stored values with calendar structs and Decimals, wherever a dtype has an exact one.
+  # Nanoseconds and durations have none and stay integers. The native library writes UUIDs as text.
   def structs({:ok, values}, dtype, operation) do
     case converter(dtype) do
       nil -> {:ok, values}
@@ -549,9 +555,6 @@ defmodule Vortex.DType do
     end
   end
 
-  defp converter(:uuid), do: present(&uuid/1)
-  defp converter({:extension, "vortex.uuid", _metadata, _storage}), do: present(&uuid/1)
-
   defp converter({:date, :days}), do: present(&date/1)
 
   defp converter({:date, :ms}),
@@ -574,16 +577,44 @@ defmodule Vortex.DType do
     end)
   end
 
+  # Written out because `DateTime.from_unix/2` and `DateTime.to_naive/1` take longer.
   defp converter({:timestamp, unit, zone}) when unit in [:us, :ms, :seconds] do
-    unit = %{us: :microsecond, ms: :millisecond, seconds: :second}[unit]
+    {factor, precision} = precision(unit)
+    per_second = div(1_000_000, factor)
 
-    present(fn count ->
-      case DateTime.from_unix(count, unit) do
-        {:ok, value} when is_nil(zone) -> DateTime.to_naive(value)
-        {:ok, value} -> value
-        {:error, _} -> throw({__MODULE__, :overflow})
-      end
-    end)
+    if zone do
+      present(fn count ->
+        {year, month, day, hour, minute, second, part} = civil(count, per_second)
+
+        %DateTime{
+          year: year,
+          month: month,
+          day: day,
+          hour: hour,
+          minute: minute,
+          second: second,
+          microsecond: {part * factor, precision},
+          time_zone: "Etc/UTC",
+          zone_abbr: "UTC",
+          utc_offset: 0,
+          std_offset: 0
+        }
+      end)
+    else
+      present(fn count ->
+        {year, month, day, hour, minute, second, part} = civil(count, per_second)
+
+        %NaiveDateTime{
+          year: year,
+          month: month,
+          day: day,
+          hour: hour,
+          minute: minute,
+          second: second,
+          microsecond: {part * factor, precision}
+        }
+      end)
+    end
   end
 
   defp converter({:decimal, _precision, scale}) do
@@ -594,10 +625,6 @@ defmodule Vortex.DType do
 
   defp converter(_dtype), do: nil
 
-  defp uuid(<<a::binary-4, b::binary-2, c::binary-2, d::binary-2, e::binary-6>>) do
-    Enum.map_join([a, b, c, d, e], "-", &Base.encode16(&1, case: :lower))
-  end
-
   defp each(nil), do: nil
   defp each(convert), do: present(fn values -> Enum.map(values, convert) end)
 
@@ -606,6 +633,28 @@ defmodule Vortex.DType do
       nil -> nil
       value -> convert.(value)
     end
+  end
+
+  # Splits a count since 1970 into a date and a time of day, for the years -9999 to 9999.
+  defp civil(count, per_second) do
+    seconds = Integer.floor_div(count, per_second)
+    if seconds not in -377_705_116_800..253_402_300_799, do: throw({__MODULE__, :overflow})
+    second = Integer.mod(seconds, 86_400)
+
+    # Years start in March, so that the leap day is the last day of a year. An era has 400 years;
+    # counting from 25 eras before the year 0 leaves no negative numbers.
+    days = div(seconds - second, 86_400) + 719_468 + 25 * 146_097
+    era = div(days, 146_097)
+    day = rem(days, 146_097)
+    year = div(day - div(day, 1460) + div(day, 36_524) - div(day, 146_096), 365)
+    day = day - (365 * year + div(year, 4) - div(year, 100))
+    month = div(5 * day + 2, 153)
+    day = day - div(153 * month + 2, 5) + 1
+    year = year + 400 * (era - 25)
+    {year, month} = if month < 10, do: {year, month + 3}, else: {year + 1, month - 9}
+
+    {year, month, day, div(second, 3600), div(rem(second, 3600), 60), rem(second, 60),
+     count - seconds * per_second}
   end
 
   defp date(days) when days in -3_652_059..2_932_896, do: Date.add(~D[1970-01-01], days)

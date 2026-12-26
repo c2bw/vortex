@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use crate::convert::Style;
 use crate::request::{caught, guarded};
 use rustler::{Atom, Encoder, Env, ResourceArc, Term};
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
@@ -185,6 +188,7 @@ fn array_at(
     array: ResourceArc<Array>,
     index: usize,
     budget: usize,
+    uuid_text: bool,
 ) -> Result<Term<'_>, Atom> {
     caught(|| {
         if index >= array.0.len() {
@@ -195,7 +199,11 @@ fn array_at(
             .0
             .execute_scalar(index, &mut session.create_execution_ctx())
             .map_err(crate::local::read_error)?;
-        convert::scalar_output(env, &scalar, &mut { budget }, 0)
+        let style = Style {
+            uuid_text,
+            ..Style::default()
+        };
+        convert::scalar_output(env, &scalar, &mut { budget }, 0, &style)
     })
 }
 
@@ -204,6 +212,8 @@ fn array_values(
     env: Env<'_>,
     array: ResourceArc<Array>,
     limits: (usize, usize),
+    uuid_text: bool,
+    keys: HashMap<String, Atom>,
 ) -> Result<Term<'_>, Atom> {
     caught(|| {
         if array.0.len() > limits.0 || array.0.len() > limits.1 / 32 {
@@ -211,7 +221,8 @@ fn array_values(
         }
         let mut budget = limits.1;
         let mut ctx = request::executor()?.session.create_execution_ctx();
-        values(env, &array.0, &mut budget, &mut ctx)
+        let style = Style { uuid_text, keys };
+        values(env, &array.0, &style, &mut budget, &mut ctx)
     })
 }
 
@@ -219,19 +230,20 @@ fn array_values(
 fn values<'a>(
     env: Env<'a>,
     array: &ArrayRef,
+    style: &Style,
     budget: &mut usize,
     ctx: &mut ExecutionCtx,
 ) -> Result<Term<'a>, Atom> {
     let array = resolve_lazy(array, ctx)?;
     let mut remaining = *budget;
-    match crate::output::list_term(env, &array, ctx, &mut remaining) {
+    match crate::output::list_term(env, &array, ctx, &mut remaining, style) {
         Ok(list) => {
             *budget = remaining;
             Ok(list)
         }
         // The columnar pass also charges values below null parents, so the exact pass decides.
         Err(code) if code == atoms::resource_limit() => {
-            crate::output::probe_list(env, &array, budget, 0, ctx)
+            crate::output::probe_list(env, &array, style, budget, 0, ctx)
         }
         Err(code) => Err(code),
     }
@@ -246,6 +258,7 @@ fn array_columns<'a>(
     array: ResourceArc<Array>,
     selected: Option<Vec<String>>,
     limits: (usize, usize),
+    uuid_text: bool,
 ) -> Result<Term<'a>, Atom> {
     caught(|| {
         let fields = engine::schema_fields(array.0.dtype()).ok_or_else(atoms::unsupported_type)?;
@@ -273,10 +286,14 @@ fn array_columns<'a>(
         }
         let mut budget = limits.1;
         let mut ctx = request::executor()?.session.create_execution_ctx();
+        let style = Style {
+            uuid_text,
+            ..Style::default()
+        };
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
             let child = field(&array.0, &name)?;
-            let encoded = values(env, &child, &mut budget, &mut ctx)?;
+            let encoded = values(env, &child, &style, &mut budget, &mut ctx)?;
             columns.push((name, encoded));
         }
         Ok(columns.encode(env))

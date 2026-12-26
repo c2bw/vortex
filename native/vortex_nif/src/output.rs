@@ -28,7 +28,7 @@ use vortex::dtype::{DType, NativePType};
 use vortex::mask::Mask;
 use vortex::temporal::datetime::AnyTemporal;
 
-use crate::convert::{self, MAX_DEPTH};
+use crate::convert::{self, MAX_DEPTH, Style};
 use crate::group::{Cells, Column};
 use crate::local::read_error;
 use crate::{atoms, engine};
@@ -47,7 +47,8 @@ const STRING_BLOCK_BYTES: usize = 1024;
 const STRING_WINDOW: usize = 128;
 
 #[derive(Clone, Copy)]
-struct RawAtoms {
+struct RawAtoms<'s> {
+    style: &'s Style,
     nil: ERL_NIF_TERM,
     true_: ERL_NIF_TERM,
     false_: ERL_NIF_TERM,
@@ -56,10 +57,11 @@ struct RawAtoms {
     neg_inf: ERL_NIF_TERM,
 }
 
-impl RawAtoms {
+impl<'s> RawAtoms<'s> {
     #[inline]
-    fn get() -> Self {
+    fn get(style: &'s Style) -> Self {
         Self {
+            style,
             nil: atoms::nil().as_c_arg(),
             true_: rustler::types::atom::true_().as_c_arg(),
             false_: rustler::types::atom::false_().as_c_arg(),
@@ -504,6 +506,7 @@ pub fn list_term<'a>(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
     budget: &mut usize,
+    style: &Style,
 ) -> Result<Term<'a>, Atom> {
     let len = array.len();
     if len == 0 {
@@ -515,7 +518,7 @@ pub fn list_term<'a>(
     if minimum > *budget {
         return Err(atoms::resource_limit());
     }
-    let raw = RawAtoms::get();
+    let raw = RawAtoms::get(style);
     if let Some(list) = repeated_list(env, array, &raw, budget, ctx)? {
         return Ok(list);
     }
@@ -658,7 +661,7 @@ fn prepend_array_to_list(
         return Ok(());
     }
     if !is_fast_dtype(array.dtype()) {
-        return prepend_probe_to_list(env, array, budget, depth, ctx, tail);
+        return prepend_probe_to_list(env, array, raw.style, budget, depth, ctx, tail);
     }
 
     charge(budget, len * TERM_BYTES)?;
@@ -748,7 +751,7 @@ fn prepend_array_to_list(
             match &valid {
                 Mask::AllTrue(_) => {
                     for uuid in chunks.rev() {
-                        let t = convert::binary(env, uuid).as_c_arg();
+                        let t = raw.style.uuid(env, uuid).as_c_arg();
                         *tail = unsafe { enif_make_list_cell(raw_env, t, *tail) };
                     }
                 }
@@ -756,7 +759,7 @@ fn prepend_array_to_list(
                     let vbits = values.bit_buffer();
                     for (i, uuid) in chunks.enumerate().rev() {
                         let t = if vbits.value(i) {
-                            convert::binary(env, uuid).as_c_arg()
+                            raw.style.uuid(env, uuid).as_c_arg()
                         } else {
                             raw.nil
                         };
@@ -781,7 +784,7 @@ fn prepend_array_to_list(
             let mut keys = Vec::with_capacity(ncols);
             let mut columns = Vec::with_capacity(ncols);
             for (name, field) in array.names().iter().zip(array.iter_unmasked_fields()) {
-                keys.push(convert::binary(env, name.as_ref().as_bytes()).as_c_arg());
+                keys.push(raw.style.key(env, name.as_ref()).as_c_arg());
                 columns.push(raw_terms(env, field, raw, budget, depth + 1, ctx)?);
             }
             let mut row_vals = vec![raw.nil; ncols];
@@ -939,7 +942,15 @@ fn prepend_array_to_list(
         other => {
             // `len * TERM_BYTES` was already charged above; restore before probing.
             *budget += len * TERM_BYTES;
-            prepend_probe_to_list(env, &other.into_array(), budget, depth, ctx, tail)
+            prepend_probe_to_list(
+                env,
+                &other.into_array(),
+                raw.style,
+                budget,
+                depth,
+                ctx,
+                tail,
+            )
         }
     }
 }
@@ -991,7 +1002,7 @@ fn append_raw_terms(
         return Ok(());
     }
     if !is_fast_dtype(array.dtype()) {
-        return append_probe_terms(env, array, budget, depth, ctx, out);
+        return append_probe_terms(env, array, raw.style, budget, depth, ctx, out);
     }
 
     charge(budget, len * TERM_BYTES)?;
@@ -1070,13 +1081,13 @@ fn append_raw_terms(
                 .chunks_exact(storage.list_size() as usize);
             match &valid {
                 Mask::AllTrue(_) => {
-                    out.extend(chunks.map(|uuid| convert::binary(env, uuid).as_c_arg()));
+                    out.extend(chunks.map(|uuid| raw.style.uuid(env, uuid).as_c_arg()));
                 }
                 Mask::Values(values) => {
                     let vbits = values.bit_buffer();
                     out.extend(chunks.zip(vbits.iter()).map(|(uuid, v)| {
                         if v {
-                            convert::binary(env, uuid).as_c_arg()
+                            raw.style.uuid(env, uuid).as_c_arg()
                         } else {
                             raw.nil
                         }
@@ -1094,7 +1105,7 @@ fn append_raw_terms(
             let mut keys = Vec::with_capacity(ncols);
             let mut columns = Vec::with_capacity(ncols);
             for (name, field) in array.names().iter().zip(array.iter_unmasked_fields()) {
-                keys.push(convert::binary(env, name.as_ref().as_bytes()).as_c_arg());
+                keys.push(raw.style.key(env, name.as_ref()).as_c_arg());
                 columns.push(raw_terms(env, field, raw, budget, depth + 1, ctx)?);
             }
             let mut row_vals = vec![raw.nil; ncols];
@@ -1241,7 +1252,7 @@ fn append_raw_terms(
         }
         other => {
             *budget += len * TERM_BYTES;
-            append_probe_terms(env, &other.into_array(), budget, depth, ctx, out)
+            append_probe_terms(env, &other.into_array(), raw.style, budget, depth, ctx, out)
         }
     }
 }
@@ -1265,6 +1276,7 @@ fn lengths(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<Vec<usize>, Atom>
 fn prepend_probe_to_list(
     env: Env<'_>,
     array: &ArrayRef,
+    style: &Style,
     budget: &mut usize,
     depth: usize,
     ctx: &mut ExecutionCtx,
@@ -1274,7 +1286,7 @@ fn prepend_probe_to_list(
     let mut probe = array.repeated_probe();
     for index in (0..array.len()).rev() {
         let scalar = probe.execute_scalar(index, ctx).map_err(read_error)?;
-        let term = convert::scalar_output(env, &scalar, budget, depth)?;
+        let term = convert::scalar_output(env, &scalar, budget, depth, style)?;
         *tail = unsafe { enif_make_list_cell(raw_env, term.as_c_arg(), *tail) };
     }
     Ok(())
@@ -1283,6 +1295,7 @@ fn prepend_probe_to_list(
 fn append_probe_terms(
     env: Env<'_>,
     array: &ArrayRef,
+    style: &Style,
     budget: &mut usize,
     depth: usize,
     ctx: &mut ExecutionCtx,
@@ -1291,7 +1304,7 @@ fn append_probe_terms(
     let mut probe = array.repeated_probe();
     for index in 0..array.len() {
         let scalar = probe.execute_scalar(index, ctx).map_err(read_error)?;
-        let term = convert::scalar_output(env, &scalar, budget, depth)?;
+        let term = convert::scalar_output(env, &scalar, budget, depth, style)?;
         out.push(term.as_c_arg());
     }
     Ok(())
@@ -1302,11 +1315,12 @@ fn append_probe_terms(
 pub fn probe_list<'a>(
     env: Env<'a>,
     array: &ArrayRef,
+    style: &Style,
     budget: &mut usize,
     depth: usize,
     ctx: &mut ExecutionCtx,
 ) -> Result<Term<'a>, Atom> {
     let mut tail = Term::list_new_empty(env).as_c_arg();
-    prepend_probe_to_list(env, array, budget, depth, ctx, &mut tail)?;
+    prepend_probe_to_list(env, array, style, budget, depth, ctx, &mut tail)?;
     Ok(unsafe { Term::new(env, tail) })
 }

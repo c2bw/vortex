@@ -114,6 +114,135 @@ defmodule Vortex.DataTest do
     assert message =~ ":uuid"
   end
 
+  test "UUIDs become text at every depth and in every encoding", %{tmp_dir: dir} do
+    ids = for i <- 1..3, do: uuid(i)
+    [a, b, c] = ids
+    raw = for id <- ids, do: id |> String.replace("-", "") |> Base.decode16!(case: :lower)
+    pair = {:struct, [id: {:nullable, :uuid}]}
+
+    schema = [
+      list: {:list, {:nullable, :uuid}},
+      fixed: {:fixed_size_list, :uuid, 2},
+      row: {:nullable, pair},
+      rows: {:list, pair},
+      # A decimal beside it takes the path that reads value by value.
+      mixed: {:struct, [id: :uuid, n: {:decimal, 10, 2}]}
+    ]
+
+    rows =
+      for {id, other} <- [{a, b}, {b, c}, {c, a}] do
+        %{
+          list: [id, nil],
+          fixed: [id, other],
+          row: if(id != b, do: %{id: id}),
+          rows: [%{id: other}, %{id: nil}],
+          mixed: %{id: id, n: Decimal.new("1.25")}
+        }
+      end
+
+    table = Array.from_rows!(rows, schema: schema)
+    assert Array.to_rows!(table, keys: :atoms) == rows
+    assert Array.at!(table, 1)["fixed"] == [b, c]
+    assert Array.at!(table[:fixed], 1, structs: false) == Enum.drop(raw, 1)
+    assert Array.to_list!(table[:fixed], structs: false) |> hd() == Enum.take(raw, 2)
+    assert %{"mixed" => [%{"id" => first} | _]} = Array.to_columns!(table, structs: false)
+    assert first == hd(raw)
+
+    # Repeated values and nulls are stored in other encodings.
+    path = Path.join(dir, "repeated.vortex")
+    column = List.duplicate(a, 2_000) ++ List.duplicate(nil, 2_000) ++ [b]
+    :ok = Vortex.write(path, [id: column], schema: [id: {:nullable, :uuid}])
+    assert path |> Vortex.read!() |> Array.to_columns!() == %{"id" => column}
+    empty = Array.from_list!([], dtype: :uuid)
+    assert Array.to_list!(empty) == []
+    assert_raise ArgumentError, ~r/:structs/, fn -> Array.to_list(table, structs: 1) end
+  end
+
+  test "timestamps are those of DateTime.from_unix/2" do
+    days = [-719_529, -719_528, -719_469, -719_468, -719_163, -1, 0, 59, 11_016, 47_541]
+    edges = [-377_705_116_800, -377_705_116_799, 253_402_300_799]
+    :rand.seed(:exsss, {1, 2, 3})
+    random = for _ <- 1..5_000, do: Enum.random(-377_705_116_800..253_402_300_799)
+    # Every day of 800 years, on both sides of 1970 and of leap years.
+    seconds =
+      edges ++ random ++ for(day <- days ++ Enum.to_list(-146_097..146_097), do: day * 86_400)
+
+    for {unit, name, factor} <- [
+          {:seconds, :second, 1},
+          {:ms, :millisecond, 1_000},
+          {:us, :microsecond, 1_000_000}
+        ] do
+      counts = Enum.flat_map(seconds, &[&1 * factor, &1 * factor + factor - 1])
+      times = Enum.map(counts, &DateTime.from_unix!(&1, name))
+      budget = [max_bytes: 1_000_000_000]
+
+      utc = Array.from_list!(counts, dtype: {:timestamp, unit, "UTC"})
+      assert Array.to_list!(utc, budget) == times
+      naive = Array.from_list!(counts, dtype: {:timestamp, unit, nil})
+      assert Array.to_list!(naive, budget) == Enum.map(times, &DateTime.to_naive/1)
+
+      for count <- [-377_705_116_800 * factor - 1, 253_402_300_800 * factor] do
+        array = Array.from_list!([count], dtype: {:timestamp, unit, "UTC"})
+        assert {:error, %Error{code: :overflow}} = Array.to_list(array)
+        assert Array.to_list!(array, structs: false) == [count]
+      end
+    end
+  end
+
+  test "rows without a schema give the same table and errors as columns" do
+    same = fn rows ->
+      columns = Map.new(Map.keys(hd(rows)), fn key -> {key, Enum.map(rows, & &1[key])} end)
+      table = Array.from_rows!(rows)
+      expected = Array.from_columns!(columns)
+      assert Array.dtype(table) == Array.dtype(expected)
+      assert Array.to_rows!(table) == Array.to_rows!(expected)
+      table
+    end
+
+    values = [
+      {1, 2.5},
+      {nil, 1},
+      {:active, "text"},
+      {true, nil},
+      {~D[2026-01-01], nil},
+      {~U[2026-01-01 00:00:00Z], ~U[2026-01-01 00:00:00.5Z]},
+      {Decimal.new("1.5"), Decimal.new("20.25")},
+      {[1, nil], [2.5]},
+      {%{x: 1, y: [%{z: "a"}]}, %{x: nil, y: []}},
+      {:nan, 1}
+    ]
+
+    for {a, b} <- values, do: same.([%{v: a, n: 1}, %{v: b, n: 2}])
+
+    # Fields are sorted by name, also with keys of both kinds, many keys and other alphabets.
+    row = Map.new(1..40, &{:"key_#{&1}", &1})
+    same.([row, row])
+    same.([%{"b" => 1, "a" => 2}, %{"b" => 3, "a" => 4}])
+    same.([%{"a" => 1, z: 2}, %{"a" => 3, z: 4}])
+    same.([%{"ключ" => 2, é: 1, 日本: "x"}])
+
+    # More cells than one native call takes.
+    wide = for i <- 1..60_000, do: Map.new(1..40, fn c -> {:"c#{c}", i * c} end)
+    table = Array.from_rows!(wide)
+    assert Array.length(table) == 60_000
+    assert Array.sum!(table[:c40]) == 40 * div(60_000 * 60_001, 2)
+
+    for {rows, code, text} <- [
+          {[%{a: 1}, %{a: "x"}], :schema_mismatch, ~r/"a": it starts with integers but row 1/},
+          {[%{a: 1}, %{a: 1, b: 2}], :schema_mismatch, ~r/row 1 does not have the same keys/},
+          {[%{a: 1}, :x], :schema_mismatch, ~r/row 1 does not have the same keys/},
+          {[%{a: nil}], :schema_mismatch, ~r/no values to infer/},
+          {[%{:a => 1, "a" => 2}], :schema_mismatch, ~r/appears twice/},
+          {[%{a: 1}, %{a: 2 ** 70}], :overflow, ~r/"a", row 1/},
+          {[%{a: "x"}, %{a: <<255>>}], :schema_mismatch, ~r/not valid text/},
+          {[%{}], :schema_mismatch, ~r/not a plain map/},
+          {[~D[2026-01-01]], :schema_mismatch, ~r/not a plain map/}
+        ] do
+      assert {:error, %Error{code: ^code, message: message}} = Array.from_rows(rows)
+      assert message =~ text
+    end
+  end
+
   test "columns are read with [] and Enum explains itself" do
     table = Array.from_columns!(id: 1..3, at: [%{x: 1}, %{x: 2}, %{x: 3}])
     assert Array.to_list!(table["id"]) == [1, 2, 3]

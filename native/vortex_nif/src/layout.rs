@@ -153,8 +153,14 @@ fn statistics<'a>(env: Env<'a>, file: &vortex::file::VortexFile) -> Term<'a> {
                         Precision::Inexact(value) => (atoms::inexact(), value),
                         Precision::Absent => return None,
                     };
-                    let term = convert::scalar_output(env, value, &mut budget, 0)
-                        .unwrap_or_else(|_| atoms::unknown().encode(env));
+                    let term = convert::scalar_output(
+                        env,
+                        value,
+                        &mut budget,
+                        0,
+                        &convert::Style::default(),
+                    )
+                    .unwrap_or_else(|_| atoms::unknown().encode(env));
                     Some((stat.aggregate_fn().to_string(), precision, term).encode(env))
                 })
                 .collect();

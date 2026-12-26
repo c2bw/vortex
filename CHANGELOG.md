@@ -2,6 +2,13 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## Unreleased
+
+- **Improved**: UUIDs are converted to text natively, about 30 times faster.
+- **Improved**: `Vortex.Array.to_rows/2` and `Vortex.stream_rows!/2` with `keys: :atoms` or `:atoms!` build each row once, and are more than twice as fast.
+- **Improved**: `Vortex.Array.from_rows/2` without a `:schema` no longer turns the rows into columns first. It takes about a third less time with 5 columns, and a quarter of the time with 50.
+- **Improved**: timestamps are converted to `DateTime` and `NaiveDateTime` in 30 to 45% less time.
+
 ## 0.1.7 (2026-12-25)
 
 - **Added**: `Vortex.Array.is_sorted/3` checks whether rows are in the order of some keys, and `Vortex.Array.search_sorted/3` finds where a value belongs in a sorted column.
