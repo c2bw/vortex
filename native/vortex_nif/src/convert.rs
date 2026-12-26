@@ -513,6 +513,25 @@ fn special_float(term: Term) -> rustler::NifResult<f64> {
     }
 }
 
+/// The atom called `name`, unless there is none yet.
+///
+/// Before NIF 2.17, which needs OTP 26, the function for this only knows the characters of Latin-1.
+/// Others are found through the external term format, which creates no atoms either.
+fn existing_atom(env: Env, name: &str) -> Option<Atom> {
+    if name.chars().all(|c| c <= '\u{ff}') {
+        return Atom::existing_from_str(env, name).ok();
+    }
+    const VERSION: u8 = 131;
+    const ATOM_UTF8_EXT: u8 = 118;
+    let size = u16::try_from(name.len()).ok()?;
+    let mut encoded = Vec::with_capacity(4 + name.len());
+    encoded.extend([VERSION, ATOM_UTF8_EXT]);
+    encoded.extend(size.to_be_bytes());
+    encoded.extend(name.as_bytes());
+    let (term, _) = env.binary_to_term(&encoded)?;
+    Atom::from_term(term).ok()
+}
+
 pub fn binary<'a>(env: Env<'a>, data: &[u8]) -> Term<'a> {
     let mut buffer = NewBinary::new(env, data.len());
     buffer.as_mut_slice().copy_from_slice(data);
@@ -723,8 +742,7 @@ pub fn scalar_input(term: Term, dtype: &DType, budget: &mut usize) -> Result<Sca
             for (field, child) in engine::schema_fields(dtype).into_iter().flatten() {
                 let value = match term.map_get(field) {
                     Ok(value) => value,
-                    Err(_) => Atom::existing_from_str(term.get_env(), field)
-                        .ok()
+                    Err(_) => existing_atom(term.get_env(), field)
                         .and_then(|key| term.map_get(key).ok())
                         .ok_or_else(atoms::schema_mismatch)?,
                 };
@@ -2301,7 +2319,7 @@ pub fn rows_input(
             return Err((atoms::schema_mismatch(), None, 0));
         }
         let bin_key = binary(env, name.as_bytes()).as_c_arg();
-        let atom_key = Atom::existing_from_str(env, &name).ok().map(Atom::as_c_arg);
+        let atom_key = existing_atom(env, &name).map(Atom::as_c_arg);
         let builder = ColBuilder::new(&col_dtype, len);
         if !builder.is_generic() {
             fast_cols += 1;

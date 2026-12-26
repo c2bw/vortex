@@ -209,11 +209,10 @@ defmodule Vortex.ShapingTest do
         f: [%{é: nil}]
       }
 
-      strings = %{"日本" => 1, "é" => Map.new(row.é, fn {k, v} -> {"#{k}", v} end), "f" => row.f}
       extra = [f: {:list, {:struct, [é: {:nullable, :i64}]}}]
 
       inner = [日本: {:timestamp, :us, "UTC"}, d: {:decimal, 5, 2}]
-      nested = Array.from_rows!([strings], schema: [日本: :i64, é: {:struct, inner}] ++ extra)
+      nested = Array.from_rows!([row], schema: [日本: :i64, é: {:struct, inner}] ++ extra)
       assert Array.to_rows!(nested, keys: :atoms) == [row]
       assert Array.to_rows!(nested, keys: :atoms!) == [row]
       assert Array.to_rows!(nested) == Array.to_list!(nested)

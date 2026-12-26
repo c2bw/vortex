@@ -207,6 +207,50 @@ defmodule Vortex.DataTest do
     end
   end
 
+  test "atom keys of any alphabet at every depth" do
+    long = String.to_atom(String.duplicate("名", 255))
+    value = %{:日 => 1, :"👩‍👩‍👧" => "x", :é => %{:ключ => [%{日: nil}, %{日: 2}]}, long => true}
+
+    text = %{
+      "日" => 1,
+      "👩‍👩‍👧" => "x",
+      "é" => %{"ключ" => [%{"日" => nil}, %{"日" => 2}]},
+      "#{long}" => true
+    }
+
+    row = %{a: value, 本: [value]}
+    result = %{"a" => text, "本" => [text]}
+    table = Array.from_rows!([row, row])
+    assert Array.to_rows!(table) == [result, result]
+    assert Array.to_rows!(table, keys: :atoms!) == [row, row]
+    {:struct, schema} = Array.dtype(table)
+
+    for array <- [
+          Array.from_rows!([row, row], schema: schema),
+          Array.from_rows!([row, row], schema: schema, missing: nil),
+          Array.from_rows!([row, row], missing: nil),
+          Array.from_rows!([row, result], schema: schema),
+          Array.from_columns!(a: [value, value], 本: [[value], [value]]),
+          Array.from_columns!(%{"a" => [text, value], "本" => [[value], [text]]}, schema: schema)
+        ] do
+      assert Array.to_rows!(array) == [result, result]
+    end
+
+    assert Array.to_list!(Array.from_list!([value])) == [text]
+
+    # A name without an atom is not in the data, and does not become an atom.
+    name = "没有 #{System.unique_integer([:positive])}"
+    schema = [a: {:struct, [{name, :i64}]}]
+
+    assert {:error, %Error{code: :schema_mismatch}} =
+             Array.from_rows([%{a: %{日: 1}}], schema: schema)
+
+    assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+
+    assert [%{"a" => %{^name => 1}}] =
+             Array.to_rows!(Array.from_rows!([%{a: %{name => 1}}], schema: schema))
+  end
+
   test "rows without a schema give the same table and errors as columns" do
     same = fn rows ->
       columns = Map.new(Map.keys(hd(rows)), fn key -> {key, Enum.map(rows, & &1[key])} end)
