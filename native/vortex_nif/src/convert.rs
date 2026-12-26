@@ -10,8 +10,8 @@ use rustler::sys::{
 };
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
 use vortex::array::arrays::{
-    BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray,
-    StructArray,
+    BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, ListViewArray,
+    PrimitiveArray, StructArray,
 };
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
 use vortex::array::validity::Validity;
@@ -102,6 +102,16 @@ impl LazyValidity {
         Ok(())
     }
 
+    /// Stands for a value that nothing reads: null where the type has nulls.
+    #[inline]
+    fn push_gap(&mut self, index: usize, gap: Gap) -> Result<(), Atom> {
+        if self.nullable || gap == Gap::Null {
+            self.push_null(index)
+        } else {
+            Ok(())
+        }
+    }
+
     #[inline]
     fn finish(self) -> Validity {
         if !self.nullable {
@@ -112,6 +122,23 @@ impl LazyValidity {
             Validity::AllValid
         }
     }
+}
+
+/// A row without a value.
+#[derive(Clone, Copy, PartialEq)]
+enum Gap {
+    /// A null, which the type must allow.
+    Null,
+    /// What a null struct or list has below it: a null if the type allows one, or else a zero.
+    Below,
+}
+
+/// Gives back what a buffer that grew by doubling has left, when that is worth a copy.
+fn frozen<T>(mut data: BufferMut<T>) -> vortex::buffer::Buffer<T> {
+    if (data.capacity() - data.len()) * std::mem::size_of::<T>() >= 4096 {
+        data.shrink_to_fit();
+    }
+    data.freeze()
 }
 
 /// A primitive value that converts to and from a BEAM number.
@@ -1121,20 +1148,17 @@ pub fn vector_input(
             if len > MAX_INPUT_ROWS || row_cost > *budget {
                 return Err((atoms::resource_limit(), 0));
             }
-            let mut builder =
-                builder_with_capacity_in(dtype, len, &BufferAllocatorRef::statically_allocated());
+            let mut builder = ColBuilder::new(env, dtype, len);
             let mut list = list;
             let mut head: ERL_NIF_TERM = 0;
             for index in 0..len {
                 let ok = unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) };
                 debug_assert_ne!(ok, 0);
-                let term = unsafe { Term::new(env, head) };
-                let scalar = scalar_input(term, dtype, budget).map_err(|code| (code, index))?;
                 builder
-                    .append_scalar(&scalar)
-                    .map_err(|_| (atoms::schema_mismatch(), index))?;
+                    .push_charged(env, raw_env, head, &raw_atoms, index, budget)
+                    .map_err(|code| (code, index))?;
             }
-            Ok(builder.finish())
+            builder.finish().map_err(|code| (code, 0))
         }
     }
 }
@@ -1816,13 +1840,13 @@ impl<D: NativeDecimalType> DecimalColData<D> {
                 self.valid.push_valid();
                 Ok(())
             }
-            None => self.push_null(row_idx),
+            None => self.push_gap(row_idx, Gap::Null),
         }
     }
 
     #[inline]
-    fn push_null(&mut self, row_idx: usize) -> Result<(), Atom> {
-        self.valid.push_null(row_idx)?;
+    fn push_gap(&mut self, row_idx: usize, gap: Gap) -> Result<(), Atom> {
+        self.valid.push_gap(row_idx, gap)?;
         self.data.push(D::default());
         Ok(())
     }
@@ -1831,7 +1855,7 @@ impl<D: NativeDecimalType> DecimalColData<D> {
         // SAFETY: `D` is `self.decimal.canonical_values_type()`, all valid values were checked
         // against `min_bound..=max_bound`, and `self.valid` matches `self.data.len()`.
         unsafe {
-            DecimalArray::new_unchecked::<D>(self.data.freeze(), self.decimal, self.valid.finish())
+            DecimalArray::new_unchecked::<D>(frozen(self.data), self.decimal, self.valid.finish())
         }
         .into_array()
     }
@@ -1881,14 +1905,14 @@ impl DecimalColBuilder {
     }
 
     #[inline]
-    fn push_null(&mut self, row_idx: usize) -> Result<(), Atom> {
+    fn push_gap(&mut self, row_idx: usize, gap: Gap) -> Result<(), Atom> {
         match self {
-            Self::I8(b) => b.push_null(row_idx),
-            Self::I16(b) => b.push_null(row_idx),
-            Self::I32(b) => b.push_null(row_idx),
-            Self::I64(b) => b.push_null(row_idx),
-            Self::I128(b) => b.push_null(row_idx),
-            Self::I256(b) => b.push_null(row_idx),
+            Self::I8(b) => b.push_gap(row_idx, gap),
+            Self::I16(b) => b.push_gap(row_idx, gap),
+            Self::I32(b) => b.push_gap(row_idx, gap),
+            Self::I64(b) => b.push_gap(row_idx, gap),
+            Self::I128(b) => b.push_gap(row_idx, gap),
+            Self::I256(b) => b.push_gap(row_idx, gap),
         }
     }
 
@@ -1902,6 +1926,20 @@ impl DecimalColBuilder {
             Self::I256(b) => b.finish(),
         }
     }
+}
+
+/// Lists of any type, whose elements are one column.
+struct ListBuilder {
+    child: ColBuilder,
+    /// The elements in `child`.
+    elements: usize,
+    /// The number of elements of each list, when it is fixed.
+    size: Option<u32>,
+    /// Where each list starts and how many elements it has. Unused when that is fixed.
+    offsets: BufferMut<u64>,
+    sizes: BufferMut<u64>,
+    valid: LazyValidity,
+    len: usize,
 }
 
 #[allow(dead_code)]
@@ -1925,12 +1963,15 @@ enum ColBuilder {
     },
     Uuid(BufferMut<u8>, LazyValidity, ExtDTypeRef, usize),
     Decimal(DecimalColBuilder),
+    /// The columns of a struct, the validity of its rows and their number.
+    Struct(Vec<RowColumn>, LazyValidity, usize),
+    List(Box<ListBuilder>),
     Generic(Box<dyn ArrayBuilder>, DType),
 }
 
 #[allow(dead_code)]
 impl ColBuilder {
-    fn new(dtype: &DType, capacity: usize) -> Self {
+    fn new(env: Env<'_>, dtype: &DType, capacity: usize) -> Self {
         let nullable = dtype.is_nullable();
         match dtype {
             DType::Primitive(ptype, _) => Self::new_primitive(*ptype, nullable, capacity, None),
@@ -1963,6 +2004,34 @@ impl ColBuilder {
                 ext.clone(),
                 0,
             ),
+            DType::Struct(fields, _) => {
+                // More rows would be over the budget, as every value counts.
+                let most = MAX_INPUT_BYTES / 16 / fields.nfields().max(1);
+                let columns = engine::schema_fields(dtype)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, child)| {
+                        RowColumn::new(env, name, Self::below(env, &child, capacity.min(most)))
+                    })
+                    .collect();
+                Self::Struct(columns, LazyValidity::new(nullable, capacity), 0)
+            }
+            DType::List(child, _) | DType::FixedSizeList(child, ..) => {
+                let size = match dtype {
+                    DType::FixedSizeList(_, size, _) => Some(*size),
+                    _ => None,
+                };
+                let starts = if size.is_some() { 0 } else { capacity };
+                Self::List(Box::new(ListBuilder {
+                    child: Self::below(env, child, INITIAL_CHUNK_CAP),
+                    elements: 0,
+                    size,
+                    offsets: BufferMut::with_capacity(starts),
+                    sizes: BufferMut::with_capacity(starts),
+                    valid: LazyValidity::new(nullable, capacity),
+                    len: 0,
+                }))
+            }
             _ => Self::Generic(
                 builder_with_capacity_in(
                     dtype,
@@ -1972,6 +2041,41 @@ impl ColBuilder {
                 dtype.clone(),
             ),
         }
+    }
+
+    /// A column inside a struct or list.
+    fn below(env: Env<'_>, dtype: &DType, capacity: usize) -> Self {
+        // Vortex checks each value of a UUID type that declares a version.
+        if let DType::Extension(ext) = dtype
+            && is_uuid(ext)
+            && !dtype.eq_ignore_nullability(&uuid_dtype())
+        {
+            let allocator = BufferAllocatorRef::statically_allocated();
+            return Self::Generic(
+                builder_with_capacity_in(dtype, capacity, &allocator),
+                dtype.clone(),
+            );
+        }
+        Self::new(env, dtype, capacity)
+    }
+
+    /// Whether the value added last is a time of day, and not within one.
+    fn misplaced_time(&self) -> bool {
+        let (count, ext) = match self {
+            Self::I32(data, _, Some(ext)) => (data.last().map(|&count| count.into()), ext),
+            Self::I64(data, _, Some(ext)) => (data.last().copied(), ext),
+            _ => return false,
+        };
+        let Some(TemporalMetadata::Time(unit)) = ext.metadata_opt::<AnyTemporal>() else {
+            return false;
+        };
+        let second: i64 = match unit {
+            TimeUnit::Nanoseconds => 1_000_000_000,
+            TimeUnit::Microseconds => 1_000_000,
+            TimeUnit::Milliseconds => 1_000,
+            TimeUnit::Seconds | TimeUnit::Days => 1,
+        };
+        count.is_some_and(|count| !(0..86_400 * second).contains(&count))
     }
 
     fn new_primitive(
@@ -1996,8 +2100,34 @@ impl ColBuilder {
         }
     }
 
-    fn is_generic(&self) -> bool {
-        matches!(self, Self::Generic(..))
+    /// Whether values are charged to the budget while they are added. The caller charges others.
+    fn charges(&self) -> bool {
+        matches!(self, Self::Struct(..) | Self::List(_) | Self::Generic(..))
+    }
+
+    /// Adds a value of a nested column, which is charged and checked with all below it as
+    /// `scalar_input` does.
+    fn push_charged(
+        &mut self,
+        env: Env<'_>,
+        raw_env: *mut ErlNifEnv,
+        val: ERL_NIF_TERM,
+        raw_atoms: &RawAtoms,
+        index: usize,
+        budget: &mut usize,
+    ) -> Result<(), Atom> {
+        if !self.charges() {
+            *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
+        }
+        let mut payload = 0;
+        self.push_term(env, raw_env, val, raw_atoms, index, &mut payload, budget)?;
+        if self.misplaced_time() {
+            return Err(atoms::schema_mismatch());
+        }
+        *budget = budget
+            .checked_sub(payload)
+            .ok_or_else(atoms::resource_limit)?;
+        Ok(())
     }
 
     #[inline]
@@ -2106,6 +2236,36 @@ impl ColBuilder {
                 }
             },
             Self::Decimal(b) => b.push_term(env, raw_env, val, raw_atoms, row_idx),
+            Self::Struct(columns, valid, len) => {
+                *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
+                if val == raw_atoms.nil {
+                    return self.push_gap(row_idx, Gap::Null);
+                }
+                for column in columns.iter_mut() {
+                    let value = column
+                        .find(raw_env, val)
+                        .ok_or_else(atoms::schema_mismatch)?;
+                    column
+                        .builder
+                        .push_charged(env, raw_env, value, raw_atoms, *len, budget)?;
+                }
+                let mut size = 0;
+                if unsafe { enif_get_map_size(raw_env, val, &mut size) } == 0
+                    || size != columns.len()
+                {
+                    return Err(atoms::schema_mismatch());
+                }
+                valid.push_valid();
+                *len += 1;
+                Ok(())
+            }
+            Self::List(list) => {
+                *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
+                if val == raw_atoms.nil {
+                    return list.push_gap(Gap::Null);
+                }
+                list.push_term(env, raw_env, val, raw_atoms, budget)
+            }
             Self::Generic(builder, dtype) => {
                 let term = unsafe { Term::new(env, val) };
                 let scalar = scalar_input(term, dtype, budget)?;
@@ -2116,94 +2276,68 @@ impl ColBuilder {
         }
     }
 
+    /// Adds a null that a row does not mention.
     #[inline]
     fn push_null(&mut self, row_idx: usize, budget: &mut usize) -> Result<(), Atom> {
+        if self.charges() {
+            *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
+        }
+        self.push_gap(row_idx, Gap::Null)
+    }
+
+    fn push_gap(&mut self, index: usize, gap: Gap) -> Result<(), Atom> {
+        macro_rules! push_zero {
+            ($data:expr, $valid:expr) => {{
+                $valid.push_gap(index, gap)?;
+                $data.push(Default::default());
+            }};
+        }
         match self {
-            Self::I8(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::I16(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::I32(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::I64(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::U8(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::U16(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::U32(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::U64(d, v, _) => {
-                v.push_null(row_idx)?;
-                d.push(0);
-                Ok(())
-            }
-            Self::F16(d, v) => {
-                v.push_null(row_idx)?;
-                d.push(f16::default());
-                Ok(())
-            }
-            Self::F32(d, v) => {
-                v.push_null(row_idx)?;
-                d.push(0.0);
-                Ok(())
-            }
-            Self::F64(d, v) => {
-                v.push_null(row_idx)?;
-                d.push(0.0);
-                Ok(())
-            }
+            Self::I8(d, v, _) => push_zero!(d, v),
+            Self::I16(d, v, _) => push_zero!(d, v),
+            Self::I32(d, v, _) => push_zero!(d, v),
+            Self::I64(d, v, _) => push_zero!(d, v),
+            Self::U8(d, v, _) => push_zero!(d, v),
+            Self::U16(d, v, _) => push_zero!(d, v),
+            Self::U32(d, v, _) => push_zero!(d, v),
+            Self::U64(d, v, _) => push_zero!(d, v),
+            Self::F16(d, v) => push_zero!(d, v),
+            Self::F32(d, v) => push_zero!(d, v),
+            Self::F64(d, v) => push_zero!(d, v),
             Self::Bool(d, v) => {
-                v.push_null(row_idx)?;
+                v.push_gap(index, gap)?;
                 d.append_false();
-                Ok(())
             }
             Self::VarBin {
                 builder, nullable, ..
             } => {
-                if !*nullable {
+                if gap == Gap::Null && !*nullable {
                     return Err(atoms::schema_mismatch());
                 }
-                builder.append_null();
-                Ok(())
+                builder.append_defaults(1);
             }
             Self::Uuid(d, v, _, len) => {
-                v.push_null(row_idx)?;
+                v.push_gap(index, gap)?;
                 d.extend_from_slice(&[0u8; UUID_BYTES]);
                 *len += 1;
-                Ok(())
             }
-            Self::Decimal(b) => b.push_null(row_idx),
+            Self::Decimal(b) => b.push_gap(index, gap)?,
+            Self::Struct(columns, valid, len) => {
+                valid.push_gap(*len, gap)?;
+                for column in columns {
+                    column.builder.push_gap(*len, Gap::Below)?;
+                }
+                *len += 1;
+            }
+            Self::List(list) => list.push_gap(gap)?,
             Self::Generic(builder, dtype) => {
-                *budget = budget.checked_sub(16).ok_or_else(atoms::resource_limit)?;
-                if !dtype.is_nullable() {
+                if gap == Gap::Null && !dtype.is_nullable() {
                     return Err(atoms::schema_mismatch());
                 }
-                builder.append_null();
-                Ok(())
+                builder.append_defaults(1);
             }
         }
+        Ok(())
     }
 
     fn finish(self) -> Result<ArrayRef, Atom> {
@@ -2216,51 +2350,56 @@ impl ColBuilder {
             }
         }
         match self {
-            Self::I8(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::I16(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::I32(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::I64(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::U8(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::U16(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::U32(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::U64(d, v, ext) => wrap_ext(
-                PrimitiveArray::new(d.freeze(), v.finish()).into_array(),
-                ext,
-            ),
-            Self::F16(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
-            Self::F32(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
-            Self::F64(d, v) => Ok(PrimitiveArray::new(d.freeze(), v.finish()).into_array()),
+            Self::I8(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::I16(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::I32(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::I64(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::U8(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::U16(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::U32(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::U64(d, v, ext) => {
+                wrap_ext(PrimitiveArray::new(frozen(d), v.finish()).into_array(), ext)
+            }
+            Self::F16(d, v) => Ok(PrimitiveArray::new(frozen(d), v.finish()).into_array()),
+            Self::F32(d, v) => Ok(PrimitiveArray::new(frozen(d), v.finish()).into_array()),
+            Self::F64(d, v) => Ok(PrimitiveArray::new(frozen(d), v.finish()).into_array()),
             Self::Bool(d, v) => Ok(BoolArray::new(d.freeze(), v.finish()).into_array()),
             Self::VarBin { mut builder, .. } => Ok(builder.finish_into_varbinview().into_array()),
             Self::Uuid(d, v, ext, len) => {
-                let bytes = PrimitiveArray::new(d.freeze(), Validity::NonNullable).into_array();
+                let bytes = PrimitiveArray::new(frozen(d), Validity::NonNullable).into_array();
                 FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, v.finish(), len)
                     .and_then(|storage| ExtensionArray::try_new(ext, storage.into_array()))
                     .map(IntoArray::into_array)
                     .map_err(|_| atoms::schema_mismatch())
             }
             Self::Decimal(b) => Ok(b.finish()),
+            Self::Struct(columns, valid, len) => {
+                let mut names = Vec::with_capacity(columns.len());
+                let mut children = Vec::with_capacity(columns.len());
+                for column in columns {
+                    names.push(column.name);
+                    children.push(column.builder.finish()?);
+                }
+                let names = FieldNames::from_iter(names.iter().map(String::as_str));
+                StructArray::try_new(names, children, len, valid.finish())
+                    .map(IntoArray::into_array)
+                    .map_err(|_| atoms::schema_mismatch())
+            }
+            Self::List(list) => list.finish(),
             Self::Generic(mut builder, _) => Ok(builder.finish()),
         }
     }
@@ -2273,6 +2412,106 @@ struct RowColumn {
     atom_key: Option<ERL_NIF_TERM>,
     prefer_atom: bool,
     builder: ColBuilder,
+}
+
+impl RowColumn {
+    fn new(env: Env<'_>, name: &str, builder: ColBuilder) -> Self {
+        Self {
+            name: name.to_owned(),
+            bin_key: binary(env, name.as_bytes()).as_c_arg(),
+            atom_key: existing_atom(env, name).map(Atom::as_c_arg),
+            prefer_atom: false,
+            builder,
+        }
+    }
+
+    /// The value of this column in a map with text or atoms as keys. The kind of key that was
+    /// there last is tried first. Nothing is found in other terms.
+    #[inline]
+    fn find(&mut self, raw_env: *mut ErlNifEnv, map: ERL_NIF_TERM) -> Option<ERL_NIF_TERM> {
+        let get = |key: ERL_NIF_TERM| {
+            let mut value: ERL_NIF_TERM = 0;
+            (unsafe { enif_get_map_value(raw_env, map, key, &mut value) } != 0).then_some(value)
+        };
+        if self.prefer_atom {
+            return self.atom_key.and_then(get).or_else(|| get(self.bin_key));
+        }
+        get(self.bin_key).or_else(|| {
+            let value = self.atom_key.and_then(get);
+            self.prefer_atom = value.is_some();
+            value
+        })
+    }
+}
+
+impl ListBuilder {
+    fn push_term(
+        &mut self,
+        env: Env<'_>,
+        raw_env: *mut ErlNifEnv,
+        mut list: ERL_NIF_TERM,
+        raw_atoms: &RawAtoms,
+        budget: &mut usize,
+    ) -> Result<(), Atom> {
+        let mut len: u32 = 0;
+        if unsafe { enif_get_list_length(raw_env, list, &mut len) } == 0 {
+            return Err(atoms::schema_mismatch());
+        }
+        if len as usize > *budget / 16 {
+            return Err(atoms::resource_limit());
+        }
+        let start = self.elements;
+        let mut head: ERL_NIF_TERM = 0;
+        while unsafe { enif_get_list_cell(raw_env, list, &mut head, &mut list) } != 0 {
+            self.child
+                .push_charged(env, raw_env, head, raw_atoms, self.elements, budget)?;
+            self.elements += 1;
+        }
+        if self.size.is_some_and(|size| size != len) {
+            return Err(atoms::schema_mismatch());
+        }
+        self.valid.push_valid();
+        self.push_start(start);
+        Ok(())
+    }
+
+    fn push_gap(&mut self, gap: Gap) -> Result<(), Atom> {
+        self.valid.push_gap(self.len, gap)?;
+        let start = self.elements;
+        for _ in 0..self.size.unwrap_or(0) {
+            self.child.push_gap(self.elements, Gap::Below)?;
+            self.elements += 1;
+        }
+        self.push_start(start);
+        Ok(())
+    }
+
+    /// Ends a list whose elements begin at `start`.
+    fn push_start(&mut self, start: usize) {
+        if self.size.is_none() {
+            self.offsets.push(start as u64);
+            self.sizes.push((self.elements - start) as u64);
+        }
+        self.len += 1;
+    }
+
+    fn finish(self) -> Result<ArrayRef, Atom> {
+        let elements = self.child.finish()?;
+        let valid = self.valid.finish();
+        if let Some(size) = self.size {
+            return FixedSizeListArray::try_new(elements, size, valid, self.len)
+                .map(IntoArray::into_array)
+                .map_err(|_| atoms::schema_mismatch());
+        }
+        let index = |data| PrimitiveArray::new(frozen(data), Validity::NonNullable).into_array();
+        // SAFETY: every list was added with one offset, one size and one validity, and the lists
+        // follow each other in `elements` in order, without gaps or overlaps.
+        let lists = unsafe {
+            ListViewArray::new_unchecked(elements, index(self.offsets), index(self.sizes), valid)
+                .with_zero_copy_to_list(true)
+        };
+        Ok(lists.into_array())
+    }
 }
 
 /// Decodes a BEAM list of row maps directly into a `StructArray` in a single pass,
@@ -2318,22 +2557,14 @@ pub fn rows_input(
         if !seen_names.insert(name.clone()) || name.len() > 4096 {
             return Err((atoms::schema_mismatch(), None, 0));
         }
-        let bin_key = binary(env, name.as_bytes()).as_c_arg();
-        let atom_key = existing_atom(env, &name).map(Atom::as_c_arg);
-        let builder = ColBuilder::new(&col_dtype, len);
-        if !builder.is_generic() {
+        let column = RowColumn::new(env, &name, ColBuilder::new(env, &col_dtype, len));
+        if !column.builder.charges() {
             fast_cols += 1;
         }
-        columns.push(RowColumn {
-            name,
-            bin_key,
-            atom_key,
-            prefer_atom: false,
-            builder,
-        });
+        columns.push(column);
     }
 
-    // Charge all fast-path columns upfront; generic columns charge inside `scalar_input`.
+    // Charge all fast-path columns upfront; the others charge what they add.
     let fast_cost = fast_cols
         .checked_mul(len)
         .and_then(|n| n.checked_mul(16))
@@ -2367,26 +2598,7 @@ pub fn rows_input(
 
         let mut found = 0usize;
         for col in &mut columns {
-            let mut val: ERL_NIF_TERM = 0;
-            let present = if col.prefer_atom {
-                if let Some(ak) = col.atom_key
-                    && unsafe { enif_get_map_value(raw_env, row, ak, &mut val) } != 0
-                {
-                    true
-                } else {
-                    (unsafe { enif_get_map_value(raw_env, row, col.bin_key, &mut val) }) != 0
-                }
-            } else if unsafe { enif_get_map_value(raw_env, row, col.bin_key, &mut val) } != 0 {
-                true
-            } else if let Some(ak) = col.atom_key
-                && unsafe { enif_get_map_value(raw_env, row, ak, &mut val) } != 0
-            {
-                col.prefer_atom = true;
-                true
-            } else {
-                false
-            };
-            if present {
+            if let Some(val) = col.find(raw_env, row) {
                 found += 1;
                 col.builder
                     .push_term(env, raw_env, val, &raw_atoms, row_idx, &mut payload, budget)

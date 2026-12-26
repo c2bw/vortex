@@ -8,6 +8,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Improved**: `Vortex.Array.to_rows/2` and `Vortex.stream_rows!/2` with `keys: :atoms` or `:atoms!` build each row once, and are more than twice as fast.
 - **Improved**: `Vortex.Array.from_rows/2` without a `:schema` no longer turns the rows into columns first. It takes about a third less time with 5 columns, and a quarter of the time with 50.
 - **Improved**: `Vortex.Array.from_rows/2` with `missing: nil` and no `:schema` infers the types of plain values natively. It takes 30 to 60% less time with 5 to 50 columns.
+- **Improved**: maps and lists inside rows and columns are read by typed builders, as rows are. With a type given, they take a third to a seventeenth of the time.
 - **Improved**: opening a folder as a dataset finds its files natively, three to four times faster with thousands of files.
 - **Improved**: columns with many equal dates convert to `Date` about five times faster.
 - **Fixed**: queries over a dataset took time that grew with the square of its files, such as 5 seconds for 3,650 small ones, which now take 0.3.

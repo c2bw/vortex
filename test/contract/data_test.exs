@@ -424,6 +424,120 @@ defmodule Vortex.DataTest do
     assert Array.to_rows!(table) == Enum.map(expected, &%{"d" => &1, "l" => [&1, &1]})
   end
 
+  test "values below structs and lists are read as those of a column" do
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+
+    good = [
+      {:i8, [-128, 127]},
+      {:u64, [0, 2 ** 64 - 1]},
+      {:f32, [1.5, 2, :nan, :infinity, :neg_infinity]},
+      {:f64, [1.5, -0.0]},
+      {:bool, [true, false]},
+      {:utf8, ["", "é", :atom, "text that is too long to be kept inline"]},
+      {:binary, ["", <<255, 0>>]},
+      {:uuid, [uuid, <<7::128>>]},
+      {{:decimal, 5, 2}, [Decimal.new("1.25"), -300]},
+      {{:decimal, 40, 0}, [Decimal.new("1e30"), 7]},
+      {{:date, :days}, [~D[2026-01-01], 5]},
+      {{:time, :us}, [~T[10:00:00.5], 86_399_999_999]},
+      {{:timestamp, :us, nil}, [~N[2026-01-01 00:00:00.000001]]},
+      {{:timestamp, :ms, "UTC"}, [~U[2026-01-01 00:00:00.001Z], -1]},
+      {{:list, {:nullable, :i64}}, [[], [1, nil], [2]]},
+      {{:struct, [{"é", {:nullable, :i64}}, {"日", :utf8}]}, [%{"é" => nil, 日: "x"}]}
+    ]
+
+    bad = [
+      {:i8, 128, :overflow},
+      {:u8, -1, :overflow},
+      {:i64, 1.0, :schema_mismatch},
+      {:f32, 1.0e300, :overflow},
+      {:bool, :nope, :schema_mismatch},
+      {:utf8, <<255>>, :schema_mismatch},
+      {:utf8, true, :schema_mismatch},
+      {:uuid, "short", :schema_mismatch},
+      {{:decimal, 5, 2}, 100_000, :overflow},
+      {{:date, :days}, ~T[10:00:00], :schema_mismatch},
+      {{:list, :i64}, 1, :schema_mismatch},
+      {{:list, :i64}, [1 | 2], :schema_mismatch},
+      {{:fixed_size_list, :i64, 2}, [1], :schema_mismatch},
+      {{:struct, [a: :i64]}, %{b: 1}, :schema_mismatch},
+      {{:struct, [a: :i64]}, %{a: 1, b: 1}, :schema_mismatch},
+      {{:struct, [a: :i64]}, [], :schema_mismatch}
+    ]
+
+    # Ways to put values below a type, with nulls beside them.
+    around = [
+      {&{:struct, [x: &1, n: :i64]}, &%{x: &1, n: 1}, &%{"x" => &1, "n" => 1}},
+      {&{:list, &1}, &[&1, &1], &[&1, &1]},
+      {&{:fixed_size_list, &1, 2}, &[&1, &1], &[&1, &1]},
+      {&{:list, {:nullable, {:struct, [x: &1]}}}, &[nil, %{x: &1}], &[nil, %{"x" => &1}]},
+      {&{:struct, [x: {:nullable, {:fixed_size_list, &1, 1}}]}, &%{x: [&1]}, &%{"x" => [&1]}}
+    ]
+
+    for {type, values} <- good, {dtype, put, result} <- around do
+      flat = values |> Array.from_list!(dtype: type) |> Array.to_list!()
+      wrapped = Array.from_list!(Enum.map(values, put), dtype: dtype.(type))
+      assert Array.to_list!(wrapped) == Enum.map(flat, result)
+
+      # Nulls at both levels, first, last and between.
+      nullable = {:nullable, dtype.({:nullable, type})}
+      input = [nil, put.(nil)] ++ Enum.flat_map(values, &[put.(&1), nil]) ++ [put.(nil)]
+      output = [nil, result.(nil)] ++ Enum.flat_map(flat, &[result.(&1), nil]) ++ [result.(nil)]
+      array = Array.from_list!(input, dtype: nullable)
+      assert Array.to_list!(array) == output
+      # Written and read again, so that what lies below the nulls is sound too.
+      assert {:binary, Array.to_binary!(array)} |> Vortex.read!() |> Array.to_list!() == output
+      table = Array.from_rows!(Enum.map(input, &%{v: &1}), schema: [v: nullable])
+      assert Array.to_list!(table[:v]) == output
+    end
+
+    for {type, value, code} <- bad ++ Enum.map(good, &{elem(&1, 0), nil, :schema_mismatch}),
+        {dtype, put, _} <- around do
+      {_, [fine | _]} = Enum.find(good, {type, [nil]}, &(elem(&1, 0) == type))
+      rows = [put.(value)]
+
+      assert {:error, %Error{code: ^code, details: %{row: 0}}} =
+               Array.from_list(rows, dtype: dtype.(type))
+
+      if fine != nil do
+        assert {:error, %Error{code: ^code, details: %{row: 2, field: "v"}}} =
+                 Array.from_columns([v: [put.(fine), put.(fine) | rows]],
+                   schema: [v: dtype.(type)]
+                 )
+      end
+    end
+
+    # Times of day below a type are checked even as integers.
+    for {unit, day} <- [seconds: 86_400, ms: 86_400_000, us: 86_400_000_000],
+        count <- [-1, day] do
+      type = [dtype: {:list, {:time, unit}}]
+      assert {:error, %Error{code: :schema_mismatch}} = Array.from_list([[0, count]], type)
+      assert {:ok, _} = Array.from_list([[0, day - 1]], type)
+    end
+
+    # A column that lacks a value in some rows, and more elements than fit into the first buffer.
+    rows = for i <- 1..5000, do: if(rem(i, 7) == 0, do: %{}, else: %{v: [%{i: i}, %{i: -i}]})
+
+    table =
+      Array.from_rows!(rows,
+        schema: [v: {:nullable, {:list, {:struct, [i: :i64]}}}],
+        missing: nil
+      )
+
+    assert Array.to_list!(table[:v]) ==
+             Enum.map(rows, &(&1[:v] && Enum.map(&1.v, fn %{i: i} -> %{"i" => i} end)))
+  end
+
+  test "nested values count toward the size of a call" do
+    native = &Vortex.Native.array_from_list(List.duplicate(&1, &2), &3)
+    text = %{a: String.duplicate("x", 10_000)}
+    assert {:ok, _} = native.(text, 6689, {:struct, [{"a", :utf8}]})
+    assert {:error, {:resource_limit, nil, 6689}} = native.(text, 6690, {:struct, [{"a", :utf8}]})
+    lists = {:list, {:list, :binary}}
+    assert {:ok, _} = native.([[text.a]], 6678, lists)
+    assert {:error, {:resource_limit, nil, 6678}} = native.([[text.a]], 6679, lists)
+  end
+
   test "columns are read with [] and Enum explains itself" do
     table = Array.from_columns!(id: 1..3, at: [%{x: 1}, %{x: 2}, %{x: 3}])
     assert Array.to_list!(table["id"]) == [1, 2, 3]
