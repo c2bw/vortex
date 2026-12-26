@@ -25,6 +25,8 @@ unsafe extern "C" {
     /// Part of mimalloc's public API, which the `mimalloc` crate links but does not expose.
     fn mi_collect(force: bool);
     fn mi_thread_done();
+    /// Internal to mimalloc, see `give_up_state`. Its version is pinned.
+    fn _mi_prim_thread_associate_default_theap(theap: *mut std::ffi::c_void);
 }
 
 /// Work that is shorter than this does not leave much memory behind, and is not worth the few
@@ -55,11 +57,27 @@ pub fn leave_thread(started: Instant) {
     if worked > BRIEF {
         // SAFETY: May be called from any thread.
         if unsafe { enif_thread_type() } != ERL_NIF_THR_NORMAL_SCHEDULER {
-            // SAFETY: Meant for the end of a thread, but the next allocation sets every thread
-            // but the main one up again.
-            unsafe { mi_thread_done() }
+            // SAFETY: This is not the thread that loaded the library.
+            unsafe { give_up_state() }
         }
         freed();
+    }
+}
+
+/// Gives up what mimalloc keeps for the current thread.
+///
+/// # Safety
+///
+/// Must not run on the main thread of mimalloc. `mi_thread_done` is meant for the end of a thread,
+/// but the next allocation sets every other thread up again.
+unsafe fn give_up_state() {
+    // SAFETY: The caller keeps the main thread away. mimalloc frees the state, but on Unix it
+    // still has the end of the thread clean up the same state. Unless the thread allocates before
+    // that, it would read freed memory, so this makes it forget the state, as mimalloc itself does
+    // for the main thread.
+    unsafe {
+        mi_thread_done();
+        _mi_prim_thread_associate_default_theap(std::ptr::null_mut());
     }
 }
 
@@ -149,8 +167,8 @@ async fn leave_workers(workers: usize, interrupted: impl Fn() -> bool) -> usize 
 }
 
 async fn leave_worker() -> ThreadId {
-    // SAFETY: See `leave_thread`.
-    unsafe { mi_thread_done() }
+    // SAFETY: No worker loaded the library.
+    unsafe { give_up_state() }
     // Occupies this worker, so that another one runs the next of these tasks.
     std::thread::sleep(Duration::from_millis(1));
     std::thread::current().id()
@@ -206,6 +224,27 @@ static CONFIGURE: extern "C" fn() = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This crashed when `give_up_state` only called `mi_thread_done`, as the end of a thread read
+    /// what another one had since written over its state.
+    #[test]
+    fn threads_end_after_they_left() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        std::thread::spawn(|| {
+                            drop(std::hint::black_box(vec![1_u8; 100]));
+                            // SAFETY: A new thread did not load the library.
+                            unsafe { give_up_state() };
+                        })
+                        .join()
+                        .unwrap();
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn every_worker_leaves_on_a_busy_machine() {
