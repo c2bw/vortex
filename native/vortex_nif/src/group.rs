@@ -5,6 +5,7 @@
 //! fly when hashing or ordering fixed-width values.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -43,6 +44,7 @@ use crate::compact::compact;
 use crate::hooks::Fault;
 use crate::keys::{Numbered, number};
 use crate::local::read_error;
+use crate::lookup::{BytesIndex, Hashed, Lookups, encode};
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
@@ -51,12 +53,16 @@ use crate::{Array, EncodedArray, atoms, convert, nesting, request, stats};
 pub const SIGN: u64 = 1 << 63;
 pub const WIDE: usize = 32;
 
-const ARENA_SLAB_SIZE: usize = 64 * 1024;
+const ARENA_SLAB_SIZE: usize = 1024 * 1024;
 const DENSE_MAX_RANGE: usize = 262_144;
 const DENSE_UNCONDITIONAL_RANGE: usize = 4096;
 const MOMENTS_TILE: usize = 2048;
 /// Rows of a batch from which its share of distinct keys counts for the next ones.
 const MANY_KEYS_ROWS: usize = 1024;
+/// Batches whose keys are being looked up. More take memory, but hardly less time.
+const WAITING: usize = 2;
+/// Keys that are looked up at a time.
+const LOOKUP_ROWS: usize = 65_536;
 const DISTINCT_SHARDS: usize = 8;
 const DISTINCT_TILE: usize = 16_384;
 const DISTINCT_MERGE_PARALLEL_THRESHOLD: usize = 16_384;
@@ -70,7 +76,7 @@ fn distinct_seed() -> u64 {
 }
 
 #[inline(always)]
-fn distinct_bytes_hasher() -> &'static DefaultHashBuilder {
+pub fn distinct_bytes_hasher() -> &'static DefaultHashBuilder {
     DISTINCT_BYTES_HASHER.get_or_init(DefaultHashBuilder::default)
 }
 
@@ -306,40 +312,56 @@ const DISTINCT_FIXED: i64 = 28;
 const DISTINCT_BYTES: i64 = 48;
 /// The same for the group of a key.
 const GROUP_FIXED: usize = 28;
-const GROUP_BYTES: usize = 56;
+pub const GROUP_BYTES: usize = 56;
 
-/// Chunked byte arena backed by 64 KiB slabs, eliminating per-string heap allocations and 2×
+/// Chunked byte arena backed by slabs of up to 1 MiB, eliminating per-string heap allocations and 2×
 /// resize spikes.
 #[derive(Clone, Copy)]
-struct ArenaRef {
-    slab: u32,
-    offset: u32,
+pub struct ArenaRef {
+    pub slab: u32,
+    pub offset: u32,
     len: u32,
 }
 
 #[derive(Default)]
-struct ByteArena {
+pub struct ByteArena {
     slabs: Vec<Vec<u8>>,
 }
 
 impl ByteArena {
+    /// The bytes of a view that names a slab as its buffer.
     #[inline]
-    fn get(&self, r: ArenaRef) -> &[u8] {
+    pub fn view<'a>(&'a self, view: &'a BinaryView) -> &'a [u8] {
+        if view.is_inlined() {
+            view.as_inlined().value()
+        } else {
+            let view = view.as_view();
+            &self.slabs[view.buffer_index as usize][view.as_range()]
+        }
+    }
+
+    pub fn into_slabs(self) -> Vec<Vec<u8>> {
+        self.slabs
+    }
+
+    #[inline]
+    pub fn get(&self, r: ArenaRef) -> &[u8] {
         let start = r.offset as usize;
         let end = start + r.len as usize;
         &self.slabs[r.slab as usize][start..end]
     }
 
     #[inline]
-    fn push(&mut self, bytes: &[u8]) -> Result<ArenaRef, Atom> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<ArenaRef, Atom> {
         let len = u32::try_from(bytes.len()).map_err(|_| atoms::resource_limit())?;
         let need_new = self
             .slabs
             .last()
             .is_none_or(|slab| slab.capacity() - slab.len() < bytes.len());
         if need_new {
-            self.slabs
-                .push(Vec::with_capacity(ARENA_SLAB_SIZE.max(bytes.len())));
+            // The first ones are smaller, as there are many arenas and most stay small.
+            let size = (1024 << self.slabs.len().min(10)).min(ARENA_SLAB_SIZE);
+            self.slabs.push(Vec::with_capacity(size.max(bytes.len())));
         }
         let slab_idx = self.slabs.len() - 1;
         let slab = &mut self.slabs[slab_idx];
@@ -354,7 +376,7 @@ impl ByteArena {
 }
 
 #[inline]
-fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
+pub fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
     hasher.hash_one(bytes)
 }
 
@@ -496,82 +518,13 @@ impl FixedIndex {
     }
 }
 
-struct SingleBytesIndex {
-    hasher: DefaultHashBuilder,
-    table: HashTable<(ArenaRef, u32)>,
-    arena: ByteArena,
-    null: Option<u32>,
-    /// Keys in group-ID order (`None` for the null group).
-    order: Vec<Option<ArenaRef>>,
-}
-
-impl SingleBytesIndex {
-    fn new() -> Self {
-        Self {
-            hasher: DefaultHashBuilder::default(),
-            table: HashTable::new(),
-            arena: ByteArena::default(),
-            null: None,
-            order: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn get_or_insert(&mut self, bytes: &[u8], held: &mut u64) -> Result<u32, Atom> {
-        let hash = hash_bytes(&self.hasher, bytes);
-        let arena = &self.arena;
-        let hasher = &self.hasher;
-        match self.table.entry(
-            hash,
-            |&(r, _)| arena.get(r) == bytes,
-            |&(r, _)| hash_bytes(hasher, arena.get(r)),
-        ) {
-            Entry::Occupied(entry) => Ok(entry.get().1),
-            Entry::Vacant(slot) => {
-                let r = self.arena.push(bytes)?;
-                let group = self.order.len() as u32;
-                self.order.push(Some(r));
-                // Account for the key in the index and in the result built during finish().
-                *held += (GROUP_BYTES + 2 * bytes.len()) as u64;
-                slot.insert((r, group));
-                Ok(group)
-            }
-        }
-    }
-
-    #[inline]
-    fn get_or_insert_null(&mut self) -> u32 {
-        *self.null.get_or_insert_with(|| {
-            let group = self.order.len() as u32;
-            self.order.push(None);
-            group
-        })
-    }
-}
-
-struct MultiBytesIndex {
-    hasher: DefaultHashBuilder,
-    table: HashTable<(ArenaRef, u32)>,
-    arena: ByteArena,
-}
-
-impl MultiBytesIndex {
-    fn new() -> Self {
-        Self {
-            hasher: DefaultHashBuilder::default(),
-            table: HashTable::new(),
-            arena: ByteArena::default(),
-        }
-    }
-}
-
 /// Finds the group of a key.
 enum Index {
     /// One group for all rows.
     Single,
     Fixed(FixedIndex),
-    SingleBytes(SingleBytesIndex),
-    MultiBytes(MultiBytesIndex),
+    /// Text, or several keys.
+    Bytes(BytesIndex),
 }
 
 /// Packed integer accumulator (24 bytes, align 8 — avoids `i128` 16-byte alignment padding).
@@ -3846,8 +3799,7 @@ struct Groups {
     index: Index,
     len: usize,
     keys: usize,
-    /// The key columns of new groups for `MultiBytes` keys only (`Fixed` and `SingleBytes` store
-    /// their keys directly in `index`).
+    /// The key columns of new groups for several keys. A single key is stored in `index`.
     key_rows: Vec<Vec<ArrayRef>>,
     key_dtypes: Vec<DType>,
     aggregates: Vec<Aggregate>,
@@ -3934,8 +3886,8 @@ impl Groups {
                 let dense = matches!(ext.storage_dtype(), DType::Primitive(p, _) if p.is_int());
                 Index::Fixed(FixedIndex::new(dense))
             }
-            [DType::Utf8(_) | DType::Binary(_)] => Index::SingleBytes(SingleBytesIndex::new()),
-            _ => Index::MultiBytes(MultiBytesIndex::new()),
+            [DType::Utf8(_) | DType::Binary(_)] => Index::Bytes(BytesIndex::new(true)),
+            _ => Index::Bytes(BytesIndex::new(false)),
         };
         let mut groups = Self {
             // Without keys there is one group, even for no rows.
@@ -4069,12 +4021,12 @@ impl Groups {
         &mut self,
         keys: &[ArrayRef],
         rows: usize,
+        hashed: Option<&Hashed>,
         ctx: &mut ExecutionCtx,
     ) -> Result<Option<Vec<u32>>, Atom> {
         if matches!(self.index, Index::Single) {
             return Ok(None);
         }
-        let known = self.len;
         let mut firsts: Vec<u64> = Vec::new();
         let mut held = 0u64;
         let mut numbers = Vec::with_capacity(rows);
@@ -4085,91 +4037,54 @@ impl Groups {
                 assign_fixed_column(index, &column, rows, &mut numbers, &mut held)?;
                 index.order.len()
             }
-            Index::SingleBytes(index) => {
-                let column = Column::read(keys[0].clone(), ctx)?;
-                let Cells::Bytes(strings) = &column.cells else {
-                    return Err(atoms::internal());
-                };
-                if column.valid.all_true() {
+            Index::Bytes(index) => {
+                if let Some(batch) = hashed {
+                    index.number(batch, &mut numbers, &mut firsts, &mut held)?;
+                } else if !index.text {
+                    // Alone, it is faster to look up each key when it is written.
+                    let columns = columns(keys, ctx)?;
+                    let mut key = Vec::new();
                     for row in 0..rows {
-                        numbers.push(index.get_or_insert(strings.get(row), &mut held)?);
+                        encode(&columns, row, &mut key);
+                        let len = index.len();
+                        numbers.push(index.group(Some(&key), &mut held)?);
+                        if index.len() > len {
+                            firsts.push(row as u64);
+                        }
                     }
                 } else {
-                    for row in 0..rows {
-                        let g = if column.valid.value(row) {
-                            index.get_or_insert(strings.get(row), &mut held)?
-                        } else {
-                            index.get_or_insert_null()
-                        };
-                        numbers.push(g);
+                    let columns = Arc::new(columns(keys, ctx)?);
+                    for start in (0..rows).step_by(LOOKUP_ROWS) {
+                        let rows = LOOKUP_ROWS.min(rows - start);
+                        let batch = Hashed::new(columns.clone(), index.text, start, rows)?;
+                        index.number(&batch, &mut numbers, &mut firsts, &mut held)?;
                     }
                 }
-                index.order.len()
-            }
-            Index::MultiBytes(index) => {
-                let columns = keys
-                    .iter()
-                    .map(|key| Column::read(key.clone(), ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut key = Vec::new();
-                let mut len = self.len;
-                for row in 0..rows {
-                    key.clear();
-                    for column in &columns {
-                        if !column.valid.value(row) {
-                            key.push(0);
-                            continue;
-                        }
-                        key.push(1);
-                        match &column.cells {
-                            Cells::Bool(_) | Cells::Primitive(_) => {
-                                key.extend_from_slice(&column.cells.fixed_at(row).to_le_bytes());
-                            }
-                            Cells::Decimal(_) => {
-                                key.extend_from_slice(&column.cells.wide_at(row));
-                            }
-                            Cells::Uuid(_) => {
-                                key.extend_from_slice(column.cells.uuid_at(row));
-                            }
-                            Cells::Bytes(cells) => {
-                                let bytes = cells.get(row);
-                                key.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                                key.extend_from_slice(bytes);
-                            }
-                        }
-                    }
-                    let hash = hash_bytes(&index.hasher, &key);
-                    let arena = &index.arena;
-                    let hasher = &index.hasher;
-                    let group = match index.table.entry(
-                        hash,
-                        |&(r, _)| arena.get(r) == key.as_slice(),
-                        |&(r, _)| hash_bytes(hasher, arena.get(r)),
-                    ) {
-                        Entry::Occupied(entry) => entry.get().1,
-                        Entry::Vacant(slot) => {
-                            let r = index.arena.push(&key)?;
-                            let group = len as u32;
-                            len += 1;
-                            firsts.push(row as u64);
-                            // The key is held twice: here and in the result.
-                            held += (GROUP_BYTES + 2 * key.len()) as u64;
-                            slot.insert((r, group));
-                            group
-                        }
-                    };
-                    numbers.push(group);
-                }
-                len
+                index.len()
             }
         };
+        self.grow(keys, rows, new_len, held, firsts, ctx)?;
+        Ok(Some(numbers))
+    }
+
+    /// Makes room for new groups, whose first rows are `firsts` if the index does not say.
+    fn grow(
+        &mut self,
+        keys: &[ArrayRef],
+        rows: usize,
+        new_len: usize,
+        held: u64,
+        firsts: Vec<u64>,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let known = self.len;
         if new_len > known {
             let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
             self.held += held + (states * (new_len - known)) as u64;
             self.len = new_len;
             self.check()?;
             self.resize();
-            if !firsts.is_empty() {
+            if matches!(&self.index, Index::Bytes(index) if !index.text) {
                 let rows_idx = if rows <= u32::MAX as usize {
                     row_indices_u32(firsts.into_iter().map(|r| r as u32).collect())
                 } else {
@@ -4183,7 +4098,7 @@ impl Groups {
                 self.key_rows.push(keys);
             }
         }
-        Ok(Some(numbers))
+        Ok(())
     }
 
     fn check(&self) -> Result<(), Atom> {
@@ -4241,20 +4156,51 @@ impl Groups {
         watch: &Watch,
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
+        if batch.rows == 0 {
+            return Ok(());
+        }
+        let keyed = batch.keyed();
+        let groups = self.assign(&batch.keys, keyed, batch.hashed.as_deref(), ctx)?;
+        self.add(batch, groups, watch, ctx)
+    }
+
+    /// Adds a batch that `lookups` got, after waiting for the groups of its keys.
+    async fn receive(
+        &mut self,
+        lookups: &mut Lookups,
+        batch: Prepared,
+        watch: &Watch,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let (Index::Bytes(index), Some(hashed)) = (&mut self.index, &batch.hashed) else {
+            return Err(atoms::internal());
+        };
+        let (mut numbers, mut firsts, mut held) = (Vec::new(), Vec::new(), 0);
+        lookups
+            .receive(index, hashed, &mut numbers, &mut firsts, &mut held)
+            .await?;
+        let len = index.len();
+        self.grow(&batch.keys, batch.keyed(), len, held, firsts, ctx)?;
+        self.add(batch, Some(numbers), watch, ctx)
+    }
+
+    /// Adds the values of a batch to the groups of its keys.
+    fn add(
+        &mut self,
+        batch: Prepared,
+        groups: Option<Vec<u32>>,
+        watch: &Watch,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
         let Prepared {
             rows,
             arrays,
-            keys,
             numbers,
             columns,
             masks,
             partial,
+            ..
         } = batch;
-        if rows == 0 {
-            return Ok(());
-        }
-        let keyed = keys.first().map_or(rows, ArrayRef::len);
-        let groups = self.assign(&keys, keyed, ctx)?;
         if let (Some(groups), Some(partial)) = (&groups, partial) {
             for (aggregate, more) in self.aggregates.iter_mut().zip(partial) {
                 let held = aggregate.merge(more, groups, watch)?;
@@ -4310,17 +4256,13 @@ impl Groups {
                     self.resize();
                 }
             }
-            (Index::SingleBytes(into), Index::SingleBytes(from)) => {
+            (Index::Bytes(into), Index::Bytes(from)) if into.text => {
                 let known = self.len;
                 let mut held = 0u64;
-                for &key in &from.order {
-                    let g = match key {
-                        Some(r) => into.get_or_insert(from.arena.get(r), &mut held)?,
-                        None => into.get_or_insert_null(),
-                    };
-                    numbers.push(g);
+                for key in from.keys() {
+                    numbers.push(into.group(key, &mut held)?);
                 }
-                let new_len = into.order.len();
+                let new_len = into.len();
                 if new_len > known {
                     let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
                     self.held += held + (states * (new_len - known)) as u64;
@@ -4330,10 +4272,10 @@ impl Groups {
                 }
             }
             _ => {
-                // MultiBytes: each batch of keys goes away once it is added.
+                // Several keys: each batch of keys goes away once it is added.
                 for keys in std::mem::take(&mut other.key_rows) {
                     watch.check()?;
-                    if let Some(mapped) = self.assign(&keys, keys[0].len(), ctx)? {
+                    if let Some(mapped) = self.assign(&keys, keys[0].len(), None, ctx)? {
                         numbers.extend(mapped);
                     }
                 }
@@ -4361,20 +4303,11 @@ impl Groups {
                 watch.check()?;
                 columns.push(build_fixed_column(&index.order, &self.key_dtypes[0])?);
             }
-            Index::SingleBytes(index) => {
+            Index::Bytes(index) if index.text => {
                 watch.check()?;
-                let dtype = self.key_dtypes[0].clone();
-                let mut builder =
-                    VarBinViewBuilder::with_capacity_in(dtype, len, ctx.allocator().clone());
-                for key in index.order {
-                    match key {
-                        None => builder.append_null(),
-                        Some(r) => builder.append_value(index.arena.get(r)),
-                    }
-                }
-                columns.push(builder.finish());
+                columns.push(index.into_column(self.key_dtypes[0].clone()));
             }
-            Index::MultiBytes(_) => {
+            Index::Bytes(_) => {
                 for (key, dtype) in self.key_dtypes.into_iter().enumerate() {
                     watch.check()?;
                     let parts: Vec<_> =
@@ -4486,11 +4419,18 @@ struct Prepared {
     masks: Vec<Option<Mask>>,
     /// The aggregates of each number, instead of `columns`.
     partial: Option<Vec<Aggregate>>,
+    /// `keys`, ready to be looked up by several workers.
+    hashed: Option<Arc<Hashed>>,
 }
 
 fn decoded(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
     let canonical = array.clone().execute::<Canonical>(ctx);
     Ok(canonical.map_err(read_error)?.into_array())
+}
+
+fn columns(keys: &[ArrayRef], ctx: &mut ExecutionCtx) -> Result<Vec<Column>, Atom> {
+    let keys = keys.iter();
+    keys.map(|key| Column::read(key.clone(), ctx)).collect()
 }
 
 impl Needs {
@@ -4511,6 +4451,7 @@ impl Needs {
             columns: Vec::new(),
             masks: Vec::new(),
             partial: None,
+            hashed: None,
         };
         if rows == 0 {
             return Ok(prepared);
@@ -4564,6 +4505,19 @@ impl Needs {
 }
 
 impl Prepared {
+    /// The number of keys to look up.
+    fn keyed(&self) -> usize {
+        self.keys.first().map_or(self.rows, ArrayRef::len)
+    }
+
+    fn hash(&mut self, text: bool, ctx: &mut ExecutionCtx) -> Result<(), Atom> {
+        if self.rows > 0 {
+            let keys = Arc::new(columns(&self.keys, ctx)?);
+            self.hashed = Some(Arc::new(Hashed::new(keys, text, 0, self.keyed())?));
+        }
+        Ok(())
+    }
+
     /// Computes `aggregates` for each number of the batch.
     fn aggregate(
         &mut self,
@@ -4969,6 +4923,11 @@ fn scan_group(
             }
             ParallelMode::Ordered if workers > 1 => {
                 let needs = Arc::new(groups.needs());
+                let text = match &groups.index {
+                    // Several keys are written twice for this, which is slower with one worker.
+                    Index::Bytes(index) if index.text || workers > 1 => Some(index.text),
+                    _ => None,
+                };
                 let (specs, dtype) = (Arc::new(aggregates), plan.dtype().clone());
                 let session = lease.session().clone();
                 let watch_map = watch.clone();
@@ -4990,6 +4949,9 @@ fn scan_group(
                                         .map_err(Refusal::code)?;
                                     batch.aggregate(groups.aggregates, &mut ctx)?;
                                 }
+                                if let Some(text) = text {
+                                    batch.hash(text, &mut ctx)?;
+                                }
                                 Ok::<Prepared, Atom>(batch)
                             })
                             .await
@@ -4998,9 +4960,43 @@ fn scan_group(
                     })
                     .buffered(workers);
                 let mut ctx = lease.session().create_execution_ctx();
-                while let Some(batch) = batches.next().await {
-                    watch.begin(Fault::SlowBatch)?;
-                    groups.apply(batch?, &watch, &mut ctx)?;
+                // One worker finds a few groups fastest. From the first batch with many, all look
+                // them up, while the batches wait in line for the groups of their keys.
+                let mut lookups: Option<Lookups> = None;
+                let mut waiting = VecDeque::new();
+                loop {
+                    let batch = batches.next().await.transpose()?;
+                    let left = if batch.is_some() { WAITING } else { 0 };
+                    if let Some(batch) = batch {
+                        watch.begin(Fault::SlowBatch)?;
+                        if lookups.is_none()
+                            && batch.numbers.is_none()
+                            && batch.hashed.is_some()
+                            && batch.rows >= MANY_KEYS_ROWS
+                            && let Index::Bytes(index) = &mut groups.index
+                        {
+                            lookups = Some(Lookups::start(index));
+                        }
+                        match (&lookups, &batch.hashed) {
+                            (Some(lookups), Some(hashed)) => {
+                                lookups.send(hashed)?;
+                                waiting.push_back(batch);
+                            }
+                            _ => groups.apply(batch, &watch, &mut ctx)?,
+                        }
+                    }
+                    while waiting.len() > left
+                        && let (Some(lookups), Some(batch)) = (&mut lookups, waiting.pop_front())
+                    {
+                        watch.check()?;
+                        groups.receive(lookups, batch, &watch, &mut ctx).await?;
+                    }
+                    if left == 0 {
+                        break;
+                    }
+                }
+                if let (Some(lookups), Index::Bytes(index)) = (lookups, &mut groups.index) {
+                    lookups.finish(index).await?;
                 }
             }
             _ => {
@@ -5155,7 +5151,7 @@ fn split(keys: &ArrayRef, rows: &ArrayRef, max_groups: u64) -> Result<Split, Ato
         (max_groups, u64::MAX),
     )
     .map_err(Refusal::code)?;
-    let numbers = groups.assign(&fields(keys.clone(), &mut ctx)?, keys.len(), &mut ctx)?;
+    let numbers = groups.assign(&fields(keys.clone(), &mut ctx)?, keys.len(), None, &mut ctx)?;
     let parts = if rows.len() <= u32::MAX as usize {
         let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups.len];
         match numbers {

@@ -73,19 +73,27 @@ impl RowIndices {
 }
 
 /// Orders the rows of `array` by the columns of `keys`, each ascending or descending. Equal rows
-/// keep their order.
+/// keep their order. With `count`, returns only the first rows.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn array_sort<'a>(
     env: Env<'a>,
     array: ResourceArc<Array>,
     keys: ResourceArc<Array>,
     descending: Vec<bool>,
+    count: Option<usize>,
     left: Option<u64>,
 ) -> Term<'a> {
     guarded(env, || {
-        sort(&array.0, keys.0.clone(), &descending, &Watch::new(left))
-            .and_then(crate::nesting::bounded)
-            .map(EncodedArray::new)
+        let count = count.unwrap_or(usize::MAX).min(array.0.len());
+        sort(
+            &array.0,
+            keys.0.clone(),
+            &descending,
+            count,
+            &Watch::new(left),
+        )
+        .and_then(crate::nesting::bounded)
+        .map(EncodedArray::new)
     })
 }
 
@@ -93,6 +101,7 @@ fn sort(
     array: &ArrayRef,
     keys: ArrayRef,
     descending: &[bool],
+    count: usize,
     watch: &Watch,
 ) -> Result<ArrayRef, Atom> {
     watch.begin(Fault::SlowSort)?;
@@ -104,10 +113,16 @@ fn sort(
     // Data often is in order already, such as batches that arrive by time.
     let columns = key_columns(keys, descending, &mut ctx)?;
     if in_order(&columns, descending, false) {
-        return compact_slice(array, &mut ctx).map_err(read_error);
+        let first = crate::nesting::slice(array, 0..count);
+        return first
+            .and_then(|first| compact_slice(&first, &mut ctx))
+            .map_err(read_error);
     }
-    let rows = order_columns(&columns, descending, array.len())?;
+    let rows = order_columns(&columns, descending, count)?;
     watch.check()?;
+    if count < array.len() {
+        return pick_rows(array, rows.into_array(), session);
+    }
     let array = unchunked(array, &mut ctx).map_err(read_error)?;
     pick_rows(&array, rows.into_array(), session)
 }

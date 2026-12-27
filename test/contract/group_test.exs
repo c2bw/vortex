@@ -432,4 +432,65 @@ defmodule Vortex.GroupTest do
       assert inspect(expression) =~ ~s{date(convert_time_zone(col("at"), "Europe/Paris"))}
     end
   end
+
+  describe "many groups" do
+    # The first rows have few keys, so that the table of groups is in use before all workers share
+    # it. Later ones have thousands, short and long, with nulls between them.
+    setup %{tmp_dir: dir} do
+      :rand.seed(:exsss, {27, 12, 2026})
+
+      rows =
+        for row <- 1..60_000 do
+          number = if row <= 20_000, do: rem(row, 3), else: :rand.uniform(15_000)
+          text = if rem(number, 2) == 0, do: "k#{number}", else: "a longer key, number #{number}"
+          text = if row > 1_000 and rem(number, 50) == 0, do: nil, else: text
+          %{text: text, part: rem(row, 2) == 0, value: row / 8}
+        end
+
+      schema = [text: {:nullable, :utf8}, part: :bool, value: :f64]
+      %{source: open(Array.from_rows!(rows, schema: schema), dir), rows: rows}
+    end
+
+    test "come in the order in which they appear", %{source: source, rows: rows} do
+      for {keys, key} <- [{[:text], &{&1.text}}, {[:text, :part], &{&1.text, &1.part}}] do
+        groups = Enum.group_by(rows, key, & &1.value)
+        order = rows |> Enum.map(key) |> Enum.uniq()
+        assert length(order) > 10_000
+
+        aggregates = [count: :count, first: {:first, :value}, total: {:sum, :value}]
+
+        for table <- [
+              Vortex.group_by!(source, keys, aggregates),
+              source |> Vortex.read!() |> Array.group_by!(keys, aggregates)
+            ] do
+          columns = Array.to_columns!(table)
+          found = Enum.zip(Enum.map(keys, &columns[to_string(&1)]))
+          assert found == order
+          assert columns["count"] == Enum.map(order, &length(groups[&1]))
+          assert columns["first"] == Enum.map(order, &hd(groups[&1]))
+          assert columns["total"] == Enum.map(order, &Enum.sum(groups[&1]))
+        end
+      end
+    end
+
+    test "are the same with :limit as the first of all", %{source: source} do
+      for keys <- [[:text], [:text, :part]],
+          order <- [[desc: :count], [desc: :count, asc: :text], [:text], [desc: :total]] do
+        aggregates = [count: :count, total: {:sum, :value}]
+        all = Vortex.group_by!(source, keys, aggregates, order_by: order)
+
+        for limit <- [0, 1, 10, 9_000, 1_000_000] do
+          first = Vortex.group_by!(source, keys, aggregates, order_by: order, limit: limit)
+          wanted = all |> Array.to_rows!() |> Enum.take(limit)
+          assert Array.to_rows!(first) == wanted
+        end
+      end
+    end
+
+    test "count toward the limits", %{source: source} do
+      for keys <- [[:text], [:text, :part]], limit <- [[max_rows: 5_000], [max_bytes: 200_000]] do
+        assert {:error, %Error{code: :resource_limit}} = Vortex.group_by(source, keys, [], limit)
+      end
+    end
+  end
 end

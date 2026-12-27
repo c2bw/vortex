@@ -213,17 +213,19 @@ defmodule Vortex.Groups do
   def arrange(table, order_by, limit, deadline \\ nil)
 
   def arrange({:ok, table}, order_by, limit, deadline) do
-    with {:ok, table} <- order(table, order_by, deadline),
-         do: if(limit, do: Array.slice(table, 0, limit), else: {:ok, table})
+    cond do
+      order_by -> order(table, order_by, limit, deadline)
+      limit -> Array.slice(table, 0, limit)
+      true -> {:ok, table}
+    end
   end
 
   def arrange(error, _order_by, _limit, _deadline), do: error
 
-  defp order(table, nil, _deadline), do: {:ok, table}
-  defp order(table, order_by, nil), do: Array.sort(table, order_by)
+  defp order(table, order_by, limit, nil), do: Array.sort_within(table, order_by, limit, nil)
 
-  defp order(table, order_by, deadline),
-    do: Request.within(deadline, :group_by, &Array.sort_within(table, order_by, &1))
+  defp order(table, order_by, limit, deadline),
+    do: Request.within(deadline, :group_by, &Array.sort_within(table, order_by, limit, &1))
 
   @doc "Turns the single row of a result without keys into a map with the names as given."
   def to_map({:ok, table}, aggregates, opts) do

@@ -2,6 +2,11 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## Unreleased
+
+- **Improved**: `Vortex.group_by/4` by text or by several keys looks up the groups on all workers. With many groups it is two to four times faster on 8 workers.
+- **Improved**: `group_by/4` with `:order_by` and `:limit` no longer puts all groups in order to return the first ones.
+
 ## 0.1.8 (2026-12-26)
 
 - **Fixed**: queries over a dataset took time that grew with the square of its files, such as 5 seconds for 3,650 small ones, which now take 0.3.

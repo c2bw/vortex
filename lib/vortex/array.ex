@@ -794,16 +794,17 @@ defmodule Vortex.Array do
   most of the file.
   """
   @spec sort(t(), sort_key() | [sort_key()]) :: {:ok, t()} | {:error, Error.t()}
-  def sort(%__MODULE__{} = array, keys \\ Vortex.Expr.root()), do: sort_within(array, keys, nil)
+  def sort(%__MODULE__{} = array, keys \\ Vortex.Expr.root()),
+    do: sort_within(array, keys, nil, nil)
 
   @doc false
-  # Sorts in `left` milliseconds, or without a limit.
-  def sort_within(array, keys, left) do
+  # Sorts in `left` milliseconds, or without a limit, and returns the first `count` rows, or all.
+  def sort_within(array, keys, count, left) do
     {fields, descending} = sort_fields(nil, keys)
 
     with {:ok, input} <-
            array |> evaluate(%Vortex.Expr{ast: {:pack, fields}}) |> Error.during(:sort) do
-      Native.array_sort(array.reference, input.reference, descending, left)
+      Native.array_sort(array.reference, input.reference, descending, count, left)
       |> from_native(:sort)
       |> explain_order()
     end

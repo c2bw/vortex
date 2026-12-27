@@ -18,6 +18,7 @@ mod infer;
 mod keys;
 mod layout;
 mod local;
+mod lookup;
 mod native_ipc;
 mod nesting;
 mod order;

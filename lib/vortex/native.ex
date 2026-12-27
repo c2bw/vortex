@@ -109,7 +109,10 @@ defmodule Vortex.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   def array_split(_keys, _rows, _max_groups), do: :erlang.nif_error(:nif_not_loaded)
-  def array_sort(_array, _keys, _descending, _left), do: :erlang.nif_error(:nif_not_loaded)
+
+  def array_sort(_array, _keys, _descending, _count, _left),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def scan_count(_plan, _owner, _timeout), do: :erlang.nif_error(:nif_not_loaded)
 
   def selection_prepare(_file, _indices, _limits),
