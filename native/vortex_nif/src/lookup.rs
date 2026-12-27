@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef, IntoArray};
+use vortex::array::{ArrayRef, IntoArray, match_each_integer_ptype};
 use vortex::buffer::{BitBuffer, Buffer, ByteBuffer};
 use vortex::dtype::DType;
 
@@ -31,6 +31,122 @@ fn shard(hash: u64) -> usize {
     (hash >> 32) as usize % SHARDS
 }
 
+/// Recent keys that a row is compared with. A row of a key from before those counts as new.
+const RECENT: usize = 4096;
+
+/// The rows of a batch, numbered by key, without most of the repeated ones. Rows with the same
+/// number have equal keys, but a key may have several numbers.
+pub struct Repeats {
+    pub numbers: Vec<u32>,
+    /// The first row of each number.
+    pub firsts: Vec<u32>,
+    /// The hash of each number, 0 for a null in `text`.
+    hashes: Vec<u64>,
+}
+
+impl Repeats {
+    /// Numbers the rows from `start`, which are at most `u32::MAX`.
+    pub fn new(columns: &[Column], text: bool, start: usize, rows: usize) -> Result<Self, Atom> {
+        u32::try_from(rows).map_err(|_| atoms::resource_limit())?;
+        let hasher = distinct_bytes_hasher();
+        let changed = changes(columns, start, rows);
+        let mut found = Self {
+            numbers: Vec::with_capacity(rows),
+            firsts: Vec::new(),
+            hashes: Vec::new(),
+        };
+        let mut recent = vec![u32::MAX; RECENT];
+        let mut key = Vec::new();
+        let mut last = 0;
+        for (row, &changed) in changed.iter().enumerate() {
+            if changed {
+                let at = start + row;
+                let hash = if !text {
+                    encode(columns, at, &mut key);
+                    hash_bytes(hasher, &key)
+                } else if columns[0].valid.value(at) {
+                    hash_bytes(hasher, columns[0].cells.bytes_at(at))
+                } else {
+                    0
+                };
+                let slot = &mut recent[(hash >> 40) as usize % RECENT];
+                let known = found.hashes.get(*slot as usize) == Some(&hash)
+                    && same(columns, start + found.firsts[*slot as usize] as usize, at);
+                if !known {
+                    *slot = found.firsts.len() as u32;
+                    found.firsts.push(row as u32);
+                    found.hashes.push(hash);
+                }
+                last = *slot;
+            }
+            found.numbers.push(last);
+        }
+        Ok(found)
+    }
+}
+
+/// Whether each row may have another key than the one before. The first one always has.
+pub fn changes(columns: &[Column], start: usize, rows: usize) -> Vec<bool> {
+    fn compare<T: PartialEq>(values: &[T], changed: &mut [bool]) {
+        for (changed, pair) in changed[1..].iter_mut().zip(values.windows(2)) {
+            *changed |= pair[0] != pair[1];
+        }
+    }
+    let mut changed = vec![false; rows];
+    let Some(first) = changed.first_mut() else {
+        return changed;
+    };
+    *first = true;
+    for column in columns {
+        match &column.cells {
+            Cells::Primitive(values) if values.ptype().is_int() => {
+                match_each_integer_ptype!(values.ptype(), |T| {
+                    compare(&values.as_slice::<T>()[start..start + rows], &mut changed);
+                });
+            }
+            Cells::Bytes(strings) => {
+                // Mostly, equal text has equal views, and different text never has.
+                for (changed, pair) in changed[1..]
+                    .iter_mut()
+                    .zip(strings.views()[start..start + rows].windows(2))
+                {
+                    *changed |= pair[0].as_u128() != pair[1].as_u128();
+                }
+            }
+            cells => {
+                for (row, changed) in changed.iter_mut().enumerate().skip(1) {
+                    *changed = *changed || !same_cells(cells, start + row - 1, start + row);
+                }
+            }
+        }
+        if !column.valid.all_true() {
+            let mut before = false;
+            for (row, changed) in changed.iter_mut().enumerate() {
+                let valid = column.valid.value(start + row);
+                *changed |= valid != before;
+                before = valid;
+            }
+        }
+    }
+    changed
+}
+
+fn same_cells(cells: &Cells, a: usize, b: usize) -> bool {
+    match cells {
+        Cells::Bool(_) | Cells::Primitive(_) => cells.fixed_at(a) == cells.fixed_at(b),
+        Cells::Decimal(_) => cells.wide_at(a) == cells.wide_at(b),
+        Cells::Uuid(_) => cells.uuid_at(a) == cells.uuid_at(b),
+        Cells::Bytes(strings) => strings.get(a) == strings.get(b),
+    }
+}
+
+fn same(columns: &[Column], a: usize, b: usize) -> bool {
+    columns.iter().all(|column| {
+        let valid = column.valid.value(a);
+        valid == column.valid.value(b) && (!valid || same_cells(&column.cells, a, b))
+    })
+}
+
 /// The keys of some rows with their hashes, ordered by shard.
 pub struct Hashed {
     columns: Arc<Vec<Column>>,
@@ -38,11 +154,11 @@ pub struct Hashed {
     text: bool,
     /// The row of `columns` that is the first here.
     start: usize,
-    hashes: Vec<u64>,
-    /// The rows of each shard after those of the one before.
-    rows: Vec<u32>,
+    repeats: Repeats,
+    /// The numbers of `repeats` in each shard after those of the one before.
+    keys: Vec<u32>,
     ends: [usize; SHARDS],
-    /// The rows without a key, for `text`. Several keys have nulls as a part of the key.
+    /// The numbers without a key, for `text`. Several keys have nulls as a part of the key.
     nulls: Vec<u32>,
 }
 
@@ -54,55 +170,38 @@ impl Hashed {
         start: usize,
         rows: usize,
     ) -> Result<Self, Atom> {
-        u32::try_from(rows).map_err(|_| atoms::resource_limit())?;
-        let hasher = distinct_bytes_hasher();
-        let mut hashes = Vec::with_capacity(rows);
+        if text
+            && !matches!(columns.as_slice(), [column] if matches!(column.cells, Cells::Bytes(_)))
+        {
+            return Err(atoms::internal());
+        }
+        let repeats = Repeats::new(&columns, text, start, rows)?;
+        let null = |number: usize| {
+            text && !columns[0]
+                .valid
+                .value(start + repeats.firsts[number] as usize)
+        };
         let mut nulls = Vec::new();
-        if text {
-            let [
-                Column {
-                    cells: Cells::Bytes(strings),
-                    valid,
-                },
-            ] = columns.as_slice()
-            else {
-                return Err(atoms::internal());
-            };
-            let all = valid.all_true();
-            for row in 0..rows {
-                if all || valid.value(start + row) {
-                    hashes.push(hash_bytes(hasher, strings.get(start + row)));
-                } else {
-                    hashes.push(0);
-                    nulls.push(row as u32);
-                }
-            }
-        } else {
-            let mut key = Vec::new();
-            for row in start..start + rows {
-                encode(&columns, row, &mut key);
-                hashes.push(hash_bytes(hasher, &key));
-            }
-        }
-
         let mut counts = [0usize; SHARDS];
-        for &hash in &hashes {
-            counts[shard(hash)] += 1;
+        for (number, &hash) in repeats.hashes.iter().enumerate() {
+            if null(number) {
+                nulls.push(number as u32);
+            } else {
+                counts[shard(hash)] += 1;
+            }
         }
-        // The hash of a null is that of no key, and belongs to the first shard.
-        counts[0] -= nulls.len();
         let mut next = [0usize; SHARDS];
         let mut end = 0;
         for (next, count) in next.iter_mut().zip(counts) {
             *next = end;
             end += count;
         }
-        let mut ordered = vec![0u32; end];
+        let mut keys = vec![0u32; end];
         let mut skip = nulls.iter().copied().peekable();
-        for (row, &hash) in hashes.iter().enumerate() {
-            if skip.next_if_eq(&(row as u32)).is_none() {
+        for (number, &hash) in repeats.hashes.iter().enumerate() {
+            if skip.next_if_eq(&(number as u32)).is_none() {
                 let next = &mut next[shard(hash)];
-                ordered[*next] = row as u32;
+                keys[*next] = number as u32;
                 *next += 1;
             }
         }
@@ -110,17 +209,17 @@ impl Hashed {
             columns,
             text,
             start,
-            hashes,
-            rows: ordered,
+            repeats,
+            keys,
             ends: next,
             nulls,
         })
     }
 
-    /// The key of a row, which may be written to `buffer`.
+    /// The key of a number, which may be written to `buffer`.
     #[inline]
-    fn key<'a>(&'a self, row: u32, buffer: &'a mut Vec<u8>) -> &'a [u8] {
-        let row = self.start + row as usize;
+    fn key<'a>(&'a self, number: u32, buffer: &'a mut Vec<u8>) -> &'a [u8] {
+        let row = self.start + self.repeats.firsts[number as usize] as usize;
         if self.text {
             return self.columns[0].cells.bytes_at(row);
         }
@@ -128,9 +227,9 @@ impl Hashed {
         buffer
     }
 
-    fn rows(&self, shard: usize) -> &[u32] {
+    fn keys(&self, shard: usize) -> &[u32] {
         let start = if shard == 0 { 0 } else { self.ends[shard - 1] };
-        &self.rows[start..self.ends[shard]]
+        &self.keys[start..self.ends[shard]]
     }
 }
 
@@ -182,11 +281,11 @@ struct Shard {
     local: u32,
 }
 
-/// What a shard found for its rows of a batch.
+/// What a shard found for its keys of a batch.
 struct Found {
-    /// The number in the shard of each row.
+    /// The number in the shard of each key.
     locals: Vec<u32>,
-    /// The first rows of the new keys.
+    /// The numbers in the batch of the new keys.
     firsts: Vec<u32>,
     held: u64,
 }
@@ -216,18 +315,19 @@ impl Shard {
     }
 
     fn look_up(&mut self, shard: usize, batch: &Hashed) -> Result<Found, Atom> {
-        let rows = batch.rows(shard);
+        let keys = batch.keys(shard);
         let mut found = Found {
-            locals: Vec::with_capacity(rows.len()),
+            locals: Vec::with_capacity(keys.len()),
             firsts: Vec::new(),
             held: 0,
         };
         let mut buffer = Vec::new();
-        for &row in rows {
-            let key = batch.key(row, &mut buffer);
-            let (local, new) = self.number(batch.hashes[row as usize], key)?;
+        for &number in keys {
+            let key = batch.key(number, &mut buffer);
+            let hash = batch.repeats.hashes[number as usize];
+            let (local, new) = self.number(hash, key)?;
             if new {
-                found.firsts.push(row);
+                found.firsts.push(number);
                 found.held += held(key);
             }
             found.locals.push(local);
@@ -380,37 +480,45 @@ impl BytesIndex {
         firsts: &mut Vec<u64>,
         held: &mut u64,
     ) {
-        let mut new: Vec<(u32, usize)> = Vec::new();
+        // Numbers in the batch are in the order of their first rows, and so are the new groups.
+        const KNOWN: u8 = u8::MAX;
+        let repeats = &batch.repeats;
+        let mut new = vec![KNOWN; repeats.firsts.len()];
         for (shard, found) in found.iter().enumerate() {
-            new.extend(found.firsts.iter().map(|&row| (row, shard)));
+            for &number in &found.firsts {
+                new[number as usize] = shard as u8;
+            }
             *held += found.held;
         }
-        if self.null.is_none() {
-            new.extend(batch.nulls.first().map(|&row| (row, SHARDS)));
+        if self.null.is_none()
+            && let Some(&number) = batch.nulls.first()
+        {
+            new[number as usize] = SHARDS as u8;
         }
-        new.sort_unstable();
-        let base = numbers.len();
-        for (row, shard) in new {
-            firsts.push(base as u64 + u64::from(row));
-            if shard == SHARDS {
+        for (&shard, &row) in new.iter().zip(&repeats.firsts) {
+            if shard == KNOWN {
+                continue;
+            }
+            firsts.push(numbers.len() as u64 + u64::from(row));
+            if usize::from(shard) == SHARDS {
                 self.null_group();
             } else {
-                self.add(shard);
+                self.add(shard.into());
             }
         }
-        numbers.resize(base + batch.hashes.len(), 0);
-        let numbers = &mut numbers[base..];
+        let mut all = vec![0; repeats.firsts.len()];
         for (shard, found) in found.iter().enumerate() {
             let groups = &self.groups[shard];
-            for (&row, &local) in batch.rows(shard).iter().zip(&found.locals) {
-                numbers[row as usize] = groups[local as usize];
+            for (&number, &local) in batch.keys(shard).iter().zip(&found.locals) {
+                all[number as usize] = groups[local as usize];
             }
         }
         if let Some(null) = self.null {
-            for &row in &batch.nulls {
-                numbers[row as usize] = null;
+            for &number in &batch.nulls {
+                all[number as usize] = null;
             }
         }
+        numbers.extend(repeats.numbers.iter().map(|&number| all[number as usize]));
     }
 }
 

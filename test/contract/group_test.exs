@@ -321,6 +321,69 @@ defmodule Vortex.GroupTest do
     end
   end
 
+  describe "repeated values" do
+    # Runs of equal keys, with nulls between them and values that come back later.
+    setup %{tmp_dir: dir} do
+      :rand.seed(:exsss, {28, 12, 2026})
+
+      rows =
+        fn ->
+          number = :rand.uniform(6_000)
+          text = if rem(number, 9) > 0, do: "a longer text, number #{number}"
+          few = Enum.random([nil, "", "x", "some longer text"])
+          %{user: if(rem(number, 11) > 0, do: number), text: text, few: few}
+        end
+        |> Stream.repeatedly()
+        |> Stream.flat_map(&List.duplicate(&1, :rand.uniform(12)))
+        |> Stream.with_index(fn row, index -> Map.put(row, :at, index) end)
+        |> Enum.take(50_000)
+
+      text = {:nullable, :utf8}
+      schema = [user: {:nullable, :i64}, text: text, few: text, at: :i64]
+      %{source: open(Array.from_rows!(rows, schema: schema), dir), rows: rows}
+    end
+
+    test "are grouped by one or more keys", %{source: source, rows: rows} do
+      for keys <- [[:user], [:user, :few], [:text, :user], [:few, :text]] do
+        key = fn row -> Enum.map(keys, &row[&1]) end
+        groups = Enum.group_by(rows, key, & &1.at)
+
+        for table <- [
+              Vortex.group_by!(source, keys, n: :count, last: {:last, :at}),
+              source |> Vortex.read!() |> Array.group_by!(keys, n: :count, last: {:last, :at})
+            ] do
+          columns = Array.to_columns!(table)
+          order = rows |> Enum.map(key) |> Enum.uniq()
+          assert Enum.zip_with(Enum.map(keys, &columns[to_string(&1)]), & &1) == order
+          assert columns["n"] == Enum.map(order, &length(groups[&1]))
+          assert columns["last"] == Enum.map(order, &List.last(groups[&1]))
+        end
+      end
+    end
+
+    test "are counted once, also when a condition leaves out their first row", context do
+      %{source: source, rows: rows} = context
+      count = fn rows, key -> rows |> Enum.map(& &1[key]) |> Enum.uniq() |> Enum.count(& &1) end
+
+      for from <- [0, 1, 25_003, 49_990, 50_000] do
+        late = Enum.filter(rows, &(&1.at >= from))
+        where = [where: Vortex.expr(at >= ^from)]
+
+        assert Vortex.aggregate!(source,
+                 few: {:count_distinct, :few, where},
+                 text: {:count_distinct, :text, where},
+                 all: {:count_distinct, :text},
+                 longest: {:max, :text}
+               ) == %{
+                 few: count.(late, :few),
+                 text: count.(late, :text),
+                 all: count.(rows, :text),
+                 longest: rows |> Enum.map(& &1.text) |> Enum.filter(& &1) |> Enum.max()
+               }
+      end
+    end
+  end
+
   describe "sums of a column plus constants" do
     import Vortex.Expr, only: [add: 2, subtract: 2, cast: 2, col: 1, gt: 2]
 

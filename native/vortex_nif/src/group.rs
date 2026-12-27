@@ -15,8 +15,10 @@ use futures::StreamExt;
 use hashbrown::hash_table::Entry;
 use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
+use tokio::task::JoinHandle;
 use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
+use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
@@ -29,7 +31,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
+    ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
     match_each_decimal_value_type, match_each_integer_ptype, match_each_signed_integer_ptype,
     match_each_unsigned_integer_ptype,
 };
@@ -45,7 +47,7 @@ use crate::compact::compact;
 use crate::hooks::Fault;
 use crate::keys::{Numbered, number};
 use crate::local::read_error;
-use crate::lookup::{BytesIndex, Hashed, Lookups, encode};
+use crate::lookup::{BytesIndex, Hashed, Lookups, Repeats, changes, encode};
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
@@ -62,6 +64,8 @@ const MOMENTS_TILE: usize = 2048;
 const MANY_KEYS_ROWS: usize = 1024;
 /// Batches whose keys are being looked up. More take memory, but hardly less time.
 const WAITING: usize = 2;
+/// Rows of a batch that show whether its values often repeat.
+const REPEATS_SAMPLE: usize = 1024;
 /// Keys that are looked up at a time.
 const LOOKUP_ROWS: usize = 65_536;
 const DISTINCT_SHARDS: usize = 8;
@@ -783,7 +787,8 @@ struct GroupArenaRef {
 }
 
 struct BytesShard {
-    table: HashTable<ArenaRef>,
+    /// The values with their hashes, so that growing the table does not read them.
+    table: HashTable<(u64, ArenaRef)>,
     arena: ByteArena,
     bytes_held: i64,
 }
@@ -798,22 +803,17 @@ impl BytesShard {
     }
 
     #[inline]
-    fn insert_with_hash(
-        &mut self,
-        hash: u64,
-        bytes: &[u8],
-        hasher: &DefaultHashBuilder,
-    ) -> Result<i64, Atom> {
+    fn insert_with_hash(&mut self, hash: u64, bytes: &[u8]) -> Result<i64, Atom> {
         let arena = &self.arena;
         match self.table.entry(
             hash,
-            |&r| arena.get(r) == bytes,
-            |&r| hash_bytes(hasher, arena.get(r)),
+            |&(other, r)| other == hash && arena.get(r) == bytes,
+            |&(hash, _)| hash,
         ) {
             Entry::Occupied(_) => Ok(0),
             Entry::Vacant(slot) => {
                 let r = self.arena.push(bytes)?;
-                slot.insert(r);
+                slot.insert((hash, r));
                 let delta = bytes.len() as i64 + DISTINCT_BYTES;
                 self.bytes_held += delta;
                 Ok(delta)
@@ -821,23 +821,16 @@ impl BytesShard {
         }
     }
 
-    fn merge_from(
-        &mut self,
-        mut other: Self,
-        hasher: &DefaultHashBuilder,
-        watch: &Watch,
-    ) -> Result<i64, Atom> {
+    fn merge_from(&mut self, mut other: Self, watch: &Watch) -> Result<i64, Atom> {
         let before = self.bytes_held;
         if other.table.len() > self.table.len() {
             std::mem::swap(self, &mut other);
         }
-        for (idx, r) in other.table.into_iter().enumerate() {
+        for (idx, (hash, r)) in other.table.into_iter().enumerate() {
             if (idx & 4095) == 0 {
                 watch.check()?;
             }
-            let bytes = other.arena.get(r);
-            let hash = hash_bytes(hasher, bytes);
-            self.insert_with_hash(hash, bytes, hasher)?;
+            self.insert_with_hash(hash, other.arena.get(r))?;
         }
         Ok(self.bytes_held - before)
     }
@@ -859,7 +852,6 @@ impl ShardedBytes {
     }
 
     fn merge(&mut self, other: Self, watch: &Watch) -> Result<i64, Atom> {
-        let hasher = distinct_bytes_hasher();
         let work: usize = self
             .shards
             .iter()
@@ -869,7 +861,7 @@ impl ShardedBytes {
         if work < DISTINCT_MERGE_PARALLEL_THRESHOLD {
             let mut held = 0i64;
             for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += into.merge_from(from, hasher, watch)?;
+                held += into.merge_from(from, watch)?;
             }
             return Ok(held);
         }
@@ -880,7 +872,7 @@ impl ShardedBytes {
         if threads <= 1 {
             let mut held = 0i64;
             for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += into.merge_from(from, hasher, watch)?;
+                held += into.merge_from(from, watch)?;
             }
             return Ok(held);
         }
@@ -898,7 +890,7 @@ impl ShardedBytes {
                 handles.push(scope.spawn(move || {
                     let mut local_held = 0i64;
                     for (into, from) in chunk {
-                        local_held += into.merge_from(from, hasher, watch)?;
+                        local_held += into.merge_from(from, watch)?;
                     }
                     Ok::<i64, Atom>(local_held)
                 }));
@@ -906,7 +898,7 @@ impl ShardedBytes {
             let mut total_held = 0i64;
             let mut first_err = None;
             for (into, from) in pairs {
-                match into.merge_from(from, hasher, watch) {
+                match into.merge_from(from, watch) {
                     Ok(h) => total_held += h,
                     Err(e) => {
                         first_err = Some(e);
@@ -968,7 +960,7 @@ impl DistinctBytes {
         };
         let hasher = distinct_bytes_hasher();
         let hash = hash_bytes(hasher, bytes);
-        sharded.shards[distinct_shard(hash)].insert_with_hash(hash, bytes, hasher)
+        sharded.shards[distinct_shard(hash)].insert_with_hash(hash, bytes)
     }
 
     #[inline]
@@ -2061,7 +2053,6 @@ fn update_sharded_fixed_parallel(
 fn flush_bytes_buckets<B: AsRef<[u8]>>(
     buckets: &mut [Vec<(u64, usize)>; DISTINCT_SHARDS],
     shards: &[Mutex<BytesShard>; DISTINCT_SHARDS],
-    hasher: &DefaultHashBuilder,
     batch_id: usize,
     watch: &Watch,
     shared_held: &AtomicI64,
@@ -2086,7 +2077,7 @@ fn flush_bytes_buckets<B: AsRef<[u8]>>(
             let mut delta = 0i64;
             for &(h, row) in bucket.iter() {
                 let bytes = get_bytes(row);
-                let d = match shard.insert_with_hash(h, bytes.as_ref(), hasher) {
+                let d = match shard.insert_with_hash(h, bytes.as_ref()) {
                     Ok(d) => d,
                     Err(e) => {
                         failed.store(true, AtomicOrdering::Relaxed);
@@ -2155,7 +2146,6 @@ fn update_sharded_bytes_parallel(
                         flush_bytes_buckets(
                             &mut buckets,
                             shards,
-                            hasher,
                             batch_id,
                             watch,
                             shared_held,
@@ -2176,7 +2166,6 @@ fn update_sharded_bytes_parallel(
                             flush_bytes_buckets(
                                 &mut buckets,
                                 shards,
-                                hasher,
                                 batch_id,
                                 watch,
                                 shared_held,
@@ -2194,7 +2183,6 @@ fn update_sharded_bytes_parallel(
                         flush_bytes_buckets(
                             &mut buckets,
                             shards,
-                            hasher,
                             batch_id,
                             watch,
                             shared_held,
@@ -3711,27 +3699,29 @@ fn assign_fixed_column(
             // Remaining rows (either Hash path, or after a dense expansion/spill)
             if row < $len {
                 if let FixedLookup::Hash(groups) = &mut index.lookup {
-                    if all {
-                        for r in row..$len {
-                            let k = $get(r);
+                    // The same key often comes several times in a row.
+                    let mut last = None;
+                    let mut group = |k: u64, order: &mut Vec<Option<u64>>| match last {
+                        Some((key, g)) if key == k => g,
+                        _ => {
                             let g = *groups.entry(k).or_insert_with(|| {
-                                let g = index.order.len() as u32;
-                                index.order.push(Some(k));
+                                let g = order.len() as u32;
+                                order.push(Some(k));
                                 *held += GROUP_FIXED as u64;
                                 g
                             });
-                            numbers.push(g);
+                            last = Some((k, g));
+                            g
+                        }
+                    };
+                    if all {
+                        for r in row..$len {
+                            numbers.push(group($get(r), &mut index.order));
                         }
                     } else {
                         for r in row..$len {
                             let g = if column.valid.value(r) {
-                                let k = $get(r);
-                                *groups.entry(k).or_insert_with(|| {
-                                    let g = index.order.len() as u32;
-                                    index.order.push(Some(k));
-                                    *held += GROUP_FIXED as u64;
-                                    g
-                                })
+                                group($get(r), &mut index.order)
                             } else {
                                 *index.null.get_or_insert_with(|| {
                                     let g = index.order.len() as u32;
@@ -4045,13 +4035,17 @@ impl Groups {
                     // Alone, it is faster to look up each key when it is written.
                     let columns = columns(keys, ctx)?;
                     let mut key = Vec::new();
-                    for row in 0..rows {
-                        encode(&columns, row, &mut key);
-                        let len = index.len();
-                        numbers.push(index.group(Some(&key), &mut held)?);
-                        if index.len() > len {
-                            firsts.push(row as u64);
+                    let mut last = 0;
+                    for (row, changed) in changes(&columns, 0, rows).into_iter().enumerate() {
+                        if changed {
+                            encode(&columns, row, &mut key);
+                            let len = index.len();
+                            last = index.group(Some(&key), &mut held)?;
+                            if index.len() > len {
+                                firsts.push(row as u64);
+                            }
                         }
+                        numbers.push(last);
                     }
                 } else {
                     let columns = Arc::new(columns(keys, ctx)?);
@@ -4064,20 +4058,15 @@ impl Groups {
                 index.len()
             }
         };
-        self.grow(keys, rows, new_len, held, firsts, ctx)?;
+        self.grow(new_len, held)?;
+        if !firsts.is_empty() && matches!(&self.index, Index::Bytes(index) if !index.text) {
+            self.key_rows.push(copy_rows(keys, rows, firsts, ctx)?);
+        }
         Ok(Some(numbers))
     }
 
-    /// Makes room for new groups, whose first rows are `firsts` if the index does not say.
-    fn grow(
-        &mut self,
-        keys: &[ArrayRef],
-        rows: usize,
-        new_len: usize,
-        held: u64,
-        firsts: Vec<u64>,
-        ctx: &mut ExecutionCtx,
-    ) -> Result<(), Atom> {
+    /// Makes room for new groups.
+    fn grow(&mut self, new_len: usize, held: u64) -> Result<(), Atom> {
         let known = self.len;
         if new_len > known {
             let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
@@ -4085,19 +4074,6 @@ impl Groups {
             self.len = new_len;
             self.check()?;
             self.resize();
-            if matches!(&self.index, Index::Bytes(index) if !index.text) {
-                let rows_idx = if rows <= u32::MAX as usize {
-                    row_indices_u32(firsts.into_iter().map(|r| r as u32).collect())
-                } else {
-                    row_indices(firsts)
-                };
-                let keys = keys
-                    .iter()
-                    .map(|key| compact(key.take(rows_idx.clone())?, ctx))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(read_error)?;
-                self.key_rows.push(keys);
-            }
         }
         Ok(())
     }
@@ -4165,14 +4141,15 @@ impl Groups {
         self.add(batch, groups, watch, ctx)
     }
 
-    /// Adds a batch that `lookups` got, after waiting for the groups of its keys.
+    /// Adds a batch that `lookups` got, after waiting for the groups of its keys. Returns the next
+    /// part of `key_rows`, which another worker copies.
     async fn receive(
         &mut self,
         lookups: &mut Lookups,
         batch: Prepared,
         watch: &Watch,
         ctx: &mut ExecutionCtx,
-    ) -> Result<(), Atom> {
+    ) -> Result<Option<JoinHandle<Result<Vec<ArrayRef>, Atom>>>, Atom> {
         let (Index::Bytes(index), Some(hashed)) = (&mut self.index, &batch.hashed) else {
             return Err(atoms::internal());
         };
@@ -4180,9 +4157,15 @@ impl Groups {
         lookups
             .receive(index, hashed, &mut numbers, &mut firsts, &mut held)
             .await?;
-        let len = index.len();
-        self.grow(&batch.keys, batch.keyed(), len, held, firsts, ctx)?;
-        self.add(batch, Some(numbers), watch, ctx)
+        let (len, text) = (index.len(), index.text);
+        self.grow(len, held)?;
+        let copied = (!firsts.is_empty() && !text).then(|| {
+            let (keys, rows) = (batch.keys.clone(), batch.keyed());
+            let mut ctx = ctx.session().create_execution_ctx();
+            tokio::spawn(async move { copy_rows(&keys, rows, firsts, &mut ctx) })
+        });
+        self.add(batch, Some(numbers), watch, ctx)?;
+        Ok(copied)
     }
 
     /// Adds the values of a batch to the groups of its keys.
@@ -4314,7 +4297,8 @@ impl Groups {
                     let parts: Vec<_> =
                         self.key_rows.iter().map(|keys| keys[key].clone()).collect();
                     let column = ChunkedArray::try_new(parts, dtype).map_err(read_error)?;
-                    columns.push(compact(column.into_array(), ctx).map_err(read_error)?);
+                    // The parts hold nothing else, so joining them leaves nothing to compact.
+                    columns.push(decoded(&column.into_array(), ctx)?);
                 }
             }
         }
@@ -4394,6 +4378,24 @@ impl Groups {
             .map(IntoArray::into_array)
             .map_err(read_error)
     }
+}
+
+/// Copies some rows of the keys of a batch.
+fn copy_rows(
+    keys: &[ArrayRef],
+    rows: usize,
+    chosen: Vec<u64>,
+    ctx: &mut ExecutionCtx,
+) -> Result<Vec<ArrayRef>, Atom> {
+    let chosen = if rows <= u32::MAX as usize {
+        row_indices_u32(chosen.into_iter().map(|r| r as u32).collect())
+    } else {
+        row_indices(chosen)
+    };
+    keys.iter()
+        .map(|key| compact(key.take(chosen.clone())?, ctx))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(read_error)
 }
 
 /// The columns that some aggregates read, and what to do with the keys.
@@ -4719,6 +4721,68 @@ fn is_o1_order_insensitive(state: &State) -> bool {
     )
 }
 
+/// The dictionary of a column of text or bytes, if there is one that is not longer than the column.
+fn dictionary<'a>(array: &'a ArrayRef, spec: &DistinctTaskSpec) -> Option<ArrayView<'a, Dict>> {
+    array.as_opt::<Dict>().filter(|dict| {
+        matches!(spec.target, SharedDistinct::Bytes(_)) && dict.values().len() <= array.len()
+    })
+}
+
+/// The values of a dictionary that some of the `chosen` rows have.
+fn used_values(
+    dict: &ArrayView<'_, Dict>,
+    chosen: Option<&Mask>,
+    ctx: &mut ExecutionCtx,
+) -> Result<Mask, Atom> {
+    let codes = Column::read(dict.codes().clone(), ctx)?;
+    let valid = match chosen {
+        Some(chosen) => &codes.valid & chosen,
+        None => codes.valid.clone(),
+    };
+    let Cells::Primitive(codes) = &codes.cells else {
+        return Err(atoms::internal());
+    };
+    let mut used = vec![false; dict.values().len()];
+    match_each_integer_ptype!(codes.ptype(), |T| {
+        let codes = codes.as_slice::<T>();
+        if valid.all_true() {
+            for &code in codes {
+                *used
+                    .get_mut(code as usize)
+                    .ok_or_else(atoms::invalid_format)? = true;
+            }
+        } else if let AllOr::Some(rows) = valid.bit_buffer() {
+            for row in rows.set_indices() {
+                *used
+                    .get_mut(codes[row] as usize)
+                    .ok_or_else(atoms::invalid_format)? = true;
+            }
+        }
+    });
+    Ok(Mask::from_iter(used))
+}
+
+/// The `valid` rows of a column without most of those whose value another one has.
+fn without_repeats(column: &Column, valid: &Mask) -> Result<Mask, Atom> {
+    let rows = valid.len();
+    let text = matches!(column.cells, Cells::Bytes(_));
+    let column = std::slice::from_ref(column);
+    // Looking for them takes as long as adding the values, so some rows show whether it helps.
+    let sample = rows.min(REPEATS_SAMPLE);
+    if Repeats::new(column, text, 0, sample)?.firsts.len() > sample / 2 {
+        return Ok(valid.clone());
+    }
+    let repeats = Repeats::new(column, text, 0, rows)?;
+    // The first row of a value may not be a valid one, while a later one is.
+    let mut seen = vec![false; repeats.firsts.len()];
+    let all = valid.all_true();
+    Ok(Mask::from_iter(repeats.numbers.iter().enumerate().map(
+        |(row, &number)| {
+            (all || valid.value(row)) && !std::mem::replace(&mut seen[number as usize], true)
+        },
+    )))
+}
+
 enum SharedDistinct {
     Fixed(Arc<[Mutex<HashTable<u64>>; DISTINCT_SHARDS]>),
     Bytes(Arc<[Mutex<BytesShard>; DISTINCT_SHARDS]>),
@@ -4892,7 +4956,9 @@ fn scan_group(
                                 let mut columns: Vec<Option<Column>> =
                                     arrays.iter().map(|_| None).collect();
                                 for spec in distinct_specs.iter() {
-                                    if columns[spec.input].is_none() {
+                                    if columns[spec.input].is_none()
+                                        && dictionary(&arrays[spec.input], spec).is_none()
+                                    {
                                         columns[spec.input] = Some(Column::read(
                                             arrays[spec.input].clone(),
                                             &mut ctx,
@@ -4925,18 +4991,36 @@ fn scan_group(
                                     }
                                 }
                                 for spec in distinct_specs.iter() {
-                                    let column =
-                                        columns[spec.input].as_ref().ok_or_else(atoms::internal)?;
-                                    let filtered_valid;
-                                    let valid: &Mask = match spec.filter {
+                                    let chosen = match spec.filter {
                                         Some(f) => {
-                                            let mask =
-                                                masks[f].as_ref().ok_or_else(atoms::internal)?;
-                                            filtered_valid = &column.valid & mask;
-                                            &filtered_valid
+                                            Some(masks[f].as_ref().ok_or_else(atoms::internal)?)
                                         }
-                                        None => &column.valid,
+                                        None => None,
                                     };
+                                    let array = &arrays[spec.input];
+                                    let values;
+                                    let (column, valid) =
+                                        if let Some(dict) = dictionary(array, spec) {
+                                            let used = used_values(&dict, chosen, &mut ctx)?;
+                                            values = Column::read(dict.values().clone(), &mut ctx)?;
+                                            let valid = &values.valid & &used;
+                                            (&values, valid)
+                                        } else {
+                                            let column = columns[spec.input]
+                                                .as_ref()
+                                                .ok_or_else(atoms::internal)?;
+                                            let valid = match chosen {
+                                                Some(mask) => &column.valid & mask,
+                                                None => column.valid.clone(),
+                                            };
+                                            match &spec.target {
+                                                SharedDistinct::Bytes(_) => {
+                                                    (column, without_repeats(column, &valid)?)
+                                                }
+                                                SharedDistinct::Fixed(_) => (column, valid),
+                                            }
+                                        };
+                                    let (valid, rows) = (&valid, valid.len());
                                     match &spec.target {
                                         SharedDistinct::Fixed(shards) => {
                                             update_sharded_fixed_parallel(
@@ -5080,6 +5164,7 @@ fn scan_group(
                 // them up, while the batches wait in line for the groups of their keys.
                 let mut lookups: Option<Lookups> = None;
                 let mut waiting = VecDeque::new();
+                let mut copies = VecDeque::new();
                 loop {
                     let batch = batches.next().await.transpose()?;
                     let left = if batch.is_some() { WAITING } else { 0 };
@@ -5105,7 +5190,15 @@ fn scan_group(
                         && let (Some(lookups), Some(batch)) = (&mut lookups, waiting.pop_front())
                     {
                         watch.check()?;
-                        groups.receive(lookups, batch, &watch, &mut ctx).await?;
+                        let copy = groups.receive(lookups, batch, &watch, &mut ctx).await?;
+                        copies.extend(copy);
+                    }
+                    // Each keeps its batch until it is done.
+                    while copies.len() > left
+                        && let Some(copy) = copies.pop_front()
+                    {
+                        let keys = copy.await.map_err(|_| atoms::internal())??;
+                        groups.key_rows.push(keys);
                     }
                     if left == 0 {
                         break;
