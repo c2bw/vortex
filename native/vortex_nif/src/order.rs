@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::{
     Chunked, ChunkedArray, ConstantArray, PrimitiveArray, Struct, StructArray,
 };
+use vortex::array::scalar_fn::builtin::get_item::GetItem;
+use vortex::array::scalar_fn::builtin::pack::Pack;
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
@@ -22,6 +24,9 @@ use vortex::buffer::Buffer;
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, PType};
 use vortex::error::VortexResult;
+use vortex::expr::BoundExpression;
+use vortex::file::VortexFile;
+use vortex::layout::layouts::row_idx::row_idx;
 use vortex::mask::Mask;
 use vortex::scalar::DecimalValue;
 use vortex::session::VortexSession;
@@ -29,10 +34,10 @@ use vortex::session::VortexSession;
 use crate::compact::{compact, compact_slice, compact_sparse};
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
 use crate::hooks::Fault;
-use crate::local::read_error;
+use crate::local::{engine_error, read_error};
 use crate::request::{self, Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, EncodedArray, atoms, convert};
+use crate::{Array, EncodedArray, atoms, convert, engine};
 
 const RADIX_THRESHOLD: usize = 64;
 
@@ -1791,6 +1796,42 @@ impl Best {
         Ok(())
     }
 
+    /// Replaces the positions of the rows that are held by the rows.
+    async fn read_rows(
+        &mut self,
+        fields: BoundExpression,
+        file: &VortexFile,
+        splits: Option<usize>,
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let Some(held) = &mut self.held else {
+            return Ok(());
+        };
+        let positions = held.rows.clone().execute::<PrimitiveArray>(ctx);
+        let positions = positions.map_err(read_error)?;
+        let positions = positions.as_slice::<u64>();
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_unstable_by_key(|&place| positions[place]);
+        let sorted: Buffer<u64> = order.iter().map(|&place| positions[place]).collect();
+        let limits = (positions.len() as u64, self.max_bytes);
+        let (rows, _) = engine::rows_at(session, file, fields, sorted, limits, splits)
+            .await
+            .map_err(engine_error)?;
+        if rows.len() != positions.len() {
+            return Err(atoms::invalid_format());
+        }
+        let mut places = vec![0; order.len()];
+        for (row, place) in order.into_iter().enumerate() {
+            places[place] = row as u64;
+        }
+        held.rows = pick_rows(&rows, row_indices(places), session)?;
+        if self.nbytes() > self.max_bytes {
+            return Err(atoms::resource_limit());
+        }
+        Ok(())
+    }
+
     fn nbytes(&self) -> u64 {
         self.held
             .iter()
@@ -1908,6 +1949,99 @@ fn prefilter_fixed_batch(
     }))
 }
 
+/// Files with fewer rows are read at once: few of them can be left out.
+const LATE_ROWS: u64 = 32_768;
+/// Rows of the file for each wanted one from which they are read last.
+const LATE_ROWS_PER_WANTED: u64 = 64;
+/// Columns of numbers from which rows are read last. One of text or nested values is enough.
+const LATE_COLUMNS: usize = 4;
+
+/// Splits a plan of keys and rows into one of keys and positions, and the fields to read of the
+/// rows that are found. Returns `None` if that would not help. Rows with computed fields are not
+/// split either: they may fail for a row that is not among the first.
+fn read_late(
+    plan: &Plan,
+    file: &VortexFile,
+    count: usize,
+) -> Option<(ResourceArc<Plan>, BoundExpression)> {
+    let [keys, rows] = plan.fields() else {
+        return None;
+    };
+    let wanted = (count as u64).saturating_mul(LATE_ROWS_PER_WANTED);
+    if count == 0 || file.row_count() < wanted.max(LATE_ROWS) || !only_columns(rows) {
+        return None;
+    }
+    let mut read = HashSet::new();
+    let mut all = columns_of(keys, &mut read);
+    if let Some(filter) = plan.filter() {
+        all |= columns_of(filter, &mut read);
+    }
+    let mut more = HashSet::new();
+    let whole = columns_of(rows, &mut more);
+    // Another pass over the file only pays off if it leaves out enough to read.
+    let columns = file.dtype().as_struct_fields_opt()?;
+    let columns = columns.names().iter().zip(columns.fields());
+    let left_out: usize = columns
+        .filter(|(name, _)| {
+            let name: &str = name.as_ref();
+            !read.contains(name) && (whole || more.contains(name))
+        })
+        .map(|(_, dtype)| {
+            if is_fixed_dtype(&dtype) {
+                1
+            } else {
+                LATE_COLUMNS
+            }
+        })
+        .sum();
+    if all || left_out < LATE_COLUMNS {
+        return None;
+    }
+    let positions = row_idx().bind(file.dtype()).ok()?;
+    Some((
+        plan.with_fields(vec![keys.clone(), positions]),
+        rows.clone(),
+    ))
+}
+
+/// Whether an expression only selects columns, or fields of them.
+fn only_columns(expression: &BoundExpression) -> bool {
+    match expression {
+        BoundExpression::Root { .. } => true,
+        BoundExpression::Scalar {
+            scalar_fn,
+            children,
+            ..
+        } => {
+            (scalar_fn.is::<GetItem>() || scalar_fn.is::<Pack>())
+                && children.iter().all(only_columns)
+        }
+    }
+}
+
+/// Collects the columns of the file that an expression reads. Returns whether it reads all.
+fn columns_of(expression: &BoundExpression, columns: &mut HashSet<String>) -> bool {
+    let BoundExpression::Scalar {
+        scalar_fn,
+        children,
+        ..
+    } = expression
+    else {
+        return true;
+    };
+    if let Some(name) = scalar_fn.as_opt::<GetItem>()
+        && matches!(children.as_slice(), [BoundExpression::Root { .. }])
+    {
+        columns.insert(name.to_string());
+        return false;
+    }
+    let mut all = false;
+    for child in children.iter() {
+        all |= columns_of(child, columns);
+    }
+    all
+}
+
 /// Finds the first `count` rows of a plan in the order of its keys. The projection holds a
 /// struct of keys and the rows.
 #[rustler::nif]
@@ -1923,7 +2057,12 @@ fn scan_top(
     let lease = plan.lease()?;
     let parallel_fixed = count > 0 && is_single_fixed_key(plan.dtype(), &descending);
     let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
+    let (plan, late) = match read_late(&plan, &lease, count) {
+        Some((plan, rows)) => (plan, Some(rows)),
+        None => (plan, None),
+    };
     request::submit_watched(env, owner, timeout, |watch| async move {
+        let watch = Arc::new(watch);
         let session = lease.session();
         let mut ctx = session.create_execution_ctx();
         let workers = tokio::runtime::Handle::current()
@@ -1931,7 +2070,6 @@ fn scan_top(
             .num_workers()
             .max(1);
         if parallel_fixed && workers > 1 {
-            let watch = Arc::new(watch);
             let cutoff_active = Arc::new(AtomicBool::new(false));
             let cutoff_key = Arc::new(AtomicU64::new(u64::MAX));
             let desc = best.descending[0];
@@ -1992,6 +2130,11 @@ fn scan_top(
                 best.update(batch.map_err(read_error)?, &watch, session, &mut ctx)?;
             }
             best.settle(&watch, session, &mut ctx)?;
+        }
+        if let Some(rows) = late {
+            watch.check()?;
+            best.read_rows(rows, &lease, plan.take_splits(), session, &mut ctx)
+                .await?;
         }
         let bytes = best.nbytes();
         Ok(ResourceArc::new(Leaders(Slot::new(best, bytes))))

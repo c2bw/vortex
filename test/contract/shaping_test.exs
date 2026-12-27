@@ -58,6 +58,60 @@ defmodule Vortex.ShapingTest do
       end
     end
 
+    # A large file is read twice: first the keys, and then the rows that were found.
+    test "finds the first rows of a large file", %{tmp_dir: dir} do
+      dir = Path.join(dir, "large")
+      File.mkdir_p!(dir)
+
+      rows =
+        for id <- 1..40_000 do
+          key = if rem(id, 50) > 0, do: :rand.uniform(500)
+          %{id: id, key: key, text: "text #{id}", nested: %{half: id / 2, list: [id]}}
+        end
+
+      nested = {:struct, [half: :f64, list: {:list, :i64}]}
+      schema = [id: :i64, key: {:nullable, :i64}, text: :utf8, nested: nested]
+      table = Array.from_rows!(rows, schema: schema)
+      path = Path.join(dir, "1.vortex")
+      Vortex.write!(path, table)
+      Vortex.write!(Path.join(dir, "2.vortex"), Array.slice!(table, 0, 100))
+      file = Vortex.open!(path)
+      on_exit(fn -> Vortex.close(file) end)
+
+      # Equal keys keep the order of the rows, and nulls come last.
+      order = fn rows, sign -> Enum.sort_by(rows, &{is_nil(&1.key), sign * (&1.key || 0)}) end
+
+      sources = [
+        {file, rows},
+        {Vortex.filter(file, expr(id > 39_500)), Enum.drop(rows, 39_500)},
+        {Vortex.filter(file, expr(id > 40_000)), []},
+        {Dataset.open!(dir), rows ++ Enum.take(rows, 100)}
+      ]
+
+      for {source, rows} <- sources, {keys, sign} <- [{:key, 1}, {[desc: :key], -1}] do
+        sorted = order.(rows, sign)
+
+        for count <- [1, 10, 600] do
+          found = source |> Vortex.top!(count, keys) |> Array.to_rows!()
+
+          expected =
+            for %{id: id, key: key} <- Enum.take(sorted, count) do
+              nested = %{"half" => id / 2, "list" => [id]}
+              %{"id" => id, "key" => key, "text" => "text #{id}", "nested" => nested}
+            end
+
+          assert found == expected
+        end
+      end
+
+      renamed = file |> Vortex.select(name: expr(text), at: expr(id)) |> Vortex.top!(2, desc: :at)
+      expected = %{"name" => ["text 40000", "text 39999"], "at" => [40_000, 39_999]}
+      assert Array.to_columns!(renamed) == expected
+
+      assert {:error, %Error{code: :resource_limit}} =
+               Vortex.top(file, 600, :key, max_bytes: 15_000)
+    end
+
     test "filters, computes and orders by columns it does not return", %{rows: rows, source: file} do
       expected =
         rows

@@ -152,6 +152,15 @@ impl Plan {
         }
     }
 
+    pub fn filter(&self) -> Option<&BoundExpression> {
+        self.filter.as_ref()
+    }
+
+    /// The most splits of the file that a take decodes at a time.
+    pub fn take_splits(&self) -> Option<usize> {
+        self.file.take_splits
+    }
+
     /// A plan for the same rows with other fields, named by their position.
     pub fn with_fields(&self, fields: Vec<BoundExpression>) -> ResourceArc<Self> {
         let columns = vec![None; fields.len()];

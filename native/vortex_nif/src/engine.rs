@@ -11,7 +11,7 @@ use vortex::VortexSessionDefault;
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::stream::{ArrayStream, ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex::buffer::{ByteBuffer, ByteBufferMut};
+use vortex::buffer::{Buffer, ByteBuffer, ByteBufferMut};
 use vortex::dtype::{DType, FieldNames, Nullability};
 use vortex::error::{VortexError, VortexResult};
 use vortex::expr::{BoundExpression, bound::pack as bound_pack, col, gt_eq, lit, root, select};
@@ -544,19 +544,35 @@ pub async fn file_take_with_cancel_with_nbytes(
             .map_err(EngineError::Vortex)?;
         return Ok((empty, 0));
     }
-    let sorted_buffer =
-        StrictSortedBuffer::try_new(selection.sorted.clone()).map_err(|_| EngineError::Internal)?;
+    let rows = selection.sorted.clone();
+    let all = BoundExpression::new_root(dtype);
+    let (unique, unique_bytes) =
+        rows_at(session, file, all, rows, limits, max_splits_in_flight).await?;
+    selection.restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, cancelled)
+}
+
+/// Reads fields of the rows at some positions, which are in ascending order without duplicates.
+pub async fn rows_at(
+    session: &VortexSession,
+    file: &VortexFile,
+    projection: BoundExpression,
+    rows: Buffer<u64>,
+    limits: (u64, u64),
+    max_splits_in_flight: Option<usize>,
+) -> Result<(ArrayRef, u64), EngineError> {
+    let dtype = projection.dtype().clone();
+    let rows = StrictSortedBuffer::try_new(rows).map_err(|_| EngineError::Internal)?;
     let compact_session = session.clone();
     let stream = file
         .scan()
         .map_err(EngineError::Vortex)?
-        .with_row_indices(sorted_buffer)
+        .with_projection(projection)
+        .with_row_indices(rows)
         .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new))
         .map(move |batch| compact_sparse_with_bytes(&compact_session, batch))
         .into_stream()
         .map_err(EngineError::Vortex)?;
-    let (unique, unique_bytes) = collect_sized_stream(stream, dtype, limits.0, limits.1).await?;
-    selection.restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, cancelled)
+    collect_sized_stream(stream, dtype, limits.0, limits.1).await
 }
 
 /// Shared production in-memory array take used by both `array_take` NIF and Layer B.
