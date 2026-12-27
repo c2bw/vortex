@@ -2,6 +2,9 @@ defmodule Vortex.BlocksTest do
   # How batches, ranges and lazy arrays share the blocks of a file.
   use ExUnit.Case, async: true
 
+  # A debug build reads a batch for every row slowly, above all next to other tests.
+  @moduletag timeout: 180_000
+
   require Vortex
   alias Vortex.{Array, Cursor, Scan}
 

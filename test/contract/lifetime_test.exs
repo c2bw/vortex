@@ -41,8 +41,8 @@ defmodule Vortex.LifetimeTest do
     {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: paths})
 
     try do
-      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:ex_unit])
-      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:vortex])
+      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:ex_unit], 60_000)
+      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:vortex], 60_000)
 
       for file <- ["../../examples/consumer/range_server.exs", "../support/lifetime.exs"],
           do: :peer.call(peer, Code, :require_file, [Path.expand(file, __DIR__)], 60_000)

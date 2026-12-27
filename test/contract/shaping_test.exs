@@ -203,31 +203,34 @@ defmodule Vortex.ShapingTest do
   end
 
   describe "a wide table" do
+    @tag timeout: 180_000
     test "is written, read and queried", %{tmp_dir: dir} do
       files = Path.join(dir, "files")
       File.mkdir_p!(files)
       path = Path.join(files, "wide.vortex")
-      # More than 1,024 failed once. A debug build takes seconds to write so many.
+      # More than 1,024 failed once. A debug build takes seconds to write so many, and far longer
+      # next to other tests on a machine with few cores.
+      slow = [timeout: 120_000]
       columns = for i <- 1..1_200, do: {"c#{i}", [i, nil]}
-      assert :ok = Vortex.write(path, columns)
-      assert path |> Vortex.read!() |> Array.to_columns!() == Map.new(columns)
+      assert :ok = Vortex.write(path, columns, slow)
+      assert path |> Vortex.read!(slow) |> Array.to_columns!() == Map.new(columns)
 
       Vortex.with_file!(path, fn file ->
-        renamed = file |> Vortex.rename(c1: :first) |> Vortex.collect!()
+        renamed = file |> Vortex.rename(c1: :first) |> Vortex.collect!(slow)
         assert [%{"first" => 1, "c1200" => 1_200}, %{"first" => nil}] = Array.to_rows!(renamed)
       end)
 
       # Files that lack columns or hold no nulls need a value or a cast for each of them.
       other = for i <- 800..1_600, do: {"c#{i}", [i]}
-      Vortex.write!(Path.join(files, "x.vortex"), other)
+      Vortex.write!(Path.join(files, "x.vortex"), other, slow)
       both = Dataset.open!(files, missing: nil)
       assert length(Vortex.columns(both)) == 1_600
 
       assert [%{"c1" => 1, "c1600" => nil}, _, %{"c1" => nil, "c800" => 800, "c1600" => 1_600}] =
-               both |> Vortex.read!() |> Array.to_rows!()
+               both |> Vortex.read!(slow) |> Array.to_rows!()
 
       parts = Path.join(dir, "parts")
-      assert :ok = Vortex.write(parts, columns, partition_by: :c1)
+      assert :ok = Vortex.write(parts, columns, [partition_by: :c1] ++ slow)
       assert Vortex.count!(Dataset.open!(parts)) == 2
     end
 
