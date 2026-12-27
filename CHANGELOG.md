@@ -2,14 +2,14 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## Unreleased
+## 0.1.9 (2026-12-27)
 
 - **Improved**: `Vortex.group_by/4` by text or by several keys looks up the groups on all workers. With many groups it is two to four times faster on 8 workers.
 - **Improved**: grouping skips keys that repeat within a batch, which makes it about twice as fast by several keys where equal ones lie close together, as in logs.
 - **Improved**: `:count_distinct` of text reads each repeated value of a batch once. For a column with many equal values it is ten times faster.
 - **Improved**: `group_by/4` with `:order_by` and `:limit` no longer puts all groups in order to return the first ones.
 - **Improved**: `aggregate/3` and `group_by/4` read a column of integers once for sums and means of it plus or minus constants, such as `sum(x + 1)` and `sum(x + 2)`. Ninety such sums of a million rows take 5 ms instead of 165.
-- **Improved**: `top/4` of a large file finds the rows by their keys before it reads their other columns, which is about twice as fast for wide tables.
+- **Improved**: `top/4` of a large file finds the rows by their keys before it reads their other columns, which is about twice as fast for wide tables. `:max_bytes` then counts only the rows that are returned, with their keys.
 - **Improved**: `group_by/4` adds up rows with the same number as key on all workers when equal keys lie close together, and `:count_distinct` for each group skips values that repeat within a batch. Both are about twice as fast for such data.
 
 ## 0.1.8 (2026-12-26)
