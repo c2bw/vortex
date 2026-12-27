@@ -6,23 +6,31 @@
 # Options:
 #   --rounds N     Times each layer runs, in turns (default: 3)
 #   --samples N    Measured calls per case and round (default: 10)
-#   --data DIR     Where to keep the downloads, 225 MB (default: tmp/bench-public)
+#   --data DIR     Where to keep the files, 370 MB (default: tmp/bench-public)
 #   --summary PATH Also write the results as Markdown
 #
 # Datasets, checked against a pinned SHA-256:
 #   powerlifting - OpenPowerlifting results (CC0), a Vortex file written by vortex-java
 #   taxi         - New York yellow taxi trips of November 2023, which upstream's random access
 #                  benchmark uses too. Published as Parquet, and converted here with Python.
+#   nested-lists, nested-structs - random rows of the shape that upstream's random access
+#                  benchmark uses, made here with Python.
+#
+# Takes: "1,000 rows" are spread over the whole file. "correlated" are 5 runs of 20 rows and
+# "uniform" about 100 single rows, the patterns of upstream's random access benchmark. Their rows
+# are drawn here, so they are not the same rows as upstream's. "reopen" opens the file each time.
 #
 # Layers, all on the same files, worker count and open handles, without a segment cache:
 #   rust         - upstream Vortex; filtered rows stay lazy and keep whole chunks in memory
 #   rust_decoded - upstream Vortex, also decoding the rows that a filter or take selects, as
 #                  this library does when that frees most of their memory
+#   rust_v2      - upstream's newer scan, only for takes. Its random access benchmark uses this,
+#                  with a cache of layout readers that lives as long as the open file
 #   engine       - the Rust code behind this library, without the BEAM
 #   elixir       - this library, returning a native array
 #   python       - vortex-data; needs VORTEX_PYTHON with scripts/fixtures-requirements.txt
 #
-# Without VORTEX_PYTHON, the taxi dataset and the python layer are skipped. Every layer must
+# Without VORTEX_PYTHON, only the powerlifting dataset is read, without the python layer. Every layer must
 # return the same number of rows and the same sum of one column.
 
 defmodule VortexBenchPublic do
@@ -31,7 +39,7 @@ defmodule VortexBenchPublic do
   @warmup 2
   @max_rows 10_000_000
   @max_bytes 8_000_000_000
-  @layers ~w(rust rust_decoded engine elixir python)
+  @layers ~w(rust rust_decoded rust_v2 engine elixir python)
 
   @powerlifting %{
     name: "powerlifting",
@@ -54,6 +62,9 @@ defmodule VortexBenchPublic do
     filter: {:gt, "trip_distance", 20.0}
   }
 
+  @nested for name <- ["nested-lists", "nested-structs"],
+              do: %{name: name, file: name <> ".vortex", sum: "id"}
+
   def run(argv) do
     {opts, []} =
       OptionParser.parse!(argv,
@@ -69,9 +80,9 @@ defmodule VortexBenchPublic do
 
     datasets =
       if python do
-        [@taxi, @powerlifting]
+        [@taxi, @powerlifting | @nested]
       else
-        IO.puts("VORTEX_PYTHON is not set: skipping the taxi dataset and the python layer.")
+        IO.puts("VORTEX_PYTHON is not set: reading only powerlifting, without the python layer.")
         [@powerlifting]
       end
       |> Enum.map(&prepare(&1, data, python))
@@ -120,7 +131,7 @@ defmodule VortexBenchPublic do
 
   defp prepare(dataset, data, python) do
     path = Path.join(data, dataset.file)
-    download!(dataset, path)
+    if dataset[:url], do: download!(dataset, path), else: generate!(dataset, path, python)
 
     vortex =
       if Path.extname(path) == ".parquet" do
@@ -138,25 +149,67 @@ defmodule VortexBenchPublic do
 
     file = Vortex.open!(vortex)
     rows = Vortex.row_count(file)
-    # One position in every thousandth of the file, at a varying distance from its start.
-    indices = for i <- 0..999, do: div(i * rows, 1000) + rem(i * 7919, div(rows, 1000))
-    indices_path = Path.join(data, dataset.name <> "-indices.txt")
-    File.write!(indices_path, Enum.map_join(indices, "\n", &to_string/1))
 
-    cases = [
-      {"all columns", nil, nil, nil},
-      {"2 columns", dataset.columns, nil, nil},
-      {"filter, 2 columns", dataset.columns, dataset.filter, nil},
-      {"take 1,000 rows", nil, nil, indices}
-    ]
+    scans =
+      if dataset[:columns] do
+        [
+          %{name: "all columns"},
+          %{name: "2 columns", columns: dataset.columns},
+          %{name: "filter, 2 columns", columns: dataset.columns, filter: dataset.filter},
+          %{name: "take 1,000 rows", indices: spread(rows)}
+        ]
+      else
+        []
+      end
+
+    takes =
+      for {pattern, indices} <- [correlated: correlated(rows), uniform: uniform(rows)],
+          {suffix, reopen} <- [{"", false}, {", reopen", true}],
+          do: %{name: "take #{pattern}#{suffix}", indices: indices, reopen: reopen}
+
+    cases =
+      for {case, number} <- Enum.with_index(scans ++ takes) do
+        case = Map.merge(%{columns: nil, filter: nil, indices: nil, reopen: false}, case)
+        indices_path = Path.join(data, "#{dataset.name}-indices-#{number}.txt")
+        if case.indices, do: File.write!(indices_path, Enum.map_join(case.indices, "\n", &"#{&1}"))
+        Map.put(case, :indices_path, indices_path)
+      end
 
     Map.merge(dataset, %{
       path: vortex,
       open: file,
       rows: rows,
-      indices_path: indices_path,
       cases: cases
     })
+  end
+
+  # One position in every thousandth of the file, at a varying distance from its start.
+  defp spread(rows),
+    do: for(i <- 0..999, do: div(i * rows, 1000) + rem(i * 7919, div(rows, 1000)))
+
+  defp correlated(rows) do
+    :rand.seed(:exsss, 42)
+    starts = for _ <- 1..5, do: :rand.uniform(rows - 20) - 1
+    starts |> Enum.flat_map(&Enum.to_list(&1..(&1 + 19))) |> Enum.sort() |> Enum.dedup()
+  end
+
+  # A Poisson process: the gaps between the rows have an exponential distribution.
+  defp uniform(rows) do
+    :rand.seed(:exsss, 42)
+
+    0.0
+    |> Stream.iterate(&(&1 - :math.log(:rand.uniform_real()) * rows / 100))
+    |> Stream.drop(1)
+    |> Stream.map(&trunc/1)
+    |> Enum.take_while(&(&1 < rows))
+    |> Enum.dedup()
+  end
+
+  defp generate!(dataset, path, python) do
+    if not File.exists?(path) do
+      command!(python, ["bench/public.py", "generate", dataset.name, path <> ".part"], [])
+      File.rename!(path <> ".part", path)
+    end
   end
 
   defp download!(%{url: url, sha256: expected}, path) do
@@ -174,13 +227,14 @@ defmodule VortexBenchPublic do
     lines =
       for dataset <- datasets do
         cases =
-          for {name, columns, filter, indices} <- dataset.cases do
+          for case <- dataset.cases do
             [
               "CASE",
-              name,
-              if(columns, do: Enum.join(columns, ","), else: "-"),
-              if(filter, do: filter |> Tuple.to_list() |> Enum.join(":"), else: "-"),
-              if(indices, do: dataset.indices_path, else: "-")
+              case.name,
+              if(case.columns, do: Enum.join(case.columns, ","), else: "-"),
+              if(case.filter, do: case.filter |> Tuple.to_list() |> Enum.join(":"), else: "-"),
+              if(case.indices, do: case.indices_path, else: "-"),
+              if(case.reopen, do: "reopen", else: "keep")
             ]
           end
 
@@ -192,15 +246,15 @@ defmodule VortexBenchPublic do
   end
 
   defp elixir(dataset, samples) do
-    for {name, columns, filter, indices} <- dataset.cases do
+    for %{name: name, indices: indices} = case <- dataset.cases do
       limits = [max_rows: @max_rows, max_bytes: @max_bytes]
-      query = [columns: columns, where: expression(filter)] |> Enum.filter(&elem(&1, 1))
+      query = [columns: case.columns, where: expression(case.filter)] |> Enum.filter(&elem(&1, 1))
 
       read =
-        if indices do
-          fn -> Vortex.take!(dataset.open, indices, limits) end
-        else
-          fn -> Vortex.read!(dataset.open, query ++ limits) end
+        cond do
+          case.reopen -> fn -> Vortex.with_file!(dataset.path, &Vortex.take!(&1, indices, limits)) end
+          indices -> fn -> Vortex.take!(dataset.open, indices, limits) end
+          true -> fn -> Vortex.read!(dataset.open, query ++ limits) end
         end
 
       times = for _ <- 1..(@warmup + samples), do: time(read)
@@ -211,7 +265,7 @@ defmodule VortexBenchPublic do
         case: {dataset.name, name},
         layer: "elixir",
         rows: Array.length(array),
-        sum: sum,
+        sum: sum / 1,
         times: Enum.drop(times, @warmup)
       }
     end
@@ -260,7 +314,7 @@ defmodule VortexBenchPublic do
     layers = Enum.filter(@layers, fn layer -> Enum.any?(results, &(&1.layer == layer)) end)
 
     rows =
-      for dataset <- datasets, {name, _, _, _} <- dataset.cases do
+      for dataset <- datasets, %{name: name} <- dataset.cases do
         medians =
           Map.new(layers, fn layer ->
             samples = Map.get(times, {{dataset.name, name}, layer}, [])
@@ -268,7 +322,7 @@ defmodule VortexBenchPublic do
           end)
 
         ratios =
-          for base <- ["rust", "rust_decoded"],
+          for base <- ["rust", "rust_decoded", "rust_v2"],
               do: medians[base] && medians["elixir"] / medians[base]
 
         [dataset.name, name] ++
@@ -276,7 +330,7 @@ defmodule VortexBenchPublic do
           Enum.map(ratios, &format(&1, 1, "x"))
       end
 
-    header = ["Dataset", "Case"] ++ layers ++ ["elixir / rust", "elixir / rust_decoded"]
+    header = ["Dataset", "Case"] ++ layers ++ ["elixir / rust", "elixir / rust_decoded", "elixir / rust_v2"]
     rule = ["---", "---"] ++ List.duplicate("---:", length(header) - 2)
     table = Enum.map_join([header, rule | rows], "\n", &"| #{Enum.join(&1, " | ")} |")
 

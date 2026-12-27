@@ -43,7 +43,7 @@ MIX_ENV=prod mix run --no-compile bench/abcd.exs --case take_100000 --test-misma
 MIX_ENV=prod mix run --no-compile scripts/scheduler_diag.exs --output /tmp/vortex-scheduler.json
 ```
 
-To compare with upstream Rust and the Python binding on public datasets, run `bench/public.exs`, which describes its layers. It downloads 225 MB once and takes about a minute after that.
+To compare with upstream Rust and the Python binding on public datasets, run `bench/public.exs`, which describes its layers. It downloads 225 MB once and takes about two minutes after that. Its takes include the patterns of upstream's random access benchmark. `bench/clickbench.exs` runs queries of ClickBench on a million rows, next to DuckDB, and checks that both return the same values. It downloads 118 MB once.
 
 ```sh
 MIX_ENV=prod mix run --no-compile bench/public.exs
