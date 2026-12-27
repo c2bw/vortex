@@ -1,7 +1,8 @@
 defmodule Vortex.Test.Damage do
   @moduledoc false
   # Feeds damaged files to every reader. A reader may accept or refuse them, but must answer:
-  # `run/2` returns what else happened, as `{reader, outcome, mutation}`.
+  # `run/2` returns what else happened, as `{reader, outcome, mutation}`. It goes on for some
+  # seconds, and longer if by then there were not `at_least` so many files.
 
   require Vortex
   alias Vortex.{Array, Error}
@@ -42,14 +43,16 @@ defmodule Vortex.Test.Damage do
     ]
   end
 
-  def run(inputs, seconds: seconds) do
+  def run(inputs, opts) do
+    seconds = Keyword.fetch!(opts, :seconds)
+    least = Keyword.get(opts, :at_least, 0)
     stop = System.monotonic_time(:millisecond) + round(seconds * 1000)
     :rand.seed(:exsss, :rand.uniform(1_000_000_000))
-    loop(inputs, stop, 0, [])
+    loop(inputs, {stop, least}, 0, [])
   end
 
-  defp loop(inputs, stop, count, odd) do
-    if System.monotonic_time(:millisecond) >= stop do
+  defp loop(inputs, {stop, least} = until, count, odd) do
+    if count >= least and System.monotonic_time(:millisecond) >= stop do
       {count, Enum.reverse(odd)}
     else
       {kind, bytes} = Enum.random(inputs)
@@ -61,7 +64,7 @@ defmodule Vortex.Test.Damage do
             outcome not in [:ok, :refused],
             do: {reader, outcome, mutation}
 
-      loop(inputs, stop, count + 1, found ++ odd)
+      loop(inputs, until, count + 1, found ++ odd)
     end
   end
 
