@@ -72,6 +72,8 @@ For Alpine Linux, `scripts/alpine.sh <bundle dir>` does the same in a container 
 
 After each release, and before changing the version again, nothing under `test/fixtures/release/` may change for that version. For a new version, run `MIX_ENV=test mix run scripts/release_fixtures.exs` once: later versions must keep reading those files.
 
+`test/fixtures/compat/` has files of upstream's own compatibility suite, with their values. Its [README](test/fixtures/compat/README.md) says what to add after an upgrade of the engine. The `Local qualification` workflow checks the files of every upstream version up to ours, about 170 MB, as does `mix test --only compat`.
+
 ## Combined package rehearsal
 
 `package.yml` rehearses installing the package on x86-64 Linux for every push, and on all platforms for every release, every week, and when you start the `Local qualification` workflow by hand. Do that before a release that changes the native build. The packaged-consumer and packaged-alpine jobs build the library on each platform and rehearse an install there: without Rust, with a corrupted archive, without the checksum file, and from source. The combined-package job checks that their commit, diff, lockfiles, packaged inputs and archives agree, and writes the checksum file with `scripts/checksums.sh`. The verify-combined jobs install the result. Nothing is published.

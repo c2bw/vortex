@@ -78,7 +78,7 @@ Vortex: use them between running programs, not to keep data.
 
 ## The engine
 
-Each release pins one version of the Rust engine (`Vortex.version/0`) and of Arrow. An upgrade of
+Each release pins one version of the Rust engine and of Arrow. An upgrade of
 either comes with a minor version, and is checked first by reading all kept files, by exchanging
 files with the Python package, PyArrow and DuckDB, and by comparing the benchmarks. A new version
 of the engine may change encodings, file sizes and speed. It does not change the edition you chose.

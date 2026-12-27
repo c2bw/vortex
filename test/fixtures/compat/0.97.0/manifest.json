@@ -1,0 +1,221 @@
+{
+  "version": "0.97.0",
+  "generated_at": "2026-12-09T04:27:36.077246+00:00",
+  "fixtures": [
+    {
+      "name": "primitives.vortex",
+      "description": "All primitive types (u8-u64, i32, i64, f32, f64) including a nullable i32 column",
+      "sha256": "49ad598fa7a284a946bf43a593fb8e1cf39eefd49380cbd183933bf49fea193e"
+    },
+    {
+      "name": "varbin.vortex",
+      "description": "VarBin-encoded strings including empty, unicode, emoji, and a nullable column",
+      "sha256": "ca2f060cecedcbe525a8eeb2623b0408cb14fceb21d3f4768320c2dcb7d60552"
+    },
+    {
+      "name": "varbinview.vortex",
+      "description": "VarBinView-encoded strings including empty, unicode, emoji, long (>12 byte) strings, and a nullable column",
+      "sha256": "347386ca7bc3d8d2e6abe08b8ee458c569baad785750948d5043d5b0d902f4d2"
+    },
+    {
+      "name": "booleans.vortex",
+      "description": "Boolean arrays with mixed true/false values including a nullable column",
+      "sha256": "f913e289d31a8eea468df99a43eefbee64a1ed111d80271f6a8f0197b1774322"
+    },
+    {
+      "name": "struct_nested.vortex",
+      "description": "Nested struct: outer struct containing an inner struct with primitive and string fields",
+      "sha256": "8ee68ac0c45b104c08100995a0b2c1e4a012caa098f1029600baa534ef0d1c85"
+    },
+    {
+      "name": "chunked.vortex",
+      "description": "ChunkedArray with variable-size chunks containing nullable data",
+      "sha256": "9e1b661f965501f4bc9e3cde7d278bc7586fffe8204eb76b0cc09a2e2a571fce"
+    },
+    {
+      "name": "list.vortex",
+      "description": "Variable-length list arrays with integer and string elements",
+      "sha256": "dbd9ea8e551adcc112cbf821fef5d679f31918f93c34c44315d43a45943523b8"
+    },
+    {
+      "name": "fixed_size_list.vortex",
+      "description": "Fixed-size list arrays (e.g. 3-element vectors)",
+      "sha256": "6b0c00b8654f49a4d5e2e29134ab692d902d8186323b391abb9821996b6de32a"
+    },
+    {
+      "name": "null.vortex",
+      "description": "All-null column using NullArray alongside an integer column",
+      "sha256": "8372f3a5ee39e311659ce00918dc5180a4483940b26bb67fec2b448f30498ff9"
+    },
+    {
+      "name": "datetime.vortex",
+      "description": "Temporal arrays covering timestamps, dates, and times with various units",
+      "sha256": "1e371e243851171a3f97fb8749b2fd4933a1e6cd554e3dd467a5aea9e602e377"
+    },
+    {
+      "name": "decimal.vortex",
+      "description": "Decimal arrays with varying precisions and scales, including nullable variants",
+      "sha256": "b4b04d9cb19540bc9154f5e8871123c238214c768dc81167bcc7bb9b4fa6e3b5"
+    },
+    {
+      "name": "decimal_canonical_widths.vortex",
+      "description": "Decimal arrays at the canonical width of each precision, with the bounds of each precision",
+      "sha256": "570413ba790096feb2c4b936d81ca876f2d861a75a971eba38da53488f8b1acd"
+    },
+    {
+      "name": "listview.vortex",
+      "description": "ListView arrays with integer and string elements",
+      "sha256": "9a339178a85cbfd203ce266c44de1bdfdccfbe293056549ab49ca714d2847fd7"
+    },
+    {
+      "name": "map.vortex",
+      "description": "Map arrays with unsorted and sorted keys, nullable values, and null maps",
+      "sha256": "7740f667c9ede6166bfa19a1ea4a757df21c685abc083329df51581f3932a9d5"
+    },
+    {
+      "name": "decimal_narrow_storage.vortex",
+      "description": "Decimals that older releases stored in integers narrower than their precision requires",
+      "sha256": "cad570605c270aa49ff855762095ee94502a018d33526d7995d0788030fee4c1"
+    },
+    {
+      "name": "decimal_gap_values.vortex",
+      "description": "Decimals with values that exceed the decimal precision of the narrow integers that older releases used",
+      "sha256": "bd0578be0376acd8f9c25bbe4f43ec9c5a62347a9f5947f7bde58b6e9e6ac075"
+    },
+    {
+      "name": "decimal_high_scale.vortex",
+      "description": "Decimals whose scale requires a wider integer than the one older releases stored",
+      "sha256": "cc789960e6832a09157b193c603a0b39e177f21261fe28c603e2ed503f5aa315"
+    },
+    {
+      "name": "decimal_wide_storage.vortex",
+      "description": "Decimals that older releases stored in integers wider than their precision requires",
+      "sha256": "ff359712ed683219550861763e65bb5a0b8d9ddac8901ed8a8fe58fe44a024cb"
+    },
+    {
+      "name": "decimal_null_slots.vortex",
+      "description": "Nullable decimals with nonzero payloads in the null slots of older files",
+      "sha256": "afbcda2145179abe61302f7e0d5271377192f3e48b78aecb825ec8e9c0cb4079"
+    },
+    {
+      "name": "alp.vortex",
+      "description": "Near-integer floats and decimal-like prices for ALP encoding (f32 + f64)",
+      "sha256": "f5831c92abf00c4d424e93a222addf5707900176db9a73444470ec76fb21d6ed"
+    },
+    {
+      "name": "alprd.vortex",
+      "description": "Real-valued doubles with small deltas for ALPRD encoding",
+      "sha256": "579dbda32fa4bc867faf0bb9459cfd8dcf5e1df75e4ae8c52671dec2b9da43fa"
+    },
+    {
+      "name": "bitpacked.vortex",
+      "description": "Small unsigned integers that fit in fewer bits than their type width",
+      "sha256": "3158ce7f9c588ee8916245d3fddd8c23241cb38d0c6deca65b26583f73211783"
+    },
+    {
+      "name": "bytebool.vortex",
+      "description": "Boolean arrays for ByteBool encoding",
+      "sha256": "a5f472a13a3442d20145c2e022a02053c41c4365e88c6fe190146760e5fa3ab9"
+    },
+    {
+      "name": "datetimeparts.vortex",
+      "description": "Timestamp arrays for DateTimeParts encoding",
+      "sha256": "9114bc7be9ecd952eaa5b77c2778736fe864f0f33fb4f5dbf35c915f5adcc478"
+    },
+    {
+      "name": "decimal_byte_parts.vortex",
+      "description": "Fixed-precision decimal arrays for DecimalByteParts encoding",
+      "sha256": "db5c48db512b9620963868f85cacadde688e3785d6c53fc7dc0f524ab320f489"
+    },
+    {
+      "name": "decimal_byte_parts_narrow_msp.vortex",
+      "description": "DecimalByteParts arrays with an MSP narrower or wider than the canonical decimal width",
+      "sha256": "580768ec00f3090e42a02c6507ef48dab50b3a0e840a2fe3de7e1464cfbe41c2"
+    },
+    {
+      "name": "dict.vortex",
+      "description": "Low-cardinality repeated values (strings and integers) for Dict encoding",
+      "sha256": "eb065f0824b45295aa7e0d3a25b7cb2285edc8c129c9fa03f4eb526de86ff915"
+    },
+    {
+      "name": "fsst.vortex",
+      "description": "Strings with common substrings/prefixes for FSST encoding",
+      "sha256": "90a4b71954c891bd6dce5c31c8dda55e20ee3d2f945c153ff33d3ac41d13ff0a"
+    },
+    {
+      "name": "for.vortex",
+      "description": "Integers clustered around a base value for Frame-of-Reference encoding",
+      "sha256": "4a1cfa508a49ff5434bec22944e5e5139d7bf0b22fbbfd564e925ef0f8f8ac11"
+    },
+    {
+      "name": "pco.vortex",
+      "description": "Various numeric patterns for Pco (patas compression) encoding",
+      "sha256": "c4cb7c6f37b2ccd0cd2ee1f0ec0ebb7d4562b54544fd1ca7e88b15c374674ec2"
+    },
+    {
+      "name": "rle.vortex",
+      "description": "Primitive data with long runs of repeated values for RLE encoding",
+      "sha256": "5c1dc8f91fb664fd683df42a26b15ac3036fc20d0076a9c2424276f6af6f62ff"
+    },
+    {
+      "name": "runend.vortex",
+      "description": "Data with variable-length runs for RunEnd encoding",
+      "sha256": "9cd82126ff605aeedfa67a1ac8079c7c5162bef2f042322be1d749da650e3187"
+    },
+    {
+      "name": "sequence.vortex",
+      "description": "Arithmetic sequences (0,1,2,... and stepped) for Sequence encoding, including nullable",
+      "sha256": "ef15daa87d09f9141c9ad6db623a37370e0426582df3c22c017aa3dde500c9b7"
+    },
+    {
+      "name": "sparse.vortex",
+      "description": "Mostly-null or mostly-default arrays with sparse non-default values",
+      "sha256": "f2b80a811496d8f2efc3e492683cad48ad8b006d76e349c68aa18f53a92e41c0"
+    },
+    {
+      "name": "zstd.vortex",
+      "description": "Primitive and string arrays compressed with Zstd encoding",
+      "sha256": "7e9c1b0dff9d4b2d8bebe4b44b9a97ba57c7f3b50e24db656b4ca8b1ec39f2a6"
+    },
+    {
+      "name": "zigzag.vortex",
+      "description": "Signed integers with small absolute values for ZigZag encoding",
+      "sha256": "39f7383b25964f1c4200ffbe2721b8b1e1bb29e441d3abeadaae1d8c0d57adfd"
+    },
+    {
+      "name": "constant.vortex",
+      "description": "Constant-value columns (int, float, string, bool, null) for Constant encoding",
+      "sha256": "d2510e44a85d209b3d3bb3d982dba8862461f49c295d49125694261d502c4724"
+    },
+    {
+      "name": "tpch_lineitem.regular.vortex",
+      "description": "TPC-H lineitem table at scale factor 0.01 with decimals, dates, and strings",
+      "sha256": "61c44f2adc71578ed195f0fc1b5d104a199bc8fe47ae4d0b970ae250cfde7db3"
+    },
+    {
+      "name": "tpch_lineitem.compact.vortex",
+      "description": "TPC-H lineitem table at scale factor 0.01 with decimals, dates, and strings",
+      "sha256": "f1b47b592557f3bfbff860f5d175a37e2bc4d9bb59336b135560ebfedf2db613"
+    },
+    {
+      "name": "tpch_orders.regular.vortex",
+      "description": "TPC-H orders table at scale factor 0.01 with decimals, dates, and strings",
+      "sha256": "2b5d680c787b39220c4f965c4ba48c7b23d4317e1919d8468386e499f8688209"
+    },
+    {
+      "name": "tpch_orders.compact.vortex",
+      "description": "TPC-H orders table at scale factor 0.01 with decimals, dates, and strings",
+      "sha256": "d837080eab9b6fdc7b5b2a68bb8f59979b341c3113da91d572d50153bf24f984"
+    },
+    {
+      "name": "clickbench_hits_5k.regular.vortex",
+      "description": "5000 rows (5x1000 from random offsets) of ClickBench hits dataset with wide schema of primitives and strings",
+      "sha256": "927954858b3eb36f55ae793cc29964ec45c7ac8705b2d82af61ddf7746217992"
+    },
+    {
+      "name": "clickbench_hits_5k.compact.vortex",
+      "description": "5000 rows (5x1000 from random offsets) of ClickBench hits dataset with wide schema of primitives and strings",
+      "sha256": "95e9012f13e8fa26ea8263259fb44e5a015e5a482baaddf77bad9ca14f1b5df5"
+    }
+  ]
+}
