@@ -141,6 +141,7 @@ pub fn to_decimal(mut bytes: [u8; WIDE]) -> i256 {
     i256::from_be_bytes(bytes)
 }
 
+#[derive(Clone)]
 pub enum Cells {
     Bool(BitBuffer),
     Primitive(PrimitiveArray),
@@ -219,6 +220,7 @@ impl Cells {
     }
 }
 
+#[derive(Clone)]
 pub struct Strings {
     array: VarBinViewArray,
     buffers: Vec<ByteBuffer>,
@@ -242,6 +244,7 @@ impl Strings {
     }
 }
 
+#[derive(Clone)]
 pub struct Column {
     pub cells: Cells,
     pub valid: Mask,
@@ -2587,24 +2590,40 @@ fn update_moments_grouped(
     Ok(())
 }
 
+/// What aggregates read of a batch.
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    columns: &'a [Option<Column>],
+    arrays: &'a [ArrayRef],
+    masks: &'a [Option<Mask>],
+    /// The rows to use instead of those of the filter.
+    distinct: Option<&'a Mask>,
+    rows: usize,
+}
+
 impl Aggregate {
     /// Adds a batch whose rows belong to `groups` (`None` = single group 0 for all `rows`).
     /// Returns by how many bytes the state grew, not counting the fixed part that every group has.
     fn update(
         &mut self,
-        columns: &[Option<Column>],
-        arrays: &[ArrayRef],
-        masks: &[Option<Mask>],
+        inputs: Inputs,
         groups: Option<&[u32]>,
-        rows: usize,
         ctx: &mut ExecutionCtx,
     ) -> Result<i64, Atom> {
+        let Inputs {
+            columns,
+            arrays,
+            masks,
+            distinct,
+            rows,
+        } = inputs;
         if matches!(self.state, State::SharedSamples(_)) {
             return Ok(0);
         }
-        let chosen = match self.filter {
-            Some(filter) => masks[filter].clone().ok_or_else(atoms::internal)?,
-            None => Mask::new_true(rows),
+        let chosen = match (distinct, self.filter) {
+            (Some(rows), _) => rows.clone(),
+            (None, Some(filter)) => masks[filter].clone().ok_or_else(atoms::internal)?,
+            (None, None) => Mask::new_true(rows),
         };
         let Some((input, dtype)) = &self.input else {
             if let State::Count(counts) = &mut self.state {
@@ -3998,7 +4017,14 @@ impl Groups {
                 Found::Extreme(input, value) => {
                     let mut columns: Vec<Option<Column>> = (0..input).map(|_| None).collect();
                     columns.push(Some(Column::read(value, ctx)?));
-                    let held = aggregate.update(&columns, &[], &[], None, 1, ctx)?;
+                    let inputs = Inputs {
+                        columns: &columns,
+                        arrays: &[],
+                        masks: &[],
+                        distinct: None,
+                        rows: 1,
+                    };
+                    let held = aggregate.update(inputs, None, ctx)?;
                     self.held = self.held.saturating_add_signed(held);
                 }
             }
@@ -4108,21 +4134,39 @@ impl Groups {
         let mut filters: Vec<usize> = self.aggregates.iter().filter_map(|a| a.filter).collect();
         filters.sort_unstable();
         filters.dedup();
+        // Sums of floats are only merged if there is nothing else, as they always were.
+        let integer = matches!(self.index, Index::Fixed(ref index) if index.dense_eligible)
+            && self
+                .aggregates
+                .iter()
+                .all(|aggregate| is_o1_order_insensitive(&aggregate.state));
         Needs {
             keys: self.keys,
             columns,
             filters,
             many: AtomicBool::new(false),
-            partial: self.keys > 0
-                && self
-                    .aggregates
-                    .iter()
-                    .all(|aggregate| match aggregate.state {
-                        State::Floats(_) | State::Moments(_) => {
-                            matches!(self.index, Index::Fixed(ref index) if index.dense_eligible)
-                        }
-                        ref state => is_o1_order_insensitive(state),
-                    }),
+            partial: self
+                .aggregates
+                .iter()
+                .map(|aggregate| {
+                    let in_any_order = is_o1_order_insensitive(&aggregate.state);
+                    self.keys > 0 && in_any_order && (integer || !adds_floats(&aggregate.state))
+                })
+                .collect(),
+            distinct: self
+                .aggregates
+                .iter()
+                .map(|aggregate| {
+                    let grouped = matches!(
+                        aggregate.state,
+                        State::DistinctFixed(DistinctFixed::Grouped(..))
+                            | State::DistinctBytes(DistinctBytes::Grouped { .. })
+                    );
+                    let (input, _) = aggregate.input.as_ref().filter(|_| grouped)?;
+                    Some((*input, aggregate.filter))
+                })
+                .collect(),
+            repeats: matches!(self.index, Index::Fixed(_)),
         }
     }
 
@@ -4182,14 +4226,23 @@ impl Groups {
             numbers,
             columns,
             masks,
+            distinct,
             partial,
             ..
         } = batch;
-        if let (Some(groups), Some(partial)) = (&groups, partial) {
-            for (aggregate, more) in self.aggregates.iter_mut().zip(partial) {
+        let mut partial = partial.unwrap_or_default();
+        partial.resize_with(self.aggregates.len(), || None);
+        let rest = partial.iter().any(Option::is_none);
+        let mut merged = Vec::with_capacity(partial.len());
+        for (aggregate, more) in self.aggregates.iter_mut().zip(partial) {
+            merged.push(more.is_some());
+            if let Some(more) = more {
+                let groups = groups.as_deref().ok_or_else(atoms::internal)?;
                 let held = aggregate.merge(more, groups, watch)?;
                 self.held = self.held.saturating_add_signed(held);
             }
+        }
+        if !rest {
             return self.check();
         }
         let numbers = match (groups, numbers) {
@@ -4201,9 +4254,18 @@ impl Groups {
             }
             (groups, _) => groups,
         };
-        for aggregate in &mut self.aggregates {
-            let held =
-                aggregate.update(&columns, &arrays, &masks, numbers.as_deref(), rows, ctx)?;
+        for (place, aggregate) in self.aggregates.iter_mut().enumerate() {
+            if merged[place] {
+                continue;
+            }
+            let inputs = Inputs {
+                columns: &columns,
+                arrays: &arrays,
+                masks: &masks,
+                distinct: distinct.get(place).and_then(Option::as_ref),
+                rows,
+            };
+            let held = aggregate.update(inputs, numbers.as_deref(), ctx)?;
             self.held = self.held.saturating_add_signed(held);
         }
         self.check()
@@ -4405,9 +4467,13 @@ struct Needs {
     filters: Vec<usize>,
     /// Whether a batch had so many keys that numbering its rows on their own did not help.
     many: AtomicBool,
-    /// Whether aggregates can be computed for each batch and merged. The last digits of a sum of
-    /// floats could change, so those are only merged for one integer key, as they always were.
-    partial: bool,
+    /// Which aggregates can be computed for each batch and merged. The last digits of a sum of
+    /// floats could change, so those are only merged for one integer key.
+    partial: Vec<bool>,
+    /// The input and the condition of each aggregate that counts distinct values of groups.
+    distinct: Vec<Option<(usize, Option<usize>)>>,
+    /// Whether to number the rows of batches with many keys too, if the keys often repeat.
+    repeats: bool,
 }
 
 /// A decoded batch, with everything done that does not depend on the batches before it.
@@ -4420,8 +4486,12 @@ struct Prepared {
     // Columns that several aggregates read are decoded once.
     columns: Vec<Option<Column>>,
     masks: Vec<Option<Mask>>,
-    /// The aggregates of each number, instead of `columns`.
-    partial: Option<Vec<Aggregate>>,
+    /// Whether a key can have several numbers.
+    repeated: bool,
+    /// The rows for each aggregate that counts distinct values, without most repeated ones.
+    distinct: Vec<Option<Mask>>,
+    /// Some of the aggregates for each number. The others read `columns`.
+    partial: Option<Vec<Option<Aggregate>>>,
     /// `keys`, ready to be looked up by several workers.
     hashed: Option<Arc<Hashed>>,
 }
@@ -4453,6 +4523,8 @@ impl Needs {
             numbers: None,
             columns: Vec::new(),
             masks: Vec::new(),
+            repeated: false,
+            distinct: Vec::new(),
             partial: None,
             hashed: None,
         };
@@ -4478,7 +4550,25 @@ impl Needs {
             let numbered = if self.many.load(AtomicOrdering::Relaxed) {
                 None
             } else {
-                number(&prepared.keys, rows, ctx)?
+                let numbered = number(&prepared.keys, rows, ctx)?;
+                // A few rows say little about the next batches.
+                if numbered.is_none() && rows >= MANY_KEYS_ROWS {
+                    self.many.store(true, AtomicOrdering::Relaxed);
+                }
+                numbered
+            };
+            let numbered = match numbered {
+                None if self.repeats => {
+                    let keys = self::columns(&prepared.keys, ctx)?;
+                    let repeats = repeats(&keys, false, rows)?;
+                    prepared.repeated = repeats.is_some();
+                    repeats.map(
+                        |Repeats {
+                             numbers, firsts, ..
+                         }| Numbered { numbers, firsts },
+                    )
+                }
+                numbered => numbered,
             };
             if let Some(Numbered { numbers, firsts }) = numbered {
                 let firsts = row_indices_u32(firsts);
@@ -4490,15 +4580,41 @@ impl Needs {
                 }
                 prepared.numbers = Some(numbers);
             } else {
-                // A few rows say little about the next batches.
-                if rows >= MANY_KEYS_ROWS {
-                    self.many.store(true, AtomicOrdering::Relaxed);
-                }
                 for key in &mut prepared.keys {
                     if key.is::<Dict>() {
                         *key = decoded(key, ctx)?;
                     }
                 }
+            }
+        }
+        if self.distinct.iter().any(Option::is_some) {
+            let keys = match &prepared.numbers {
+                Some(numbers) => vec![Column {
+                    cells: Cells::Primitive(PrimitiveArray::new(
+                        Buffer::copy_from(numbers),
+                        Validity::NonNullable,
+                    )),
+                    valid: Mask::new_true(rows),
+                }],
+                None => self::columns(&prepared.keys, ctx)?,
+            };
+            for distinct in &self.distinct {
+                let Some((input, filter)) = *distinct else {
+                    prepared.distinct.push(None);
+                    continue;
+                };
+                let column = columns[input].as_ref().ok_or_else(atoms::internal)?;
+                let valid = match filter {
+                    Some(filter) => {
+                        &column.valid & masks[filter].as_ref().ok_or_else(atoms::internal)?
+                    }
+                    None => column.valid.clone(),
+                };
+                let mut both = keys.clone();
+                both.push(column.clone());
+                prepared
+                    .distinct
+                    .push(Some(without_repeats(&both, false, &valid)?));
             }
         }
         prepared.columns = columns;
@@ -4521,30 +4637,40 @@ impl Prepared {
         Ok(())
     }
 
-    /// Computes `aggregates` for each number of the batch.
+    /// Computes those of the `aggregates` that can be merged for each number of the batch.
     fn aggregate(
         &mut self,
-        mut aggregates: Vec<Aggregate>,
+        aggregates: Vec<Aggregate>,
+        mergeable: &[bool],
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
         let count = self.keys.first().map_or(0, ArrayRef::len);
         let numbers = self.numbers.as_deref();
-        for aggregate in &mut aggregates {
+        let mut partial = Vec::with_capacity(aggregates.len());
+        for (mut aggregate, &mergeable) in aggregates.into_iter().zip(mergeable) {
+            // Batches with few keys always had their floats merged. The others keep their order.
+            if !mergeable || (self.repeated && adds_floats(&aggregate.state)) {
+                partial.push(None);
+                continue;
+            }
             aggregate.state.resize(count);
-            aggregate.update(
-                &self.columns,
-                &self.arrays,
-                &self.masks,
-                numbers,
-                self.rows,
-                ctx,
-            )?;
+            let inputs = Inputs {
+                columns: &self.columns,
+                arrays: &self.arrays,
+                masks: &self.masks,
+                distinct: None,
+                rows: self.rows,
+            };
+            aggregate.update(inputs, numbers, ctx)?;
+            partial.push(Some(aggregate));
         }
-        self.partial = Some(aggregates);
-        // The columns are not needed any more, and batches wait for the ones before them.
-        self.columns = Vec::new();
-        self.arrays = Vec::new();
-        self.numbers = None;
+        if partial.iter().all(Option::is_some) {
+            // The columns are not needed any more, and batches wait for the ones before them.
+            self.columns = Vec::new();
+            self.arrays = Vec::new();
+            self.numbers = None;
+        }
+        self.partial = Some(partial);
         Ok(())
     }
 }
@@ -4708,6 +4834,10 @@ enum ParallelMode {
     Ordered,
 }
 
+fn adds_floats(state: &State) -> bool {
+    matches!(state, State::Floats(_) | State::Moments(_))
+}
+
 fn is_o1_order_insensitive(state: &State) -> bool {
     matches!(
         state,
@@ -4762,17 +4892,21 @@ fn used_values(
     Ok(Mask::from_iter(used))
 }
 
-/// The `valid` rows of a column without most of those whose value another one has.
-fn without_repeats(column: &Column, valid: &Mask) -> Result<Mask, Atom> {
-    let rows = valid.len();
-    let text = matches!(column.cells, Cells::Bytes(_));
-    let column = std::slice::from_ref(column);
+/// Numbers the rows by their values in some columns, if these often repeat.
+fn repeats(columns: &[Column], text: bool, rows: usize) -> Result<Option<Repeats>, Atom> {
     // Looking for them takes as long as adding the values, so some rows show whether it helps.
     let sample = rows.min(REPEATS_SAMPLE);
-    if Repeats::new(column, text, 0, sample)?.firsts.len() > sample / 2 {
-        return Ok(valid.clone());
+    if Repeats::new(columns, text, 0, sample)?.firsts.len() > sample / 2 {
+        return Ok(None);
     }
-    let repeats = Repeats::new(column, text, 0, rows)?;
+    Repeats::new(columns, text, 0, rows).map(Some)
+}
+
+/// The `valid` rows without most of those with the same values in some columns as another one.
+fn without_repeats(columns: &[Column], text: bool, valid: &Mask) -> Result<Mask, Atom> {
+    let Some(repeats) = repeats(columns, text, valid.len())? else {
+        return Ok(valid.clone());
+    };
     // The first row of a value may not be a valid one, while a later one is.
     let mut seen = vec![false; repeats.firsts.len()];
     let all = valid.all_true();
@@ -4999,27 +5133,30 @@ fn scan_group(
                                     };
                                     let array = &arrays[spec.input];
                                     let values;
-                                    let (column, valid) =
-                                        if let Some(dict) = dictionary(array, spec) {
-                                            let used = used_values(&dict, chosen, &mut ctx)?;
-                                            values = Column::read(dict.values().clone(), &mut ctx)?;
-                                            let valid = &values.valid & &used;
-                                            (&values, valid)
-                                        } else {
-                                            let column = columns[spec.input]
-                                                .as_ref()
-                                                .ok_or_else(atoms::internal)?;
-                                            let valid = match chosen {
-                                                Some(mask) => &column.valid & mask,
-                                                None => column.valid.clone(),
-                                            };
-                                            match &spec.target {
-                                                SharedDistinct::Bytes(_) => {
-                                                    (column, without_repeats(column, &valid)?)
-                                                }
-                                                SharedDistinct::Fixed(_) => (column, valid),
-                                            }
+                                    let (column, valid) = if let Some(dict) =
+                                        dictionary(array, spec)
+                                    {
+                                        let used = used_values(&dict, chosen, &mut ctx)?;
+                                        values = Column::read(dict.values().clone(), &mut ctx)?;
+                                        let valid = &values.valid & &used;
+                                        (&values, valid)
+                                    } else {
+                                        let column = columns[spec.input]
+                                            .as_ref()
+                                            .ok_or_else(atoms::internal)?;
+                                        let valid = match chosen {
+                                            Some(mask) => &column.valid & mask,
+                                            None => column.valid.clone(),
                                         };
+                                        match &spec.target {
+                                            SharedDistinct::Bytes(_) => {
+                                                let text = matches!(column.cells, Cells::Bytes(_));
+                                                let one = std::slice::from_ref(column);
+                                                (column, without_repeats(one, text, &valid)?)
+                                            }
+                                            SharedDistinct::Fixed(_) => (column, valid),
+                                        }
+                                    };
                                     let (valid, rows) = (&valid, valid.len());
                                     match &spec.target {
                                         SharedDistinct::Fixed(shards) => {
@@ -5068,7 +5205,14 @@ fn scan_group(
                                         share: tmpl.share,
                                         state,
                                     };
-                                    agg.update(&columns, &arrays, &masks, None, rows, &mut ctx)?;
+                                    let inputs = Inputs {
+                                        columns: &columns,
+                                        arrays: &arrays,
+                                        masks: &masks,
+                                        distinct: None,
+                                        rows,
+                                    };
+                                    agg.update(inputs, None, &mut ctx)?;
                                     o1_aggs.push(agg);
                                 }
                                 Ok((true, Some(o1_aggs)))
@@ -5143,11 +5287,11 @@ fn scan_group(
                                 watch.check()?;
                                 let mut ctx = session.create_execution_ctx();
                                 let mut batch = needs.prepare(batch, &mut ctx)?;
-                                if needs.partial && batch.numbers.is_some() {
+                                if batch.numbers.is_some() {
                                     // Without keys, there is nothing to look up.
                                     let groups = Groups::new(&dtype, 0, (*specs).clone(), limits)
                                         .map_err(Refusal::code)?;
-                                    batch.aggregate(groups.aggregates, &mut ctx)?;
+                                    batch.aggregate(groups.aggregates, &needs.partial, &mut ctx)?;
                                 }
                                 if let Some(text) = text {
                                     batch.hash(text, &mut ctx)?;

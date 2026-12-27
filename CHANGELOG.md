@@ -10,6 +10,7 @@ Until 1.0, minor versions may change the API. Such changes are listed here.
 - **Improved**: `group_by/4` with `:order_by` and `:limit` no longer puts all groups in order to return the first ones.
 - **Improved**: `aggregate/3` and `group_by/4` read a column of integers once for sums and means of it plus or minus constants, such as `sum(x + 1)` and `sum(x + 2)`. Ninety such sums of a million rows take 5 ms instead of 165.
 - **Improved**: `top/4` of a large file finds the rows by their keys before it reads their other columns, which is about twice as fast for wide tables.
+- **Improved**: `group_by/4` adds up rows with the same number as key on all workers when equal keys lie close together, and `:count_distinct` for each group skips values that repeat within a batch. Both are about twice as fast for such data.
 
 ## 0.1.8 (2026-12-26)
 

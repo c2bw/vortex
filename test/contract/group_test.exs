@@ -361,6 +361,48 @@ defmodule Vortex.GroupTest do
       end
     end
 
+    test "are added up and counted once for each group", %{source: source, rows: rows} do
+      # The numbers of `user` repeat, those of `at` do not, and `few` has a handful of values.
+      half = [where: Vortex.expr(at >= 25_003)]
+
+      distinct = fn rows, key ->
+        rows |> Enum.map(& &1[key]) |> Enum.uniq() |> Enum.count(& &1)
+      end
+
+      for key <- [:user, :few] do
+        groups = Enum.group_by(rows, & &1[key])
+
+        columns =
+          source
+          |> Vortex.group_by!(key,
+            sum: {:sum, :at},
+            max: {:max, :at},
+            users: {:count_distinct, :user},
+            texts: {:count_distinct, :text},
+            rows: {:count_distinct, :at},
+            late: {:count_distinct, :user, half}
+          )
+          |> Array.to_columns!()
+
+        assert columns[to_string(key)] == rows |> Enum.map(& &1[key]) |> Enum.uniq()
+
+        for {value, index} <- Enum.with_index(columns[to_string(key)]) do
+          group = groups[value]
+          late = Enum.filter(group, &(&1.at >= 25_003))
+
+          assert Map.new(columns, fn {name, values} -> {name, Enum.at(values, index)} end) == %{
+                   to_string(key) => value,
+                   "sum" => group |> Enum.map(& &1.at) |> Enum.sum(),
+                   "max" => List.last(group).at,
+                   "users" => distinct.(group, :user),
+                   "texts" => distinct.(group, :text),
+                   "rows" => length(group),
+                   "late" => distinct.(late, :user)
+                 }
+        end
+      end
+    end
+
     test "are counted once, also when a condition leaves out their first row", context do
       %{source: source, rows: rows} = context
       count = fn rows, key -> rows |> Enum.map(& &1[key]) |> Enum.uniq() |> Enum.count(& &1) end
