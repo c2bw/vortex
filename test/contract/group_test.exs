@@ -321,6 +321,74 @@ defmodule Vortex.GroupTest do
     end
   end
 
+  describe "sums of a column plus constants" do
+    import Vortex.Expr, only: [add: 2, subtract: 2, cast: 2, col: 1, gt: 2]
+
+    test "are those of their rows", %{tmp_dir: dir} do
+      rows =
+        for row <- 1..5_000,
+            do: %{x: if(rem(row, 7) > 0, do: rem(row, 300) - 150), k: rem(row, 3)}
+
+      schema = [x: {:nullable, :i16}, k: :i64]
+      file = open(Array.from_rows!(rows, schema: schema), dir)
+      wide = cast(col("x"), {:nullable, :i64})
+
+      # A mean, a median, a condition and a column that others read too.
+      aggregates =
+        [plain: {:sum, "x"}, mean: {:mean, add(wide, 4)}, low: {:min, add(wide, 2)}] ++
+          [half: {:median, wide}, half_more: {:median, add(wide, 2)}] ++
+          [some: {:sum, add(wide, 9), where: gt(col("x"), 0)}] ++
+          [less: {:sum, subtract(wide, 1_000)}, short: {:sum, add(col("x"), 32_000)}] ++
+          for(n <- 0..20, do: {"more#{n}", {:sum, add(wide, n)}})
+
+      expected = fn rows ->
+        values = for %{x: x} when x != nil <- rows, do: x
+        {total, count} = {Enum.sum(values), length(values)}
+        positive = Enum.filter(values, &(&1 > 0))
+        sorted = Enum.sort(values)
+        half = (Enum.at(sorted, div(count - 1, 2)) + Enum.at(sorted, div(count, 2))) / 2
+
+        Map.merge(
+          %{
+            plain: total,
+            mean: (total + 4 * count) / count,
+            low: hd(sorted) + 2,
+            half: half,
+            half_more: half + 2,
+            some: Enum.sum(positive) + 9 * length(positive),
+            less: total - 1_000 * count,
+            short: total + 32_000 * count
+          },
+          Map.new(0..20, &{"more#{&1}", total + &1 * count})
+        )
+      end
+
+      assert Vortex.aggregate!(file, aggregates) == expected.(rows)
+
+      groups = file |> Vortex.group_by!(:k, aggregates) |> rows()
+      assert Enum.map(groups, & &1["k"]) == [1, 2, 0]
+
+      for group <- groups do
+        wanted = rows |> Enum.filter(&(&1.k == group["k"])) |> expected.()
+        assert Map.delete(group, "k") == Map.new(wanted, fn {name, v} -> {to_string(name), v} end)
+      end
+    end
+
+    test "still fail where a row overflows, even if the total would not", %{tmp_dir: dir} do
+      file = open([x: [127, -100, nil]], dir, schema: [x: {:nullable, :i8}])
+      assert Vortex.aggregate!(file, a: {:sum, add(col("x"), 0)}) == %{a: 27}
+      assert Vortex.aggregate!(file, a: {:sum, subtract(col("x"), 28)}) == %{a: -29}
+
+      for sum <- [add(col("x"), 1), subtract(col("x"), 29)] do
+        assert {:error, %Error{code: :overflow}} = Vortex.aggregate(file, a: {:sum, sum})
+        assert {:error, %Error{code: :overflow}} = Vortex.group_by(file, :x, a: {:sum, sum})
+      end
+
+      wide = cast(col("x"), {:nullable, :i64})
+      assert Vortex.aggregate!(file, a: {:sum, add(wide, 1)}) == %{a: 29}
+    end
+  end
+
   describe "sort" do
     test "orders by several keys, nulls last, and keeps equal rows in order" do
       table = Array.from_columns!(a: [2, nil, 1, 2, 1], b: ["x", "y", nil, "a", "z"], i: 1..5)

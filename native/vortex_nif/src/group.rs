@@ -36,6 +36,7 @@ use vortex::array::{
 use vortex::buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, DecimalDType, FieldNames, MAX_PRECISION, Nullability, PType};
+use vortex::expr::BoundExpression;
 use vortex::file::VortexFile;
 use vortex::mask::{AllOr, Mask};
 use vortex::scalar::{DecimalValue, Scalar};
@@ -48,7 +49,7 @@ use crate::lookup::{BytesIndex, Hashed, Lookups, encode};
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, EncodedArray, atoms, convert, nesting, request, stats};
+use crate::{Array, EncodedArray, atoms, convert, nesting, request, stats, sums};
 
 pub const SIGN: u64 = 1 << 63;
 pub const WIDE: usize = 32;
@@ -4591,6 +4592,112 @@ impl Partial {
     }
 }
 
+/// How to get the aggregates that were asked for from fewer that were read.
+struct Derived(Vec<(usize, Option<i128>)>);
+
+impl Derived {
+    /// Returns a plan and aggregates that read each `x` once for sums of `x + 1`, `x + 2` and so
+    /// on, or `None` if there are no such sums.
+    fn new(
+        plan: &Plan,
+        file: &VortexFile,
+        keys: usize,
+        aggregates: &[Spec],
+    ) -> Option<(ResourceArc<Plan>, Vec<Spec>, Self)> {
+        let adds = |spec: &Spec| spec.0 == atoms::sum() || spec.0 == atoms::mean();
+        // A field that anything else reads has to be computed anyway.
+        let mut only_added = vec![true; plan.fields().len()];
+        for spec in aggregates {
+            for field in [spec.1.filter(|_| !adds(spec)), spec.2]
+                .into_iter()
+                .flatten()
+            {
+                *only_added.get_mut(field)? = false;
+            }
+        }
+        let parts = plan.fields().iter().enumerate().map(|(index, field)| {
+            let split = index >= keys && only_added[index];
+            split.then(|| sums::split(field, file)).flatten()
+        });
+        let parts: Vec<_> = parts.collect();
+        if parts.iter().all(Option::is_none) {
+            return None;
+        }
+        // The other fields keep their order, with the keys first. Then comes each `x` that is not
+        // one of them.
+        let mut fields: Vec<BoundExpression> = Vec::new();
+        let mut places = HashMap::new();
+        let mut read = vec![(0, 0); parts.len()];
+        for (index, field) in plan.fields().iter().enumerate() {
+            if parts[index].is_none() {
+                read[index].0 = fields.len();
+                places.entry(field.clone()).or_insert(fields.len());
+                fields.push(field.clone());
+            }
+        }
+        for (index, part) in parts.into_iter().enumerate() {
+            if let Some((field, added)) = part {
+                let place = *places.entry(field).or_insert_with_key(|field| {
+                    fields.push(field.clone());
+                    fields.len() - 1
+                });
+                read[index] = (place, added);
+            }
+        }
+
+        let mut specs: Vec<Spec> = Vec::new();
+        let mut known = HashMap::new();
+        let mut derived = Vec::with_capacity(aggregates.len());
+        for spec @ &(operation, input, filter, share) in aggregates {
+            let input = input.map(|input| read[input]);
+            let filter = filter.map(|filter| read[filter].0);
+            let integers = input.filter(|&(place, _)| adds(spec) && fields[place].dtype().is_int());
+            derived.push(if let Some((place, added)) = integers {
+                let from = *known.entry((place, filter)).or_insert_with(|| {
+                    specs.push((atoms::sum(), Some(place), filter, None));
+                    specs.len() - 1
+                });
+                (from, Some(added))
+            } else {
+                specs.push((operation, input.map(|(place, _)| place), filter, share));
+                (specs.len() - 1, None)
+            });
+        }
+        Some((plan.with_fields(fields), specs, Self(derived)))
+    }
+
+    /// Moves what was `read` to the aggregates that were `asked` for.
+    fn finish(self, mut read: Groups, asked: Groups) -> Result<Groups, Atom> {
+        let width =
+            |groups: &Groups| -> usize { groups.aggregates.iter().map(|a| a.state.width()).sum() };
+        let more = width(&asked).saturating_sub(width(&read));
+        if read.keys > 0 {
+            read.held = read.held.saturating_add((more * read.len) as u64);
+        }
+        read.check()?;
+        let mut aggregates = asked.aggregates;
+        for (aggregate, (from, added)) in aggregates.iter_mut().zip(self.0) {
+            let state = &mut read.aggregates[from].state;
+            aggregate.state = match (added, state, &aggregate.state) {
+                // The index of the aggregate that holds the numbers is that of this list.
+                (_, _, &State::SharedSamples(owner)) => State::SharedSamples(owner),
+                (Some(added), State::Integers(sums), _) => {
+                    let sums = sums.iter().map(|&sum| {
+                        let mut sum = sum;
+                        sum.add_many(added * i128::from(sum.count), 0);
+                        sum
+                    });
+                    State::Integers(sums.collect())
+                }
+                (None, state, _) => std::mem::replace(state, State::Count(Vec::new())),
+                _ => return Err(atoms::internal()),
+            };
+        }
+        read.aggregates = aggregates;
+        Ok(read)
+    }
+}
+
 enum ParallelMode {
     None,
     Reduce,
@@ -4656,6 +4763,16 @@ fn scan_group(
         if groups.read_footer(&plan, &lease, &mut lease.session().create_execution_ctx())? {
             return Ok(Partial::new(groups));
         }
+        // From here on, only what is read is another plan. `derived` gives what was asked for.
+        let (plan, aggregates, derived) = match Derived::new(&plan, &lease, keys, &aggregates) {
+            Some((plan, aggregates, derived)) => {
+                let read = Groups::new(plan.dtype(), keys, aggregates.clone(), limits)
+                    .map_err(Refusal::code)?;
+                let asked = std::mem::replace(&mut groups, read);
+                (plan, aggregates, Some((derived, asked)))
+            }
+            None => (plan, aggregates, None),
+        };
         match mode {
             ParallelMode::Reduce if workers > 1 => {
                 let dtype = plan.dtype().clone();
@@ -4924,8 +5041,7 @@ fn scan_group(
             ParallelMode::Ordered if workers > 1 => {
                 let needs = Arc::new(groups.needs());
                 let text = match &groups.index {
-                    // Several keys are written twice for this, which is slower with one worker.
-                    Index::Bytes(index) if index.text || workers > 1 => Some(index.text),
+                    Index::Bytes(index) => Some(index.text),
                     _ => None,
                 };
                 let (specs, dtype) = (Arc::new(aggregates), plan.dtype().clone());
@@ -5007,6 +5123,9 @@ fn scan_group(
                     groups.update(batch.map_err(read_error)?, &mut ctx)?;
                 }
             }
+        }
+        if let Some((derived, asked)) = derived {
+            groups = derived.finish(groups, asked)?;
         }
         Ok(Partial::new(groups))
     })

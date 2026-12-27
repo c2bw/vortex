@@ -142,6 +142,33 @@ impl Plan {
         self.file.lease()
     }
 
+    /// The expressions of the fields that a plan with several selects.
+    pub fn fields(&self) -> &[BoundExpression] {
+        match &self.projection {
+            BoundExpression::Scalar { children, .. } if children.len() == self.columns.len() => {
+                children
+            }
+            _ => &[],
+        }
+    }
+
+    /// A plan for the same rows with other fields, named by their position.
+    pub fn with_fields(&self, fields: Vec<BoundExpression>) -> ResourceArc<Self> {
+        let columns = vec![None; fields.len()];
+        let fields = fields.into_iter().enumerate();
+        let fields = fields.map(|(index, field)| (index.to_string(), field));
+        ResourceArc::new(Self {
+            file: self.file.clone(),
+            filter: self.filter.clone(),
+            projection: bound_pack(fields, Nullability::NonNullable),
+            range: self.range.clone(),
+            limit: self.limit,
+            column: None,
+            columns,
+            _tracked: stats::Tracked::new(stats::Kind::Plan),
+        })
+    }
+
     /// The field whose values this plan selects in full, if it is that simple.
     pub fn whole_column(&self) -> Option<&str> {
         self.is_whole().then_some(self.column.as_deref()).flatten()
