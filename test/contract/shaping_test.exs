@@ -153,22 +153,23 @@ defmodule Vortex.ShapingTest do
       files = Path.join(dir, "files")
       File.mkdir_p!(files)
       path = Path.join(files, "wide.vortex")
-      columns = for i <- 1..3_000, do: {"c#{i}", [i, nil]}
+      # More than 1,024 failed once. A debug build takes seconds to write so many.
+      columns = for i <- 1..1_200, do: {"c#{i}", [i, nil]}
       assert :ok = Vortex.write(path, columns)
       assert path |> Vortex.read!() |> Array.to_columns!() == Map.new(columns)
 
       Vortex.with_file!(path, fn file ->
         renamed = file |> Vortex.rename(c1: :first) |> Vortex.collect!()
-        assert [%{"first" => 1, "c3000" => 3_000}, %{"first" => nil}] = Array.to_rows!(renamed)
+        assert [%{"first" => 1, "c1200" => 1_200}, %{"first" => nil}] = Array.to_rows!(renamed)
       end)
 
       # Files that lack columns or hold no nulls need a value or a cast for each of them.
-      other = for i <- 2_000..4_000, do: {"c#{i}", [i]}
+      other = for i <- 800..1_600, do: {"c#{i}", [i]}
       Vortex.write!(Path.join(files, "x.vortex"), other)
       both = Dataset.open!(files, missing: nil)
-      assert length(Vortex.columns(both)) == 4_000
+      assert length(Vortex.columns(both)) == 1_600
 
-      assert [%{"c1" => 1, "c4000" => nil}, _, %{"c1" => nil, "c2000" => 2_000, "c4000" => 4_000}] =
+      assert [%{"c1" => 1, "c1600" => nil}, _, %{"c1" => nil, "c800" => 800, "c1600" => 1_600}] =
                both |> Vortex.read!() |> Array.to_rows!()
 
       parts = Path.join(dir, "parts")
