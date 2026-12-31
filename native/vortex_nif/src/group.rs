@@ -52,7 +52,7 @@ use crate::lookup::{BytesIndex, Hashed, Lookups, Repeats, changes, encode};
 use crate::order::{row_indices, row_indices_u32};
 use crate::request::{Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::{Array, EncodedArray, atoms, convert, nesting, request, stats, sums};
+use crate::{Array, EncodedArray, atoms, convert, nesting, parallel, request, stats, sums};
 
 pub const SIGN: u64 = 1 << 63;
 pub const WIDE: usize = 32;
@@ -340,17 +340,6 @@ pub struct ByteArena {
 }
 
 impl ByteArena {
-    /// The bytes of a view that names a slab as its buffer.
-    #[inline]
-    pub fn view<'a>(&'a self, view: &'a BinaryView) -> &'a [u8] {
-        if view.is_inlined() {
-            view.as_inlined().value()
-        } else {
-            let view = view.as_view();
-            &self.slabs[view.buffer_index as usize][view.as_range()]
-        }
-    }
-
     pub fn into_slabs(self) -> Vec<Vec<u8>> {
         self.slabs
     }
@@ -394,8 +383,22 @@ pub fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
 /// Direct-indexed lookup for small-range integer/bool keys, with seamless fallback to `HashMap`.
 enum FixedLookup {
     Empty,
-    Dense { base: u64, slots: Vec<u32> },
+    Dense {
+        base: u64,
+        slots: Vec<u32>,
+    },
     Hash(HashMap<u64, u32>),
+    /// The same for merging many keys, which several threads do. They are divided by their hash.
+    Sharded(Vec<HashTable<(u64, u32)>>),
+}
+
+const FIXED_SHARDS: usize = 16;
+/// A key that has no group yet.
+const NEW: u32 = u32::MAX;
+
+fn fixed_shard(hash: u64) -> usize {
+    // The table uses the lowest and the highest bits.
+    (hash >> 32) as usize % FIXED_SHARDS
 }
 
 struct FixedIndex {
@@ -508,7 +511,136 @@ impl FixedIndex {
                 groups.insert(cell, group);
                 group
             }
+            FixedLookup::Sharded(shards) => {
+                let seed = distinct_seed();
+                let hash = mix_u64(cell, seed);
+                match shards[fixed_shard(hash)].entry(
+                    hash,
+                    |&(key, _)| key == cell,
+                    |&(key, _)| mix_u64(key, seed),
+                ) {
+                    Entry::Occupied(known) => known.get().1,
+                    Entry::Vacant(place) => {
+                        let group = self.order.len() as u32;
+                        self.order.push(Some(cell));
+                        *held += GROUP_FIXED as u64;
+                        place.insert((cell, group));
+                        group
+                    }
+                }
+            }
         }
+    }
+
+    /// Adds the keys of a later part, which are all different. Returns the group of each.
+    fn merge_groups(
+        &mut self,
+        keys: &[Option<u64>],
+        watch: &Watch,
+        held: &mut u64,
+    ) -> Result<Vec<u32>, Atom> {
+        let mut numbers = Vec::with_capacity(keys.len());
+        let mut left = keys;
+        // Without hashes, or for a few keys, one thread is fastest.
+        while let [key, rest @ ..] = left
+            && (left.len() < parallel::WORK
+                || !matches!(self.lookup, FixedLookup::Hash(_) | FixedLookup::Sharded(_)))
+        {
+            if numbers.len() % 4096 == 0 {
+                watch.check()?;
+            }
+            numbers.push(match key {
+                Some(cell) => self.get_or_insert(*cell, held),
+                None => self.get_or_insert_null(),
+            });
+            left = rest;
+        }
+        if left.is_empty() {
+            return Ok(numbers);
+        }
+        let seed = distinct_seed();
+        let threads = parallel::threads(left.len());
+        if !matches!(self.lookup, FixedLookup::Sharded(_)) {
+            self.lookup =
+                FixedLookup::Sharded((0..FIXED_SHARDS).map(|_| HashTable::new()).collect());
+            let places = parallel::each(
+                threads,
+                self.order.chunks(DISTINCT_TILE).collect(),
+                |keys: &[Option<u64>]| {
+                    let places = keys.iter().map(|key| match key {
+                        Some(cell) => fixed_shard(mix_u64(*cell, seed)) as u8,
+                        None => u8::MAX,
+                    });
+                    Ok(places.collect::<Vec<u8>>())
+                },
+            )?;
+            self.add_to_shards(0, &places.concat(), watch)?;
+        }
+        let FixedLookup::Sharded(shards) = &self.lookup else {
+            return Err(atoms::internal());
+        };
+        let null = (self.null.unwrap_or(NEW), u8::MAX);
+        let known = parallel::each(
+            threads,
+            left.chunks(DISTINCT_TILE).collect(),
+            |keys: &[Option<u64>]| {
+                watch.check()?;
+                let groups = keys.iter().map(|key| {
+                    let Some(cell) = *key else { return null };
+                    let hash = mix_u64(cell, seed);
+                    let shard = fixed_shard(hash);
+                    let known = shards[shard].find(hash, |&(key, _)| key == cell);
+                    (known.map_or(NEW, |&(_, group)| group), shard as u8)
+                });
+                Ok(groups.collect::<Vec<(u32, u8)>>())
+            },
+        )?;
+        // New groups are numbered in the order of the later part.
+        let first = self.order.len();
+        let mut places = Vec::new();
+        for (&key, (group, shard)) in left.iter().zip(known.into_iter().flatten()) {
+            if group != NEW {
+                numbers.push(group);
+                continue;
+            }
+            places.push(shard);
+            match key {
+                Some(_) => {
+                    numbers.push(self.order.len() as u32);
+                    self.order.push(key);
+                    *held += GROUP_FIXED as u64;
+                }
+                None => numbers.push(self.get_or_insert_null()),
+            }
+        }
+        self.add_to_shards(first, &places, watch)?;
+        Ok(numbers)
+    }
+
+    /// Adds the groups from `first` to the shards in `places`, which have none of their keys.
+    fn add_to_shards(&mut self, first: usize, places: &[u8], watch: &Watch) -> Result<(), Atom> {
+        let FixedLookup::Sharded(shards) = &mut self.lookup else {
+            return Err(atoms::internal());
+        };
+        let (seed, keys) = (distinct_seed(), &self.order[first..]);
+        parallel::each(
+            parallel::threads(keys.len()),
+            shards.iter_mut().enumerate().collect(),
+            |(number, shard): (usize, &mut HashTable<(u64, u32)>)| {
+                watch.check()?;
+                for (group, (key, &place)) in keys.iter().zip(places).enumerate() {
+                    if usize::from(place) == number
+                        && let Some(cell) = *key
+                    {
+                        let group = (first + group) as u32;
+                        let hash = |cell| mix_u64(cell, seed);
+                        shard.insert_unique(hash(cell), (cell, group), |&(key, _)| hash(key));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     #[inline]
@@ -4213,55 +4345,46 @@ impl Groups {
         watch: &Watch,
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
-        let mut numbers = Vec::with_capacity(other.len);
-        match (&mut self.index, &other.index) {
-            (Index::Single, Index::Single) => {
-                numbers.push(0);
-            }
+        let mut held = 0u64;
+        let (numbers, len) = match (&mut self.index, &other.index) {
+            (Index::Single, Index::Single) => (vec![0], 1),
             (Index::Fixed(into), Index::Fixed(from)) => {
-                let known = self.len;
-                let mut held = 0u64;
-                for &key in &from.order {
-                    let g = match key {
-                        Some(cell) => into.get_or_insert(cell, &mut held),
-                        None => into.get_or_insert_null(),
-                    };
-                    numbers.push(g);
-                }
-                let new_len = into.order.len();
-                if new_len > known {
-                    let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
-                    self.held += held + (states * (new_len - known)) as u64;
-                    self.len = new_len;
-                    self.check()?;
-                    self.resize();
-                }
+                let numbers = into.merge_groups(&from.order, watch, &mut held)?;
+                (numbers, into.order.len())
             }
-            (Index::Bytes(into), Index::Bytes(from)) if into.text => {
-                let known = self.len;
-                let mut held = 0u64;
-                for key in from.keys() {
-                    numbers.push(into.group(key, &mut held)?);
-                }
-                let new_len = into.len();
-                if new_len > known {
-                    let states: usize = self.aggregates.iter().map(|a| a.state.width()).sum();
-                    self.held += held + (states * (new_len - known)) as u64;
-                    self.len = new_len;
-                    self.check()?;
-                    self.resize();
-                }
+            (Index::Bytes(into), Index::Bytes(from)) => {
+                let numbers = into.merge_groups(from, watch, &mut held)?;
+                (numbers, into.len())
             }
-            _ => {
-                // Several keys: each batch of keys goes away once it is added.
-                for keys in std::mem::take(&mut other.key_rows) {
-                    watch.check()?;
-                    if let Some(mapped) = self.assign(&keys, keys[0].len(), None, ctx)? {
-                        numbers.extend(mapped);
-                    }
-                }
-            }
+            _ => return Err(atoms::internal()),
+        };
+        let known = self.len;
+        self.grow(len, held)?;
+        // Several keys have the rows of their new groups copied.
+        let mut start = 0;
+        let mut batches = Vec::with_capacity(other.key_rows.len());
+        for keys in std::mem::take(&mut other.key_rows) {
+            let end = start + keys[0].len();
+            batches.push((keys, &numbers[start..end]));
+            start = end;
         }
+        let session = ctx.session().clone();
+        let copied = parallel::each(
+            parallel::threads(start),
+            batches,
+            |(keys, groups): (Vec<ArrayRef>, &[u32])| {
+                watch.check()?;
+                let new = groups.iter().enumerate();
+                let new = new.filter(|(_, group)| **group as usize >= known);
+                let new: Vec<u64> = new.map(|(row, _)| row as u64).collect();
+                if new.len() == groups.len() || new.is_empty() {
+                    return Ok((!new.is_empty()).then_some(keys));
+                }
+                let mut ctx = session.create_execution_ctx();
+                copy_rows(&keys, groups.len(), new, &mut ctx).map(Some)
+            },
+        )?;
+        self.key_rows.extend(copied.into_iter().flatten());
         for (aggregate, more) in self.aggregates.iter_mut().zip(other.aggregates) {
             watch.check()?;
             let held = aggregate.merge(more, &numbers, watch)?;

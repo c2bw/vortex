@@ -19,10 +19,11 @@ use vortex::array::{ArrayRef, IntoArray, match_each_integer_ptype};
 use vortex::buffer::{BitBuffer, Buffer, ByteBuffer};
 use vortex::dtype::DType;
 
-use crate::atoms;
 use crate::group::{
     ArenaRef, ByteArena, Cells, Column, GROUP_BYTES, distinct_bytes_hasher, hash_bytes,
 };
+use crate::request::Watch;
+use crate::{atoms, parallel};
 
 pub const SHARDS: usize = 16;
 
@@ -336,6 +337,40 @@ impl Shard {
     }
 }
 
+/// What a shard found for the keys of the same shard of another index.
+struct Merged {
+    /// The number here of each key there, and whether it is new.
+    locals: Vec<(u32, bool)>,
+    held: u64,
+}
+
+impl Shard {
+    /// Adds the keys of a later part in their order there.
+    fn merge(&mut self, other: &Self, watch: &Watch) -> Result<Merged, Atom> {
+        let mut keys = vec![None; other.table.len()];
+        for known in &other.table {
+            keys[known.local as usize] = Some((known.hash, known.at));
+        }
+        let mut merged = Merged {
+            locals: Vec::with_capacity(keys.len()),
+            held: 0,
+        };
+        for (number, key) in keys.into_iter().enumerate() {
+            if number % 4096 == 0 {
+                watch.check()?;
+            }
+            let (hash, at) = key.ok_or_else(atoms::internal)?;
+            let key = other.arena.get(at);
+            let found = self.number(hash, key)?;
+            if found.1 {
+                merged.held += held(key);
+            }
+            merged.locals.push(found);
+        }
+        Ok(merged)
+    }
+}
+
 /// Where the key of a group is. The null group has the shard `SHARDS`.
 struct KeyAt {
     shard: u32,
@@ -375,14 +410,6 @@ impl BytesIndex {
 
     pub fn len(&self) -> usize {
         self.order.len()
-    }
-
-    /// The keys of `text` in the order of the groups, `None` for null.
-    pub fn keys(&self) -> impl Iterator<Item = Option<&[u8]>> {
-        self.order.iter().map(|at| {
-            let shard = self.shards.get(at.shard as usize)?;
-            Some(shard.arena.view(&shard.keys[at.local as usize]))
-        })
     }
 
     /// The keys of `text` as a column, which takes over their bytes.
@@ -435,6 +462,36 @@ impl BytesIndex {
             self.add(shard);
         }
         Ok(self.groups[shard][local as usize])
+    }
+
+    /// Adds the groups of a later part. Returns the group here of each one there.
+    pub fn merge_groups(
+        &mut self,
+        other: &Self,
+        watch: &Watch,
+        bytes: &mut u64,
+    ) -> Result<Vec<u32>, Atom> {
+        // Both have the same hashes, so each shard only gets keys from the same one.
+        let shards = self.shards.iter_mut().zip(&other.shards).collect();
+        let found = parallel::each(
+            parallel::threads(other.len()),
+            shards,
+            |(shard, other): (&mut Shard, &Shard)| shard.merge(other, watch),
+        )?;
+        *bytes += found.iter().map(|found| found.held).sum::<u64>();
+        // New keys got their numbers in the order of the groups there, as `add` gives them.
+        let groups = other.order.iter().map(|at| {
+            let shard = at.shard as usize;
+            let Some(found) = found.get(shard) else {
+                return self.null_group();
+            };
+            let (local, new) = found.locals[at.local as usize];
+            if new {
+                self.add(shard);
+            }
+            self.groups[shard][local as usize]
+        });
+        Ok(groups.collect())
     }
 
     fn null_group(&mut self) -> u32 {

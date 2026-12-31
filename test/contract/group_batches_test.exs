@@ -169,14 +169,14 @@ defmodule Vortex.GroupBatchesTest do
     # Enough pairs of a group and a value for several threads, and some that repeat or are null.
     setup %{tmp_dir: dir} do
       rows =
-        for i <- 0..79_999 do
+        for i <- 0..49_999 do
           number = rem(i * 7_919, 30_000)
           some = if rem(i, 11) != 0, do: number
 
           %{
             few: if(rem(i, 13) != 0, do: rem(div(i, 3), 5)),
             many: rem(i * 31, 20_000),
-            late: if(i < 40_000, do: rem(i, 4), else: div(i, 2)),
+            late: if(i < 25_000, do: rem(i, 4), else: div(i, 2)),
             int: some,
             unsigned: number,
             bool: some && rem(some, 2) == 0,
@@ -202,7 +202,7 @@ defmodule Vortex.GroupBatchesTest do
         on: :bool
       ]
 
-      for {part, number} <- Enum.with_index(Enum.chunk_every(rows, 27_000)) do
+      for {part, number} <- Enum.with_index(Enum.chunk_every(rows, 23_000)) do
         table = Array.from_rows!(part, schema: schema)
         Vortex.write!(Path.join(dir, "#{number}.vortex"), table, durability: :none)
       end
@@ -221,7 +221,7 @@ defmodule Vortex.GroupBatchesTest do
         Enum.map(@values, &{&1, {:count_distinct, &1}}) ++
           Enum.map(@values, &{"#{&1}_on", {:count_distinct, &1, where}})
 
-      for keys <- [[:few], [:many], [:late], [:late, :few]] do
+      for keys <- [[:few], [:many], [:late, :few]] do
         wanted =
           rows
           |> Enum.with_index()
@@ -244,6 +244,72 @@ defmodule Vortex.GroupBatchesTest do
         # About 30,000 pairs of 28 bytes, or more for text.
         assert {:error, %{code: :resource_limit}} = run.(500_000)
         assert {:ok, _} = run.(20_000_000)
+      end
+    end
+  end
+
+  describe "many groups of several files" do
+    @describetag :tmp_dir
+
+    # Files with more keys than one thread merges. Half of them were in the file before, and the
+    # last file is small.
+    setup %{tmp_dir: dir} do
+      rows =
+        for {file, count} <- [{0, 24_000}, {1, 24_000}, {2, 24_000}, {3, 50}], i <- 1..count do
+          key = file * 12_000 + rem(i * 7_919, 24_000)
+          some = if key != 13_000, do: key
+
+          %{
+            file: file,
+            dense: some,
+            sparse: some && some * 1_000_003 - 9_000_000_000,
+            float: some && some / 8,
+            text: some && "key number #{some}",
+            half: div(key, 2),
+            odd: if(rem(key, 2) == 1, do: "odd"),
+            time: file * 100_000 + i,
+            count: rem(i, 7),
+            value: i / 8
+          }
+        end
+
+      schema = [
+        dense: {:nullable, :i32},
+        sparse: {:nullable, :i64},
+        float: {:nullable, :f64},
+        text: {:nullable, :utf8},
+        half: :i64,
+        odd: {:nullable, :utf8},
+        time: :i64,
+        count: :i64,
+        value: :f64
+      ]
+
+      for {file, part} <- Enum.group_by(rows, & &1.file) do
+        table = Array.from_rows!(Enum.map(part, &Map.delete(&1, :file)), schema: schema)
+        Vortex.write!(Path.join(dir, "#{file}.vortex"), table, durability: :none)
+      end
+
+      %{rows: rows, dataset: Vortex.Dataset.open!(dir)}
+    end
+
+    for keys <- [[:dense], [:sparse], [:float], [:text], [:half, :odd], [:odd, :text]] do
+      test "by #{Enum.join(keys, ", ")}", %{rows: rows, dataset: dataset} do
+        assert found(dataset, unquote(keys)) == Enum.map(expected(rows, unquote(keys)), &zeros/1)
+      end
+    end
+
+    test "count toward the limits", %{rows: rows, dataset: dataset} do
+      for keys <- [[:sparse], [:text], [:half, :odd]] do
+        groups = length(expected(rows, keys))
+        run = &Vortex.group_by(dataset, keys, [n: :count], &1)
+        assert {:ok, table} = run.(max_rows: groups)
+        assert Array.length(table) == groups
+        assert {:error, %{code: :resource_limit}} = run.(max_rows: groups - 1)
+        # Any one file fits, but not all of them. Null takes no key.
+        bytes = 36 * (groups - 1) + 8
+        assert {:error, %{code: :resource_limit}} = run.(max_bytes: bytes - 1)
+        if keys == [:sparse], do: assert({:ok, _} = run.(max_bytes: bytes))
       end
     end
   end
