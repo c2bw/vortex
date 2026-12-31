@@ -4,7 +4,8 @@ defmodule Vortex.ReadAheadTest do
   use ExUnit.Case, async: true
 
   import Vortex.Expr
-  alias Vortex.{Array, Error}
+  alias Vortex.{Array, Cursor, Error, Scan, Storage}
+  alias Vortex.Test.RangeServer
 
   @rows 30_000
 
@@ -73,5 +74,55 @@ defmodule Vortex.ReadAheadTest do
     assert {:error, %Error{code: :resource_limit}} = Vortex.collect(plan, max_rows: 4_999)
     assert {:ok, _} = Vortex.collect(plan, max_rows: 5_000)
     assert {:error, %Error{code: :resource_limit}} = Vortex.collect(plan, max_bytes: 10_000)
+  end
+
+  describe "from a remote file" do
+    setup %{rows: rows} do
+      # Eight bytes a row that do not compress, in blocks of 64 KB.
+      ids = Enum.flat_map(1..12, fn _ -> Enum.map(rows, & &1["id"]) end)
+
+      bytes =
+        [{"id", ids}]
+        |> Array.from_columns!()
+        |> Array.to_binary!(compression: :none, chunk_rows: 8_192, chunk_bytes: 65_536)
+
+      server = RangeServer.start(bytes)
+      on_exit(fn -> RangeServer.stop(server) end)
+      {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
+      file = Vortex.open!(Storage.object(client, "ids.vortex"))
+      %{server: server, client: client, remote: file, ids: ids}
+    end
+
+    defp fetched(client, query) do
+      before = Storage.stats(client) |> elem(1)
+      result = query.()
+      {result, (Storage.stats(client) |> elem(1)).bytes_fetched - before.bytes_fetched}
+    end
+
+    test "little is read for a consumer that stops early", context do
+      %{client: client, remote: file, ids: ids} = context
+      plan = file |> Vortex.filter(gte(col("id"), 5)) |> Vortex.limit(3)
+
+      for query <- [
+            fn -> plan |> Vortex.collect!() |> Array.to_columns!() end,
+            fn -> plan |> Vortex.stream!() |> Enum.at(0) |> Array.to_columns!() end
+          ] do
+        {result, bytes} = fetched(client, query)
+        assert result == %{"id" => [5, 6, 7]}
+        assert bytes < 1_200_000
+      end
+
+      {result, bytes} = fetched(client, fn -> file |> Vortex.stream!() |> Enum.take(1) end)
+      assert Array.to_columns!(hd(result))["id"] == Enum.take(ids, 8_192)
+      assert bytes < 1_200_000
+    end
+
+    test "a cancelled cursor stops its requests", %{server: server, remote: file} do
+      RangeServer.fault(server, {:barrier, self(), :held})
+      {:ok, cursor} = Scan.cursor(Vortex.scan(file))
+      assert {:error, %Error{code: :timeout}} = Cursor.next(cursor, timeout: 200)
+      :ok = Cursor.close(cursor)
+      assert_receive {:held, :client_closed}, 2_000
+    end
   end
 end

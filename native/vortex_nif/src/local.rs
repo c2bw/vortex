@@ -72,6 +72,10 @@ impl File {
             .ok_or_else(atoms::closed)
     }
 
+    pub fn is_remote(&self) -> bool {
+        self.take_splits.is_none()
+    }
+
     /// See `engine::split_bytes`. The layout does not change, so it is computed once.
     pub fn split_bytes(&self, lease: &VortexFile) -> Result<u64, Atom> {
         if let Some(bytes) = self.split_bytes.get() {

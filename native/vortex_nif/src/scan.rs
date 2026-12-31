@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use rustler::sys::{
     ERL_NIF_TERM, ErlNifBinary, enif_get_int64, enif_get_list_cell, enif_get_list_length,
     enif_get_tuple, enif_get_uint64, enif_inspect_binary,
@@ -15,6 +15,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use vortex::array::stream::SendableArrayStream;
 use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
 use vortex::dtype::Nullability;
+use vortex::error::VortexResult;
 use vortex::expr::{BoundExpression, bound::and as bound_and, bound::pack as bound_pack, root};
 use vortex::file::VortexFile;
 use vortex::session::VortexSession;
@@ -23,6 +24,7 @@ use crate::compact::compact_sparse_with_bytes;
 use crate::expr::{Compiler, Failure};
 use crate::local::{File, engine_error, read_error};
 use crate::selection::Selection;
+use crate::splits::{Ahead, Splits};
 use crate::{EncodedArray, atoms, convert, engine, nesting, request, stats};
 
 pub struct Plan {
@@ -243,6 +245,63 @@ impl Plan {
             max_splits_in_flight,
         )
         .map_err(engine_error)
+    }
+}
+
+impl Plan {
+    /// The splits that a cursor reads, and what bounds how far it goes ahead.
+    fn blocks(
+        &self,
+        file: &VortexFile,
+        max_bytes: u64,
+        prefetch: usize,
+    ) -> Result<(Splits<Block>, Pace), Atom> {
+        let split_bytes = self.file.split_bytes(file)?.max(1);
+        let within = |bytes: u64, most: usize| -> usize {
+            (bytes / split_bytes).clamp(1, most as u64) as usize
+        };
+        let remote = self.file.is_remote();
+        let most = within(max_bytes, READ_AHEAD).max(prefetch);
+        let ahead = Ahead {
+            // Nothing hides the latency of the first requests but more of them, and one split is
+            // seldom enough for a filter, unless there is a limit.
+            first: if remote || (self.filter.is_some() && self.limit.is_none()) {
+                most
+            } else {
+                prefetch.max(1)
+            },
+            most,
+            known: if remote { REMOTE_KNOWN } else { 1 },
+        };
+        let pace = Pace {
+            least: prefetch.max(1),
+            most,
+            max_bytes,
+        };
+
+        let range = self.range.clone().unwrap_or(0..file.row_count());
+        if self.limit == Some(0) || range.is_empty() {
+            return Ok((Splits::empty(file), pace));
+        }
+        let projection = self.projection.clone();
+        let filter = self.filter.as_ref();
+        let limit = self.limit.unwrap_or(u64::MAX);
+        let session = filter.is_some().then(|| file.session().clone());
+        let splits = Splits::new(file, filter, projection, range, ahead, move |mut batch| {
+            if batch.len() as u64 > limit {
+                batch = batch.slice(0..limit as usize)?;
+            }
+            // Filtered rows may keep far more memory alive than they need.
+            let (batch, bytes) = match &session {
+                Some(session) => compact_sparse_with_bytes(session, batch)?,
+                None => {
+                    let bytes = batch.nbytes();
+                    (batch, bytes)
+                }
+            };
+            Ok(Block::new(batch, bytes, max_bytes))
+        });
+        Ok((splits, pace))
     }
 }
 
@@ -517,14 +576,15 @@ fn file_take(
     })
 }
 
-/// A block of the file that takes several batches, and the first row that none has returned yet.
-/// Each batch is a slice of the block itself: slices of the rest of the last one would nest.
-struct Tail {
-    block: ArrayRef,
+/// A block of the file, which can take several batches, and the first row that none has returned
+/// yet. Each batch is a slice of the block itself: slices of the rest of the last one would nest.
+struct Block {
+    rows: ArrayRef,
+    bytes: u64,
     start: usize,
     /// True when the block is known to have `nbytes() <= max_bytes`.
     within_budget: bool,
-    /// Whether it is settled if `block` is decoded, see `cut`.
+    /// Whether it is settled if `rows` are decoded.
     settled: bool,
 }
 
@@ -533,22 +593,88 @@ const DECODE_ONCE: usize = 4;
 /// Blocks that may decode to this many bytes can be decoded, however small they are encoded.
 const MIN_DECODED: u64 = 1024 * 1024;
 
+impl Block {
+    fn new(rows: ArrayRef, bytes: u64, max_bytes: u64) -> Self {
+        Self {
+            rows,
+            bytes,
+            start: 0,
+            within_budget: bytes <= max_bytes,
+            settled: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len() - self.start
+    }
+
+    /// A slice of an encoded block may decode much more than its rows, and copying rows out of it
+    /// decodes all of it. A block that takes several batches is therefore decoded once.
+    fn settled(
+        mut self,
+        max_rows: usize,
+        max_bytes: u64,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let rows = self.len();
+        if self.settled || (self.within_budget && rows / rows.clamp(1, max_rows) < DECODE_ONCE) {
+            return Ok(self);
+        }
+        self.settled = true;
+        if crate::compact::decodes_within(&self.rows, self.bytes.max(MIN_DECODED)) {
+            let mut ctx = session.create_execution_ctx();
+            let decoded = nesting::slice(&self.rows, self.start..self.rows.len())?
+                .execute::<RecursiveCanonical>(&mut ctx)?
+                .0
+                .into_array();
+            let bytes = decoded.nbytes();
+            // Repeated values can fit only while they are encoded.
+            if bytes <= max_bytes || !self.within_budget {
+                self.rows = decoded;
+                self.bytes = bytes;
+                self.start = 0;
+                self.within_budget = bytes <= max_bytes;
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// How far a cursor may go ahead, given the blocks that it gets.
+struct Pace {
+    least: usize,
+    most: usize,
+    max_bytes: u64,
+}
+
+impl Pace {
+    fn after(&self, bytes: u64) -> usize {
+        let within = |budget: u64| usize::try_from(budget / bytes.max(1)).unwrap_or(usize::MAX);
+        self.most.min(within(self.max_bytes)).max(self.least)
+    }
+}
+
 struct BatchStream {
-    stream: SendableArrayStream,
-    /// Set for filtered scans, whose batches may retain far more than their rows.
-    sparse: Option<VortexSession>,
-    tail: Option<Tail>,
+    splits: Splits<Block>,
+    pace: Pace,
+    /// Rows that a limit leaves, if there is one.
+    left: u64,
+    limited: bool,
+    session: VortexSession,
+    tail: Option<Block>,
 }
 
 const PREFETCH_WORKERS: usize = 16;
 /// Row splits that a cursor decodes at once, unless its byte budget holds fewer.
-const READ_AHEAD: u64 = 4;
+const READ_AHEAD: usize = 4;
+/// Further splits of a remote file whose reads can be merged with those in progress.
+const REMOTE_KNOWN: usize = 32;
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WORKERS);
 
 type PendingBatch = Result<(ArrayRef, u64), Atom>;
 
 enum BatchSource {
-    Direct(BatchStream),
+    Direct(Box<BatchStream>),
     Prefetched(mpsc::Receiver<PendingBatch>),
 }
 
@@ -558,7 +684,7 @@ impl BatchSource {
         match self {
             Self::Direct(stream) => {
                 let tail = stream.tail.take()?;
-                Some(cut(stream, tail, None, max_rows, max_bytes))
+                Some(cut(stream, tail, max_rows, max_bytes))
             }
             Self::Prefetched(receiver) => receiver.try_recv().ok(),
         }
@@ -582,7 +708,7 @@ impl BatchSource {
         max_bytes: u64,
     ) -> Result<Self, Atom> {
         if depth == 0 {
-            return Ok(Self::Direct(stream));
+            return Ok(Self::Direct(Box::new(stream)));
         }
         let slot = PREFETCH_SLOTS.try_acquire().map_err(|_| atoms::busy())?;
         let (sender, receiver) = mpsc::channel(depth);
@@ -726,11 +852,13 @@ fn open_cursor(
     }
     let owner = env.pid();
     let lease = plan.file.lease()?;
-    let split_bytes = plan.file.split_bytes(&lease)?;
-    let read_ahead = (max_bytes / split_bytes.max(1)).clamp(1, READ_AHEAD) as usize;
+    let (splits, pace) = plan.blocks(&lease, max_bytes, prefetch)?;
     let stream = BatchStream {
-        stream: plan.stream(&lease, false, Some(prefetch.max(read_ahead)))?,
-        sparse: plan.filter.as_ref().map(|_| lease.session().clone()),
+        splits,
+        pace,
+        left: plan.limit.unwrap_or(u64::MAX),
+        limited: plan.limit.is_some(),
+        session: lease.session().clone(),
         tail: None,
     };
     let stream = BatchSource::new(stream, prefetch, batch_size, max_bytes)?;
@@ -753,73 +881,49 @@ async fn pull(
     max_rows: usize,
     max_bytes: u64,
 ) -> Result<Option<(ArrayRef, u64)>, Atom> {
-    let (tail, known_bytes) = loop {
+    let tail = loop {
         if let Some(tail) = stream.tail.take() {
-            break (tail, None);
+            break tail;
         }
-        match stream.stream.next().await {
+        if stream.left == 0 {
+            return Ok(None);
+        }
+        let mut block = match stream.splits.next().await {
             None => return Ok(None),
-            Some(Ok(array)) if array.is_empty() => {}
-            Some(Ok(array)) => {
-                let (block, bytes) = match &stream.sparse {
-                    Some(session) => {
-                        compact_sparse_with_bytes(session, array).map_err(read_error)?
-                    }
-                    None => {
-                        let bytes = array.nbytes();
-                        (array, bytes)
-                    }
-                };
-                let tail = Tail {
-                    block,
-                    start: 0,
-                    within_budget: bytes <= max_bytes,
-                    settled: false,
-                };
-                break (tail, Some(bytes));
-            }
-            Some(Err(error)) => return Err(read_error(error)),
+            Some(block) => block.map_err(read_error)?,
+        };
+        stream.splits.set_most(stream.pace.after(block.bytes));
+        if block.len() as u64 > stream.left {
+            let rows = (block.rows, block.bytes);
+            let (rows, bytes) =
+                engine::first_rows(&stream.session, rows, stream.left).map_err(read_error)?;
+            block = Block::new(rows, bytes, max_bytes);
+        }
+        let rows = block.len() as u64;
+        stream.left -= rows;
+        if stream.limited {
+            stream.splits.need(engine::splits_for(stream.left, rows));
+        }
+        if stream.left == 0 {
+            stream.splits.stop();
+        }
+        if block.len() > 0 {
+            break block;
         }
     };
-    cut(stream, tail, known_bytes, max_rows, max_bytes).map(Some)
+    cut(stream, tail, max_rows, max_bytes).map(Some)
 }
 
-/// Returns the first rows of `tail` within both limits and keeps the rest. `known_bytes` is the
-/// size of its block, if it was measured.
-fn cut(
-    stream: &mut BatchStream,
-    mut tail: Tail,
-    known_bytes: Option<u64>,
-    max_rows: usize,
-    max_bytes: u64,
-) -> PendingBatch {
-    let rows = tail.block.len() - tail.start;
+/// Returns the first rows of `tail` within both limits and keeps the rest.
+fn cut(stream: &mut BatchStream, tail: Block, max_rows: usize, max_bytes: u64) -> PendingBatch {
+    let mut tail = tail
+        .settled(max_rows, max_bytes, &stream.session)
+        .map_err(read_error)?;
+    let rows = tail.len();
     let mut len = rows.min(max_rows);
-    let batch = |tail: &Tail, len: usize| {
-        nesting::slice(&tail.block, tail.start..tail.start + len).map_err(read_error)
+    let batch = |tail: &Block, len: usize| {
+        nesting::slice(&tail.rows, tail.start..tail.start + len).map_err(read_error)
     };
-
-    // A slice of an encoded block may decode much more than its rows, and copying rows out of it
-    // decodes all of it. A block that takes several batches is therefore decoded once.
-    if !tail.settled && (!tail.within_budget || rows / len >= DECODE_ONCE) {
-        tail.settled = true;
-        let size = known_bytes.unwrap_or_else(|| tail.block.nbytes());
-        if crate::compact::decodes_within(&tail.block, size.max(MIN_DECODED)) {
-            let mut ctx = request::executor()?.session.create_execution_ctx();
-            let decoded = batch(&tail, rows)?
-                .execute::<RecursiveCanonical>(&mut ctx)
-                .map_err(read_error)?
-                .0
-                .into_array();
-            let fits = decoded.nbytes() <= max_bytes;
-            // Repeated values can fit only while they are encoded.
-            if fits || !tail.within_budget {
-                tail.block = decoded;
-                tail.start = 0;
-                tail.within_budget = fits;
-            }
-        }
-    }
 
     let result = if tail.within_budget {
         let batch = batch(&tail, len)?;
