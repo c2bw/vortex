@@ -63,6 +63,53 @@ defmodule Vortex.FunctionsTest do
       assert_raise ArgumentError, ~r/divide a day/, fn -> Expr.time_bucket(expr(at), 7, :hour) end
     end
 
+    test "time_bucket follows the clocks of each zone" do
+      # The hours around both changes of New York, one long before 1970, and nulls.
+      days = [~U[2026-03-08 00:00:00Z], ~U[2026-11-01 00:00:00Z], ~U[1918-03-31 00:00:00Z]]
+      instants = for day <- days, step <- 0..60, do: DateTime.add(day, step * 1234, :second)
+      columns = [at: Enum.shuffle([nil | instants])]
+
+      for zone <- ["UTC", "America/New_York", "Australia/Lord_Howe", "+05:45"],
+          {size, unit} <- [{1, :minute}, {30, :minute}, {1, :hour}, {6, :hour}] do
+        zoned = Expr.convert_time_zone(Expr.col(:at), zone)
+        table = Array.from_columns!(columns)
+        buckets = Array.evaluate!(table, Expr.time_bucket(zoned, size, unit))
+        assert Array.dtype(buckets) == {:nullable, {:timestamp, :us, zone}}
+
+        local = Array.evaluate!(table, Expr.replace_time_zone(zoned, nil))
+        step = size * %{minute: 60_000_000, hour: 3_600_000_000}[unit]
+        [at, local] = for array <- [table[:at], local], do: Array.to_list!(array, structs: false)
+
+        assert Array.to_list!(buckets, structs: false) ==
+                 Enum.zip_with(at, local, &(&1 && &1 - Integer.mod(&2, step)))
+      end
+    end
+
+    test "time_bucket of a zone needs a time that the calendar has" do
+      last = 253_402_207_200
+      first = -377_705_023_201
+
+      bucket = fn seconds, zone ->
+        [at: seconds]
+        |> Array.from_columns!(schema: [at: {:nullable, {:timestamp, :seconds, zone}}])
+        |> Array.evaluate!(expr(time_bucket(at, 1, :hour)))
+        |> Array.to_list(structs: false)
+      end
+
+      for zone <- ["UTC", "Etc/UTC"] do
+        assert bucket.([last, nil, first], zone) == {:ok, [last, nil, first - 3599]}
+        assert {:error, %Error{}} = bucket.([nil, last + 1], zone)
+        assert {:error, %Error{}} = bucket.([first - 1, 0], zone)
+      end
+
+      # The local time has to fit as well.
+      assert {:error, %Error{}} = bucket.([last], "Asia/Kolkata")
+      assert {:ok, [_]} = bucket.([last - 19_800], "Asia/Kolkata")
+      assert {:error, %Error{}} = bucket.([first], "America/New_York")
+      # Without a zone, a timestamp is only a count.
+      assert bucket.([last + 3601], nil) == {:ok, [last + 3600]}
+    end
+
     test "change_time_unit keeps the type and rounds to the past" do
       table = Array.from_columns!(at: [~U[1969-12-31 23:59:59.999999Z]])
       seconds = Array.evaluate!(table, expr(change_time_unit(at, :seconds)))

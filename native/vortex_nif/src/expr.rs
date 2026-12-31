@@ -351,16 +351,7 @@ impl<'a> Compiler<'a> {
             if seconds < 1 || 86_400 % seconds != 0 {
                 return Err(atoms::invalid_expression());
             }
-            let zoned = timestamp_zone(&source).ok_or_else(atoms::type_mismatch)?;
-            let mut inputs = vec![input.clone()];
-            if zoned {
-                let options = ReplaceTimeZoneOptions {
-                    time_zone: None,
-                    null_on_non_existent: false,
-                };
-                inputs.push(expr::replace_time_zone(input, expr::lit("raise"), options));
-            }
-            return self.checked(Function::Bucket(seconds).call(inputs));
+            return self.checked(Function::Bucket(seconds).call([input]));
         }
         if name == atoms::matches() {
             let pattern: String = option.decode().map_err(invalid)?;

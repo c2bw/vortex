@@ -28,7 +28,9 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
-use vortex::temporal::datetime::{AnyTemporal, Date, TemporalMetadata, TimeUnit};
+use vortex::temporal::datetime::{
+    AnyTemporal, Date, TemporalMetadata, TimeUnit, resolve_time_zone,
+};
 
 const OVERFLOW: &str = "integer overflow in checked abs";
 
@@ -86,8 +88,7 @@ pub enum Function {
     Part(Part),
     /// The first day of the period around a date.
     StartOf(Period),
-    /// Rounds a timestamp down to a multiple of some seconds since its local midnight. The
-    /// second argument, if any, is its local time, which gives the offset from UTC.
+    /// Rounds a timestamp down to a multiple of some seconds since its local midnight.
     Bucket(i64),
     Round(u8),
     Floor,
@@ -149,10 +150,6 @@ impl ScalarFnVTable for Call {
 
     fn arity(&self, function: &Self::Options) -> Arity {
         match function {
-            Function::Bucket(_) => Arity::Variadic {
-                min: 1,
-                max: Some(2),
-            },
             Function::Remainder => Arity::Exact(2),
             Function::Concat => Arity::Variadic { min: 1, max: None },
             _ => Arity::Exact(1),
@@ -182,7 +179,11 @@ impl ScalarFnVTable for Call {
             (Function::StartOf(_), Some(TemporalMetadata::Date(TimeUnit::Days))) => Some(
                 DType::Extension(Date::try_new(TimeUnit::Days, nullable)?.erased()),
             ),
-            (Function::Bucket(_), Some(TemporalMetadata::Timestamp(..))) => Some(first.clone()),
+            (Function::Bucket(_), Some(TemporalMetadata::Timestamp(unit, zone)))
+                if *unit != TimeUnit::Days || zone.is_none() =>
+            {
+                Some(first.clone())
+            }
             (Function::Round(_) | Function::Floor | Function::Ceil, None) if first.is_float() => {
                 Some(first.clone())
             }
@@ -316,7 +317,10 @@ impl ScalarFnVTable for Call {
                     .ok_or_else(|| vortex_err!("missing input"))?;
                 matches_varbinview(input, pattern, &valid, dtype, ctx)
             }
-            Function::Bucket(seconds) => bucket(*seconds, inputs, &dtype, valid, ctx),
+            Function::Bucket(seconds) => {
+                let input = storage(inputs[0].clone(), ctx)?;
+                bucket(*seconds, &input, &dtype, valid)
+            }
             Function::Part(part) => {
                 let unit = match temporal(&dtypes[0]) {
                     Some(TemporalMetadata::Time(unit)) => *unit,
@@ -786,38 +790,162 @@ fn units_per_second(unit: TimeUnit) -> i64 {
     }
 }
 
+/// The seconds since 1970 that the time zone library converts: the years -9999 to 9999, less a
+/// day at both ends for the offsets.
+const FIRST_SECOND: i64 = -377_705_023_201;
+const LAST_SECOND: i64 = 253_402_207_200;
+
 fn bucket(
     seconds: i64,
-    inputs: Vec<ArrayRef>,
+    input: &PrimitiveArray,
     dtype: &DType,
     valid: Mask,
-    ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let Some(TemporalMetadata::Timestamp(unit, _)) = temporal(dtype) else {
+    let Some(TemporalMetadata::Timestamp(unit, zone)) = temporal(dtype) else {
         vortex_bail!("expected a timestamp");
     };
-    let step = seconds * units_per_second(*unit);
-    let instants = storage(inputs[0].clone(), ctx)?;
-    let local = inputs
-        .get(1)
-        .map(|local| storage(local.clone(), ctx))
-        .transpose()?;
-    let instants = instants.as_slice::<i64>();
-    let values: Buffer<i64> = match &local {
+    let second = units_per_second(*unit);
+    let step = seconds * second;
+    let instants = input.as_slice::<i64>();
+    let values: Buffer<i64> = match zone.as_deref() {
         None => instants
             .iter()
             .map(|at| at.saturating_sub(at.rem_euclid(step)))
             .collect(),
-        Some(local) => instants
-            .iter()
-            .zip(local.as_slice::<i64>())
-            .map(|(at, local)| at.saturating_sub(local.rem_euclid(step)))
-            .collect(),
+        Some(name) => {
+            // Every unit but the finest can count further than the library does.
+            let first = FIRST_SECOND.saturating_mul(second);
+            let last = LAST_SECOND
+                .saturating_mul(second)
+                .saturating_add(second - 1);
+            let fits = |at: i64| (first..=last).contains(&at);
+            let outside = if valid.all_true() {
+                instants.iter().fold(false, |any, &at| any | !fits(at))
+            } else {
+                let mut rows = instants.iter().zip(valid.iter());
+                rows.any(|(&at, valid)| valid && !fits(at))
+            };
+            if outside {
+                vortex_bail!("time_bucket() got a timestamp outside of the years -9999 to 9999");
+            }
+            if name == "UTC" {
+                instants
+                    .iter()
+                    .map(|at| at.saturating_sub(at.rem_euclid(step)))
+                    .collect()
+            } else {
+                let mut offsets = Offsets::new(span_of(name)?, second);
+                let all = valid.all_true();
+                let mut values = Vec::with_capacity(instants.len());
+                for (row, &at) in instants.iter().enumerate() {
+                    values.push(if all || valid.value(row) {
+                        let local = at
+                            .checked_add(offsets.at(at)?)
+                            .filter(|&local| fits(local))
+                            .ok_or_else(|| vortex_err!("a local time is out of range"))?;
+                        at.saturating_sub(local.rem_euclid(step))
+                    } else {
+                        0
+                    });
+                }
+                values.into()
+            }
+        }
     };
     let ext = dtype
         .as_extension_opt()
         .ok_or_else(|| vortex_err!("expected a timestamp"))?;
     ExtensionArray::try_new(ext.clone(), primitive(values, valid, dtype)).map(IntoArray::into_array)
+}
+
+/// A time between two changes of the clocks, the end excluded, and its offset from UTC. All
+/// three count in the unit of the timestamps.
+#[derive(Clone, Copy)]
+struct Span {
+    from: i64,
+    until: i64,
+    offset: i64,
+}
+
+/// Returns a function that finds the span around a second.
+fn span_of(zone: &str) -> VortexResult<impl Fn(i64) -> VortexResult<Span>> {
+    // Clocks change about every half year where they do, so a span is mostly found whole.
+    const REACH: i64 = 200 * 86_400;
+    let zone = resolve_time_zone(Some(zone))?;
+    Ok(move |at: i64| {
+        let mut from = (at - REACH).max(FIRST_SECOND);
+        // The time zone library is not a dependency, so its types have no names here. This use
+        // says which one the default is of.
+        let epoch = Default::default();
+        let _ = || zone.to_offset(epoch);
+        let start = epoch.checked_add(TimeUnit::Seconds.to_jiff_span(from)?)?;
+        let mut offset = zone.to_offset(start);
+        let mut until = i64::MAX;
+        for change in zone.following(start) {
+            let second = change.timestamp().as_second();
+            if second > at {
+                until = second;
+                break;
+            }
+            from = second;
+            offset = change.offset();
+        }
+        Ok(Span {
+            from,
+            until,
+            offset: i64::from(offset.seconds()),
+        })
+    })
+}
+
+/// Looks up the offset of a time zone once for each span of time, and not for each row.
+struct Offsets<F> {
+    span_of: F,
+    second: i64,
+    /// The spans found so far, by their start. Those of the same offset may overlap.
+    spans: Vec<Span>,
+    last: Span,
+}
+
+impl<F: Fn(i64) -> VortexResult<Span>> Offsets<F> {
+    fn new(span_of: F, second: i64) -> Self {
+        let last = Span {
+            from: 0,
+            until: 0,
+            offset: 0,
+        };
+        Self {
+            span_of,
+            second,
+            spans: Vec::new(),
+            last,
+        }
+    }
+
+    #[inline]
+    fn at(&mut self, at: i64) -> VortexResult<i64> {
+        if at < self.last.from || at >= self.last.until {
+            self.last = self.find(at)?;
+        }
+        Ok(self.last.offset)
+    }
+
+    fn find(&mut self, at: i64) -> VortexResult<Span> {
+        let next = self.spans.partition_point(|span| span.from <= at);
+        if let Some(span) = next.checked_sub(1).map(|index| self.spans[index])
+            && at < span.until
+        {
+            return Ok(span);
+        }
+        let span = (self.span_of)(at.div_euclid(self.second))?;
+        let span = Span {
+            from: span.from.saturating_mul(self.second),
+            until: span.until.saturating_mul(self.second),
+            offset: span.offset * self.second,
+        };
+        self.spans.insert(next, span);
+        Ok(span)
+    }
 }
 
 /// Year, month and day of a day count from 1970-01-01 in the proleptic Gregorian calendar.
@@ -1031,6 +1159,135 @@ mod tests {
             assert_eq!(weekday(Period::Week.start(days)), 0);
         }
         assert_eq!(weekday(0), 3);
+    }
+
+    /// Buckets as they were made before: from the wall time that upstream finds for each row.
+    fn reference(
+        input: &ArrayRef,
+        step: i64,
+        rows: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<Option<i64>>> {
+        use vortex::expr::{ArrayExprExt, lit, replace_time_zone, root};
+        use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
+
+        let options = ReplaceTimeZoneOptions {
+            time_zone: None,
+            null_on_non_existent: false,
+        };
+        let local = replace_time_zone(root(), lit("raise"), options);
+        let local = storage(input.clone().apply(&local)?, ctx)?;
+        let valid = local.validity()?.execute_mask(rows, ctx)?;
+        let instants = storage(input.clone(), ctx)?;
+        let pairs = instants
+            .as_slice::<i64>()
+            .iter()
+            .zip(local.as_slice::<i64>());
+        Ok(pairs
+            .enumerate()
+            .map(|(row, (at, local))| {
+                valid
+                    .value(row)
+                    .then(|| at.saturating_sub(local.rem_euclid(step)))
+            })
+            .collect())
+    }
+
+    #[test]
+    fn buckets_are_those_of_each_wall_time() {
+        use vortex::array::VortexSessionExecute;
+        use vortex::temporal::datetime::Timestamp;
+
+        let mut ctx = crate::engine::session().create_execution_ctx();
+        let units = [
+            TimeUnit::Seconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Nanoseconds,
+        ];
+        // Half hours, quarters, a change of half an hour, a day left out, rules that end or go
+        // south, winter time as the exception, and offsets with seconds long ago.
+        let zones = [
+            "UTC",
+            "Etc/UTC",
+            "+05:30",
+            "-11:00",
+            "America/New_York",
+            "America/Sao_Paulo",
+            "Asia/Kolkata",
+            "Asia/Kathmandu",
+            "Australia/Lord_Howe",
+            "Pacific/Apia",
+            "Europe/Dublin",
+            "Europe/Paris",
+            "Africa/Casablanca",
+            "Africa/Monrovia",
+            "America/St_Johns",
+            "Antarctica/Troll",
+        ];
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |below: i64| {
+            random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            ((random >> 20) as i64) % below
+        };
+        for zone in zones {
+            // The moments when the clocks change, found without the code under test.
+            let mut seconds = vec![0, -1, 1];
+            for _ in 0..100 {
+                // From 1850 to 2100, and some anywhere.
+                seconds.push(-3_786_825_600 + next(7_889_400_000));
+                seconds.push(FIRST_SECOND + 90_000 + next(LAST_SECOND - FIRST_SECOND - 180_000));
+            }
+            let span_of = span_of(zone).unwrap();
+            for second in seconds.clone() {
+                let span = span_of(second).unwrap();
+                for edge in [span.from, span.until] {
+                    if edge > FIRST_SECOND + 90_000 && edge < LAST_SECOND - 90_000 {
+                        seconds.extend([edge - 3601, edge - 1, edge, edge + 1, edge + 3599]);
+                    }
+                }
+            }
+            // Some years in order.
+            seconds.extend((0..1_000).map(|hours| 1_500_000_000 + hours * 86_400));
+            for unit in units {
+                let second = units_per_second(unit);
+                let values: Vec<i64> = seconds
+                    .iter()
+                    .filter_map(|&at| at.checked_mul(second)?.checked_add(next(second)))
+                    .collect();
+                // The offset must fit too.
+                let values: Vec<i64> = values
+                    .into_iter()
+                    .filter(|at| at.unsigned_abs() < (i64::MAX - 90_000 * second) as u64)
+                    .collect();
+                for nullable in [Nullability::NonNullable, Nullability::Nullable] {
+                    let rows = values.len();
+                    // Under a null may be anything, also what no zone could convert.
+                    let nulls = nullable == Nullability::Nullable;
+                    let mut values = values.clone();
+                    let valid = Mask::from_iter((0..rows).map(|row| !nulls || row % 7 != 3));
+                    for row in (3..rows).step_by(7).filter(|_| nulls) {
+                        values[row] = i64::MAX;
+                    }
+                    let ext = Timestamp::new_with_tz(unit, Some(zone.into()), nullable).erased();
+                    let dtype = DType::Extension(ext.clone());
+                    let inner = DType::Primitive(PType::I64, nullable);
+                    let input = primitive(Buffer::from(values), valid.clone(), &inner);
+                    let input = ExtensionArray::try_new(ext, input).unwrap().into_array();
+                    for size in [900, 21_600] {
+                        let expected = reference(&input, size * second, rows, &mut ctx).unwrap();
+                        let stored = storage(input.clone(), &mut ctx).unwrap();
+                        let found = bucket(size, &stored, &dtype, valid.clone()).unwrap();
+                        assert_eq!(found.dtype(), &dtype);
+                        let found = storage(found, &mut ctx).unwrap();
+                        for (row, expected) in expected.into_iter().enumerate() {
+                            let found = valid.value(row).then(|| found.as_slice::<i64>()[row]);
+                            assert_eq!(found, expected, "{zone} {unit} {size} {row}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
