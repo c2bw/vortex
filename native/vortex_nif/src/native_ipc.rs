@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use bytes::BytesMut;
 use rustler::{Atom, Binary, Encoder, Env, LocalPid, NewBinary, Resource, ResourceArc, Term};
-use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex::array::{ArrayRef, VortexSessionExecute};
 use vortex::dtype::DType;
 use vortex::ipc::messages::{
     DecoderMessage, EncoderMessage, MessageDecoder, MessageEncoder, PollRead,
@@ -199,6 +199,7 @@ fn vortex_ipc_encode_dtype(
 
 /// Encodes one Array message. Nodes without a serialized form (lazy expression results and
 /// operational nodes such as slices) are executed first; every other node keeps its encoding.
+/// The message leaves out the text and list elements that a slice shares with rows outside of it.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn vortex_ipc_encode_array(env: Env<'_>, array: ResourceArc<Array>) -> Term<'_> {
     guarded(env, || {
@@ -247,12 +248,9 @@ fn rewrite(
 ) -> Result<(ArrayRef, bool), Atom> {
     use vortex::array::arrays::scalar_fn::AnyScalarFn;
     use vortex::array::session::ArraySessionExt;
+    use vortex::encodings::pco::Pco;
     let canonical = |array: &ArrayRef, ctx: &mut vortex::array::ExecutionCtx| {
-        array
-            .clone()
-            .execute::<vortex::array::RecursiveCanonical>(ctx)
-            .map(|canonical| canonical.0.into_array())
-            .map_err(crate::local::read_error)
+        crate::compact::compact(array.clone(), ctx).map_err(crate::local::read_error)
     };
     if *budget == 0 {
         return canonical(array, ctx).map(|array| (array, true));
@@ -261,8 +259,10 @@ fn rewrite(
     let mut node = array.clone();
     let mut executed = false;
     for _ in 0..8 {
-        let serializable =
-            !node.is::<AnyScalarFn>() && matches!(session.array_serialized_id(&node), Ok(Some(_)));
+        // Only a whole `Pco` array has a serialized form, but a slice of one has the ID too.
+        let serializable = !node.is::<AnyScalarFn>()
+            && matches!(session.array_serialized_id(&node), Ok(Some(_)))
+            && !(node.is::<Pco>() && session.array_serialize(&node).is_err());
         if serializable {
             break;
         }
@@ -275,6 +275,10 @@ fn rewrite(
         }
         executed = true;
         node = next;
+    }
+    if let Some(trimmed) = crate::compact::trim(&node, ctx).map_err(crate::local::read_error)? {
+        executed = true;
+        node = trimmed;
     }
     let slots = node.slots().to_vec();
     let mut changed = false;

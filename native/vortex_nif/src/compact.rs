@@ -5,22 +5,29 @@
 
 use vortex::array::arrays::bool::BoolDataParts;
 use vortex::array::arrays::decimal::DecimalDataParts;
+use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListDataParts};
-use vortex::array::arrays::listview::{ListViewDataParts, ListViewRebuildMode};
+use vortex::array::arrays::list::ListArraySlotsExt;
+use vortex::array::arrays::listview::{
+    ListViewArraySlotsExt, ListViewDataParts, ListViewRebuildMode,
+};
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::arrays::struct_::StructDataParts;
+use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex::array::arrays::varbinview::VarBinViewDataParts;
 use vortex::array::arrays::{
-    BoolArray, Constant, DecimalArray, ExtensionArray, FixedSizeListArray, ListViewArray,
-    PrimitiveArray, StructArray, VarBinViewArray,
+    BoolArray, Constant, DecimalArray, Dict, ExtensionArray, FixedSizeListArray, List, ListView,
+    ListViewArray, PrimitiveArray, StructArray, VarBin, VarBinArray, VarBinView, VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex::buffer::ByteBuffer;
+use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::DType;
+use vortex::encodings::fsst::{FSST, FSSTArrayExt, FSSTArraySlotsExt};
 use vortex::encodings::sequence::Sequence;
+use vortex::encodings::zstd::Zstd;
 use vortex::error::VortexResult;
 use vortex::session::VortexSession;
 
@@ -288,6 +295,141 @@ fn field_needs_sparse_compaction(field: &ArrayRef) -> bool {
     is_sparse_with_bytes(field, retained)
 }
 
+/// Drops what `array` itself keeps of rows that are not in it: a slice of text shares the text of
+/// the whole block, and a slice of lists all of their elements. Returns `None` if there is nothing
+/// to gain. The children of the result can have more to drop. Text stays encoded where that is
+/// possible, and a dictionary stays where it takes less than the text of the rows.
+pub fn trim(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    if let Some(text) = array.as_opt::<VarBinView>() {
+        let stored: u64 = text
+            .data_buffers()
+            .iter()
+            .map(|buffer| buffer.len() as u64)
+            .sum();
+        // Repeated values refer to the same text, which then is not copied for each of them.
+        return if stored > 0 && referenced(&text.into_owned(), ctx)? < stored {
+            let text = text.into_owned();
+            // Keeps buffers in full use and cuts off unused ends, which is faster than a copy.
+            let text = text.compact_with_threshold(1.0, ctx)?;
+            Ok(Some(text.into_array()))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(text) = array.as_opt::<VarBin>() {
+        let trimmed = trim_offsets(&text.into_owned(), ctx)?;
+        return Ok(trimmed.map(IntoArray::into_array));
+    }
+    if let Some(text) = array.as_opt::<FSST>() {
+        let Some(codes) = trim_offsets(&text.codes(), ctx)? else {
+            return Ok(None);
+        };
+        let text = FSST::try_new_with_symbol_table(
+            array.dtype().clone(),
+            text.symbol_table(),
+            codes,
+            text.uncompressed_lengths().clone(),
+            ctx,
+        )?;
+        return Ok(Some(text.into_array()));
+    }
+    if let Some(lists) = array.as_opt::<List>() {
+        let elements = lists.elements().len();
+        let lists = lists.into_owned().compact(ctx)?;
+        return Ok((lists.elements().len() < elements).then(|| lists.into_array()));
+    }
+    if let Some(lists) = array.as_opt::<ListView>() {
+        let elements = lists.elements().len();
+        let sizes = lists.sizes().clone().execute::<PrimitiveArray>(ctx)?;
+        let shown = vortex::array::match_each_integer_ptype!(sizes.ptype(), |T| {
+            sizes
+                .as_slice::<T>()
+                .iter()
+                .fold(0usize, |sum, size| sum.saturating_add(*size as usize))
+        });
+        // Lists that share elements would take more when written out.
+        if shown >= elements {
+            return Ok(None);
+        }
+        let lists = lists
+            .into_owned()
+            .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
+        return Ok((lists.elements().len() < elements).then(|| lists.into_array()));
+    }
+    // What is left can only be decoded, which is worth trying for a part of a block.
+    let part = if let Some(rows) = array.as_opt::<Dict>() {
+        rows.len() < rows.values().len()
+    } else if array.is::<Constant>() || array.is::<Zstd>() {
+        // The second is written with only its own rows, compressed again.
+        false
+    } else {
+        matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && min_canonical_bytes(array.dtype())
+                .saturating_mul(array.len() as u64)
+                .saturating_mul(MIN_REDUCTION)
+                <= array.nbytes()
+    };
+    if !part {
+        return Ok(None);
+    }
+    let decoded = compact(array.clone(), ctx)?;
+    Ok((decoded.nbytes() < array.nbytes()).then_some(decoded))
+}
+
+/// Returns `text` with only the bytes between its first and last offset, unless those are all.
+fn trim_offsets(text: &VarBinArray, ctx: &mut ExecutionCtx) -> VortexResult<Option<VarBinArray>> {
+    let stored = text.bytes_handle().len();
+    let (start, end) = (text.offset_at(0, ctx), text.offset_at(text.len(), ctx));
+    if (start == 0 && end == stored) || start > end || end > stored {
+        return Ok(None);
+    }
+    let offsets = if start == 0 {
+        text.offsets().clone()
+    } else {
+        let offsets = text.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        // The original offsets may be packed, so these are as small as they can be without that.
+        vortex::array::match_each_integer_ptype!(offsets.ptype(), |T| {
+            let moved = offsets
+                .as_slice::<T>()
+                .iter()
+                .map(|offset| i128::from(*offset) - start as i128);
+            if end - start <= usize::from(u16::MAX) {
+                let moved: Buffer<u16> = moved.map(|offset| offset as u16).collect();
+                PrimitiveArray::new(moved, Validity::NonNullable).into_array()
+            } else if u32::try_from(end - start).is_ok() {
+                let moved: Buffer<u32> = moved.map(|offset| offset as u32).collect();
+                PrimitiveArray::new(moved, Validity::NonNullable).into_array()
+            } else {
+                let moved: Buffer<u64> = moved.map(|offset| offset as u64).collect();
+                PrimitiveArray::new(moved, Validity::NonNullable).into_array()
+            }
+        })
+    };
+    VarBinArray::try_new(
+        offsets,
+        text.bytes().slice_unaligned(start..end),
+        text.dtype().clone(),
+        text.varbin_validity(),
+        ctx,
+    )
+    .map(Some)
+}
+
+/// The bytes of text outside of the views that valid rows refer to.
+fn referenced(text: &VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
+    let valid = text
+        .as_ref()
+        .validity()?
+        .execute_mask(text.as_ref().len(), ctx)?;
+    Ok(text
+        .views()
+        .iter()
+        .enumerate()
+        .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
+        .map(|(_, view)| u64::from(view.len()))
+        .sum())
+}
+
 /// Rows that repeat values, such as those of a dictionary, share payloads. Writing every payload
 /// out would then take more memory than the buffers it frees, so those are copied as they are.
 fn compact_strings(array: VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -322,18 +464,7 @@ fn compact_strings(array: VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResu
         let validity = compact_validity(validity, ctx)?;
         return Ok(VarBinViewArray::new_handle(copy(views), buffers, dtype, validity).into_array());
     }
-    let valid = array
-        .as_ref()
-        .validity()?
-        .execute_mask(array.as_ref().len(), ctx)?;
-    let referenced: u64 = array
-        .views()
-        .iter()
-        .enumerate()
-        .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
-        .map(|(_, view)| u64::from(view.len()))
-        .sum();
-    if referenced <= stored {
+    if referenced(&array, ctx)? <= stored {
         // No buffer reaches this utilization, so every payload is copied.
         return Ok(array
             .compact_with_threshold(f64::INFINITY, ctx)?

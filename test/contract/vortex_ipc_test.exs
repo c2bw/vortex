@@ -156,6 +156,110 @@ defmodule Vortex.VortexIPCTest do
     assert Array.to_list!(decoded) == Enum.map(1..5_000, & &1)
   end
 
+  describe "a batch that is a part of a block" do
+    @describetag :tmp_dir
+
+    # Every value names its row, so that a message shows whose text it holds.
+    defp marked(rows) do
+      text = &"<#{&1}>#{String.duplicate("x", 5 + rem(&1, 40))}"
+
+      Array.from_columns!(
+        [
+          {"text", Enum.map(rows, text)},
+          {"null", Enum.map(rows, &if(rem(&1, 3) == 0, do: nil, else: text.(&1)))},
+          {"list",
+           Enum.map(rows, fn row ->
+             if rem(row, 5) > 0, do: List.duplicate(text.(row), rem(row, 4))
+           end)},
+          {"pair", Enum.map(rows, &[text.(&1), nil])},
+          {"inner", Enum.map(rows, &%{"bytes" => text.(&1), "id" => &1})}
+        ],
+        schema: [
+          {"text", :utf8},
+          {"null", {:nullable, :utf8}},
+          {"list", {:nullable, {:list, :utf8}}},
+          {"pair", {:fixed_size_list, {:nullable, :utf8}, 2}},
+          {"inner", {:struct, [{"bytes", :binary}, {"id", :i64}]}}
+        ]
+      )
+    end
+
+    defp marks(message) do
+      ~r/<(\d+)>/
+      |> Regex.scan(message, capture: :all_but_first)
+      |> MapSet.new(fn [row] -> String.to_integer(row) end)
+    end
+
+    test "holds the text of its own rows only", %{tmp_dir: dir} do
+      table = marked(1..6_000)
+      expected = Array.to_rows!(table)
+      path = Path.join(dir, "marked.vortex")
+      :ok = Vortex.write(path, table, compression: :none)
+
+      Vortex.with_file!(path, fn file ->
+        for size <- [100, 700, 2_500, 6_000] do
+          plan = Vortex.scan(file)
+          rows = Enum.chunk_every(1..6_000, size) |> Enum.map(&MapSet.new/1)
+
+          [_dtype | messages] = parts = plan |> IPC.to_stream!(batch_size: size) |> Enum.to_list()
+          assert Enum.map(messages, &marks/1) == rows
+          assert parts |> Enum.join() |> IPC.from_stream!() |> Array.to_rows!() == expected
+
+          parts = plan |> Vortex.Arrow.to_ipc_stream!(batch_size: size) |> Enum.to_list()
+          assert for(part <- parts, marks(part) != MapSet.new(), do: marks(part)) == rows
+          read = parts |> Enum.join() |> Vortex.Arrow.from_ipc_stream!()
+          assert Array.to_rows!(read) == expected
+        end
+      end)
+
+      # Slices of an array, also without any row or without any text.
+      for {offset, count} <- [{0, 10}, {1_234, 777}, {5_990, 10}, {40, 0}, {4, 1}] do
+        slice = Array.slice!(table, offset, count)
+        own = MapSet.new(1..6_000 |> Enum.slice(offset, count))
+        [dtype, message] = slice |> IPC.to_stream!() |> Enum.to_list()
+        assert marks(message) == own
+        decoded = IPC.from_stream!(dtype <> message)
+        assert Array.to_rows!(decoded) == Enum.slice(expected, offset, count)
+
+        arrow = slice |> Vortex.Arrow.to_ipc_stream!() |> Enum.join()
+        assert marks(arrow) == own
+
+        assert arrow |> Vortex.Arrow.from_ipc_stream!() |> Array.to_rows!() ==
+                 Enum.slice(expected, offset, count)
+      end
+    end
+
+    test "is small when its text is compressed", %{tmp_dir: dir} do
+      hash = &Base.encode16(:crypto.hash(:sha256, <<&1::32>>))
+
+      columns = [
+        unique: Enum.map(1..40_000, hash),
+        kind: Enum.map(1..40_000, &hash.(rem(&1, 50)))
+      ]
+
+      for {name, values} <- columns, preset <- [:default, :compact] do
+        path = Path.join(dir, "#{name}-#{preset}.vortex")
+        :ok = Vortex.write(path, [{name, values}], compression: preset)
+        whole = Vortex.read!(path)
+        [_, all] = whole |> IPC.to_stream!() |> Enum.to_list()
+
+        for count <- [20_000, 2_000] do
+          slice = Array.slice!(whole, 7_000, count)
+          [dtype, message] = slice |> IPC.to_stream!() |> Enum.to_list()
+
+          assert IPC.from_stream!(dtype <> message) |> Array.to_columns!() ==
+                   %{to_string(name) => Enum.slice(values, 7_000, count)}
+
+          # The text as it is takes 64 bytes and a view of 16.
+          assert byte_size(message) <= 80 * count + 2_000
+          # A dictionary is smaller than the text of the rows, and stays.
+          if {name, preset} == {:kind, :default},
+            do: assert(byte_size(message) <= byte_size(all) + 2_000)
+        end
+      end
+    end
+  end
+
   @tag :interop
   test "H5 exchange with the upstream Python producer and consumer", %{dir: dir, path: path} do
     python = System.get_env("VORTEX_PYTHON") || flunk("set VORTEX_PYTHON")

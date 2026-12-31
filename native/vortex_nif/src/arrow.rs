@@ -1,9 +1,14 @@
 use crate::request::{caught, guarded, guarded_term};
 use std::io::{BufWriter, Cursor, ErrorKind};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use arrow_array::{RecordBatch, StructArray};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{BinaryViewType, ByteViewType, StringViewType};
+use arrow_array::{
+    Array as _, FixedSizeListArray, GenericByteViewArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
 use arrow_buffer::Buffer;
 use arrow_ipc::reader::{FileReader, StreamDecoder};
 use arrow_ipc::writer::{FileWriter, StreamEncoder};
@@ -750,11 +755,106 @@ fn record_batch(
     let arrow = array
         .execute_arrow(Some(struct_field), ctx)
         .map_err(|_| atoms::unsupported_type())?;
+    let arrow = trim_text(&arrow)
+        .map_err(|_| atoms::internal())?
+        .unwrap_or(arrow);
     let structure = arrow
         .as_any()
         .downcast_ref::<StructArray>()
         .ok_or_else(atoms::unsupported_type)?;
     Ok(RecordBatch::from(structure))
+}
+
+type Trimmed = Result<Option<arrow_array::ArrayRef>, arrow_schema::ArrowError>;
+
+/// Drops text that no row of `array` refers to. A batch can be a slice of a block, whose text the
+/// export shares and a message would hold as a whole. Returns `None` if there is none.
+fn trim_text(array: &arrow_array::ArrayRef) -> Trimmed {
+    fn views<T: ByteViewType>(array: &GenericByteViewArray<T>) -> Trimmed {
+        let stored: usize = array.data_buffers().iter().map(Buffer::len).sum();
+        // Repeated values refer to the same text, which then is not copied for each of them.
+        Ok((array.total_buffer_bytes_used() < stored)
+            .then(|| Arc::new(array.gc()) as arrow_array::ArrayRef))
+    }
+    Ok(match array.data_type() {
+        DataType::Utf8View => views::<StringViewType>(array.as_byte_view())?,
+        DataType::BinaryView => views::<BinaryViewType>(array.as_byte_view())?,
+        DataType::Struct(fields) => {
+            let rows = array.as_struct();
+            trim_columns(rows)?
+                .map(|columns| {
+                    let nulls = rows.nulls().cloned();
+                    StructArray::try_new_with_length(fields.clone(), columns, nulls, rows.len())
+                })
+                .transpose()?
+                .map(|rows| Arc::new(rows) as _)
+        }
+        // The export has already left out the elements of other rows.
+        DataType::List(field) => {
+            let lists = array.as_list::<i32>();
+            trim_text(lists.values())?
+                .map(|values| {
+                    let (offsets, nulls) = (lists.offsets().clone(), lists.nulls().cloned());
+                    ListArray::try_new(field.clone(), offsets, values, nulls)
+                })
+                .transpose()?
+                .map(|lists| Arc::new(lists) as _)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let lists = array.as_fixed_size_list();
+            trim_text(lists.values())?
+                .map(|values| {
+                    let nulls = lists.nulls().cloned();
+                    FixedSizeListArray::try_new_with_length(
+                        field.clone(),
+                        *size,
+                        values,
+                        nulls,
+                        lists.len(),
+                    )
+                })
+                .transpose()?
+                .map(|lists| Arc::new(lists) as _)
+        }
+        DataType::Map(field, sorted) => {
+            let maps = array.as_map();
+            let entries = maps.entries();
+            trim_columns(entries)?
+                .map(|columns| {
+                    let entries = StructArray::try_new(
+                        entries.fields().clone(),
+                        columns,
+                        entries.nulls().cloned(),
+                    )?;
+                    let (offsets, nulls) = (maps.offsets().clone(), maps.nulls().cloned());
+                    MapArray::try_new(field.clone(), offsets, entries, nulls, *sorted)
+                })
+                .transpose()?
+                .map(|maps| Arc::new(maps) as _)
+        }
+        _ => None,
+    })
+}
+
+/// The columns of `rows` after `trim_text`, or `None` if all stay as they are.
+fn trim_columns(
+    rows: &StructArray,
+) -> Result<Option<Vec<arrow_array::ArrayRef>>, arrow_schema::ArrowError> {
+    let trimmed = rows
+        .columns()
+        .iter()
+        .map(trim_text)
+        .collect::<Result<Vec<_>, _>>()?;
+    if trimmed.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(Some(
+        trimmed
+            .into_iter()
+            .zip(rows.columns())
+            .map(|(trimmed, column)| trimmed.unwrap_or_else(|| column.clone()))
+            .collect(),
+    ))
 }
 
 fn ipc_write_error(error: arrow_schema::ArrowError) -> Atom {
