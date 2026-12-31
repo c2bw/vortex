@@ -81,7 +81,8 @@ defmodule Vortex.GroupBatchesTest do
   defp same(value), do: value
 
   defp found(source, keys, aggregates \\ @aggregates) do
-    result = Vortex.group_by!(source, keys, aggregates, max_bytes: 0xFFFFFFFF)
+    group_by = if is_struct(source, Array), do: &Array.group_by!/4, else: &Vortex.group_by!/4
+    result = group_by.(source, keys, aggregates, max_bytes: 0xFFFFFFFF)
     columns = Array.to_columns!(result)
     names = Enum.map(keys, &to_string/1) ++ Enum.map(aggregates, &to_string(elem(&1, 0)))
     names |> Enum.map(&Enum.map(columns[&1], fn value -> same(value) end)) |> Enum.zip_with(& &1)
@@ -160,5 +161,94 @@ defmodule Vortex.GroupBatchesTest do
 
     assert Enum.zip([result["bucket"], result["text"], result["n"]]) ==
              Enum.map(wanted, fn [bucket, text, n | _] -> {bucket, text, n} end)
+  end
+
+  describe "distinct values" do
+    @describetag :tmp_dir
+
+    # Enough pairs of a group and a value for several threads, and some that repeat or are null.
+    setup %{tmp_dir: dir} do
+      rows =
+        for i <- 0..79_999 do
+          number = rem(i * 7_919, 30_000)
+          some = if rem(i, 11) != 0, do: number
+
+          %{
+            few: if(rem(i, 13) != 0, do: rem(div(i, 3), 5)),
+            many: rem(i * 31, 20_000),
+            late: if(i < 40_000, do: rem(i, 4), else: div(i, 2)),
+            int: some,
+            unsigned: number,
+            bool: some && rem(some, 2) == 0,
+            float: Enum.at([:nan, -0.0, 0.0, nil, number / 4], rem(i, 5)),
+            text: some && "text number #{number}",
+            decimal: some && Decimal.new(1, number, -2),
+            uuid: <<rem(i, 9_000)::128>>,
+            on: rem(i, 3) == 0
+          }
+        end
+
+      schema = [
+        few: {:nullable, :i8},
+        many: :i64,
+        late: :i64,
+        int: {:nullable, :i32},
+        unsigned: :u64,
+        bool: {:nullable, :bool},
+        float: {:nullable, :f64},
+        text: {:nullable, :utf8},
+        decimal: {:nullable, {:decimal, 20, 2}},
+        uuid: :uuid,
+        on: :bool
+      ]
+
+      for {part, number} <- Enum.with_index(Enum.chunk_every(rows, 27_000)) do
+        table = Array.from_rows!(part, schema: schema)
+        Vortex.write!(Path.join(dir, "#{number}.vortex"), table, durability: :none)
+      end
+
+      table = Array.from_rows!(rows, schema: schema)
+      file = Vortex.open!({:binary, Array.to_binary!(table, chunk_rows: 9_000)})
+      %{rows: rows, sources: [file, Vortex.Dataset.open!(dir), table]}
+    end
+
+    @values [:int, :unsigned, :bool, :float, :text, :decimal, :uuid]
+
+    test "of every type are counted for each group", %{rows: rows, sources: sources} do
+      where = [where: Expr.col("on")]
+
+      aggregates =
+        Enum.map(@values, &{&1, {:count_distinct, &1}}) ++
+          Enum.map(@values, &{"#{&1}_on", {:count_distinct, &1, where}})
+
+      for keys <- [[:few], [:many], [:late], [:late, :few]] do
+        wanted =
+          rows
+          |> Enum.with_index()
+          |> Enum.group_by(fn {row, _} -> Enum.map(keys, &row[&1]) end)
+          |> Enum.sort_by(fn {_, [{_, first} | _]} -> first end)
+          |> Enum.map(fn {key, rows} ->
+            rows = Enum.map(rows, &elem(&1, 0))
+            on = Enum.filter(rows, & &1.on)
+            key ++ Enum.map(@values, &distinct(rows, &1)) ++ Enum.map(@values, &distinct(on, &1))
+          end)
+
+        for source <- sources, do: assert(found(source, keys, aggregates) == wanted)
+      end
+    end
+
+    test "count toward the limit beside others", %{sources: [file, dataset | _]} do
+      for source <- [file, dataset], value <- [:int, :text] do
+        aggregates = [d: {:count_distinct, value}, m: {:max, :text}]
+        run = &Vortex.group_by(source, :few, aggregates, max_bytes: &1)
+        # About 30,000 pairs of 28 bytes, or more for text.
+        assert {:error, %{code: :resource_limit}} = run.(500_000)
+        assert {:ok, _} = run.(20_000_000)
+      end
+    end
+  end
+
+  defp distinct(rows, key) do
+    rows |> Enum.map(&same(&1[key])) |> Enum.reject(&is_nil/1) |> Enum.uniq() |> length()
   end
 end

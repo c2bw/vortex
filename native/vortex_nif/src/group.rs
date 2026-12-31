@@ -6,14 +6,14 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
 use hashbrown::hash_table::Entry;
-use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use tokio::task::JoinHandle;
 use vortex::array::arrays::bool::BoolArrayExt;
@@ -44,6 +44,7 @@ use vortex::mask::{AllOr, Mask};
 use vortex::scalar::{DecimalValue, Scalar};
 
 use crate::compact::compact;
+use crate::distinct::{self, Budget, Pairs};
 use crate::hooks::Fault;
 use crate::keys::{Numbered, number};
 use crate::local::read_error;
@@ -64,6 +65,8 @@ const MOMENTS_TILE: usize = 2048;
 const MANY_KEYS_ROWS: usize = 1024;
 /// Batches whose keys are being looked up. More take memory, but hardly less time.
 const WAITING: usize = 2;
+/// Columns whose distinct values are being added to their groups, with a bound for the same reason.
+const INSERTS: usize = 8;
 /// Rows of a batch that show whether its values often repeat.
 const REPEATS_SAMPLE: usize = 1024;
 /// Keys that are looked up at a time.
@@ -76,7 +79,7 @@ static DISTINCT_SEED: OnceLock<u64> = OnceLock::new();
 static DISTINCT_BYTES_HASHER: OnceLock<DefaultHashBuilder> = OnceLock::new();
 
 #[inline(always)]
-fn distinct_seed() -> u64 {
+pub fn distinct_seed() -> u64 {
     *DISTINCT_SEED.get_or_init(|| DefaultHashBuilder::default().hash_one(0u64))
 }
 
@@ -86,7 +89,7 @@ pub fn distinct_bytes_hasher() -> &'static DefaultHashBuilder {
 }
 
 #[inline(always)]
-fn mix_u64(k: u64, seed: u64) -> u64 {
+pub fn mix_u64(k: u64, seed: u64) -> u64 {
     let mut h = (k ^ seed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
@@ -316,8 +319,8 @@ pub fn fields(batch: ArrayRef, ctx: &mut ExecutionCtx) -> Result<Vec<ArrayRef>, 
 
 /// Estimated bytes that a hash set takes for one entry, whose free places it includes. An entry
 /// with bytes of its own also takes those.
-const DISTINCT_FIXED: i64 = 28;
-const DISTINCT_BYTES: i64 = 48;
+pub const DISTINCT_FIXED: i64 = 28;
+pub const DISTINCT_BYTES: i64 = 48;
 /// The same for the group of a key.
 const GROUP_FIXED: usize = 28;
 pub const GROUP_BYTES: usize = 56;
@@ -386,14 +389,6 @@ impl ByteArena {
 #[inline]
 pub fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
     hasher.hash_one(bytes)
-}
-
-#[inline]
-fn hash_group_bytes(hasher: &DefaultHashBuilder, group: u32, bytes: &[u8]) -> u64 {
-    let mut state = hasher.build_hasher();
-    state.write_u32(group);
-    state.write(bytes);
-    state.finish()
 }
 
 /// Direct-indexed lookup for small-range integer/bool keys, with seamless fallback to `HashMap`.
@@ -780,13 +775,7 @@ fn merge_fixed_shard(
 
 enum DistinctFixed {
     Single(ShardedFixed),
-    Grouped(HashSet<(u32, u64)>, Vec<u64>),
-}
-
-#[derive(Clone, Copy)]
-struct GroupArenaRef {
-    group: u32,
-    bytes: ArenaRef,
+    Grouped(Pairs<distinct::Fixed>),
 }
 
 struct BytesShard {
@@ -934,12 +923,7 @@ impl ShardedBytes {
 
 enum DistinctBytes {
     Single(ShardedBytes),
-    Grouped {
-        hasher: DefaultHashBuilder,
-        table: HashTable<GroupArenaRef>,
-        arena: ByteArena,
-        counts: Vec<u64>,
-    },
+    Grouped(Pairs<distinct::Bytes>),
 }
 
 impl DistinctBytes {
@@ -947,12 +931,7 @@ impl DistinctBytes {
         if single {
             Self::Single(ShardedBytes::new())
         } else {
-            Self::Grouped {
-                hasher: DefaultHashBuilder::default(),
-                table: HashTable::new(),
-                arena: ByteArena::default(),
-                counts: Vec::new(),
-            }
+            Self::Grouped(Pairs::new())
         }
     }
 
@@ -964,33 +943,6 @@ impl DistinctBytes {
         let hasher = distinct_bytes_hasher();
         let hash = hash_bytes(hasher, bytes);
         sharded.shards[distinct_shard(hash)].insert_with_hash(hash, bytes)
-    }
-
-    #[inline]
-    fn insert_grouped(&mut self, group: u32, bytes: &[u8]) -> Result<i64, Atom> {
-        let Self::Grouped {
-            hasher,
-            table,
-            arena,
-            counts,
-        } = self
-        else {
-            return Err(atoms::internal());
-        };
-        let hash = hash_group_bytes(hasher, group, bytes);
-        match table.entry(
-            hash,
-            |e| e.group == group && arena.get(e.bytes) == bytes,
-            |e| hash_group_bytes(hasher, e.group, arena.get(e.bytes)),
-        ) {
-            Entry::Occupied(_) => Ok(0),
-            Entry::Vacant(slot) => {
-                let r = arena.push(bytes)?;
-                slot.insert(GroupArenaRef { group, bytes: r });
-                counts[group as usize] += 1;
-                Ok(bytes.len() as i64 + DISTINCT_BYTES)
-            }
-        }
     }
 }
 
@@ -1397,13 +1349,13 @@ impl State {
                 DType::Bool(_) | DType::Primitive(..) => Ok(Self::DistinctFixed(if single {
                     DistinctFixed::Single(ShardedFixed::new())
                 } else {
-                    DistinctFixed::Grouped(HashSet::new(), Vec::new())
+                    DistinctFixed::Grouped(Pairs::new())
                 })),
                 DType::Extension(ext) if matches!(ext.storage_dtype(), DType::Primitive(..)) => {
                     Ok(Self::DistinctFixed(if single {
                         DistinctFixed::Single(ShardedFixed::new())
                     } else {
-                        DistinctFixed::Grouped(HashSet::new(), Vec::new())
+                        DistinctFixed::Grouped(Pairs::new())
                     }))
                 }
                 DType::Decimal(..) | DType::Utf8(_) | DType::Binary(_) => {
@@ -1469,10 +1421,8 @@ impl State {
             Self::DistinctFixed(DistinctFixed::Single(_))
             | Self::DistinctBytes(DistinctBytes::Single(_))
             | Self::SharedSamples(_) => {}
-            Self::DistinctFixed(DistinctFixed::Grouped(_, counts))
-            | Self::DistinctBytes(DistinctBytes::Grouped { counts, .. }) => {
-                counts.resize(groups, 0);
-            }
+            Self::DistinctFixed(DistinctFixed::Grouped(pairs)) => pairs.resize(groups),
+            Self::DistinctBytes(DistinctBytes::Grouped(pairs)) => pairs.resize(groups),
             Self::Samples(samples) => samples.resize(groups, Vec::new()),
             Self::Moments(moments) => moments.resize(groups, Moments::default()),
         }
@@ -1811,41 +1761,25 @@ fn update_fixed_extreme(
 
 #[allow(clippy::unnecessary_cast)]
 fn update_distinct_fixed(
-    distinct: &mut DistinctFixed,
+    sharded: &mut ShardedFixed,
     cells: &Cells,
     valid: &Mask,
-    groups: Option<&[u32]>,
     rows: usize,
 ) -> Result<i64, Atom> {
     let mut held = 0i64;
     macro_rules! feed {
-        ($encode:expr) => {
-            match (distinct, groups) {
-                (DistinctFixed::Single(sharded), None) => {
-                    let seed = distinct_seed();
-                    each_valid_row(valid, rows, |row| {
-                        let k = $encode(row);
-                        let h = mix_u64(k, seed);
-                        let shard = &mut sharded.shards[distinct_shard(h)];
-                        if let Entry::Vacant(slot) =
-                            shard.entry(h, |&x| x == k, |&x| mix_u64(x, seed))
-                        {
-                            slot.insert(k);
-                            held += DISTINCT_FIXED;
-                        }
-                    });
+        ($encode:expr) => {{
+            let seed = distinct_seed();
+            each_valid_row(valid, rows, |row| {
+                let k = $encode(row);
+                let h = mix_u64(k, seed);
+                let shard = &mut sharded.shards[distinct_shard(h)];
+                if let Entry::Vacant(slot) = shard.entry(h, |&x| x == k, |&x| mix_u64(x, seed)) {
+                    slot.insert(k);
+                    held += DISTINCT_FIXED;
                 }
-                (DistinctFixed::Grouped(seen, counts), Some(groups)) => {
-                    each_valid(valid, groups, |row, group| {
-                        if seen.insert((group as u32, $encode(row))) {
-                            counts[group] += 1;
-                            held += DISTINCT_FIXED;
-                        }
-                    });
-                }
-                _ => return Err(atoms::internal()),
-            }
-        };
+            });
+        }};
     }
     match cells {
         Cells::Bool(bits) => feed!(|row| u64::from(bits.value(row))),
@@ -2820,119 +2754,58 @@ impl Aggregate {
                     }
                 }
             }
-            State::DistinctFixed(distinct) => {
-                held += update_distinct_fixed(distinct, &column.cells, valid, groups, rows)?;
+            State::DistinctFixed(DistinctFixed::Single(sharded)) => {
+                held += update_distinct_fixed(sharded, &column.cells, valid, rows)?;
             }
-            State::DistinctBytes(distinct) => match &column.cells {
-                Cells::Bytes(strings) => match groups {
-                    None => {
-                        let mut err = None;
-                        each_valid_row(valid, rows, |row| {
-                            if err.is_none() {
-                                match distinct.insert_single(strings.get(row)) {
-                                    Ok(d) => held += d,
-                                    Err(e) => err = Some(e),
-                                }
-                            }
-                        });
-                        if let Some(e) = err {
-                            return Err(e);
+            State::DistinctFixed(DistinctFixed::Grouped(pairs)) => {
+                let groups = groups.ok_or_else(atoms::internal)?;
+                let budget = Budget::new(u64::MAX);
+                pairs.update(&column.cells, valid, groups, &Watch::new(None), &budget)?;
+                held += budget.held() as i64;
+            }
+            State::DistinctBytes(DistinctBytes::Grouped(pairs)) => {
+                let groups = groups.ok_or_else(atoms::internal)?;
+                let budget = Budget::new(u64::MAX);
+                pairs.update(&column.cells, valid, groups, &Watch::new(None), &budget)?;
+                held += budget.held() as i64;
+            }
+            State::DistinctBytes(distinct) => {
+                let mut err = None;
+                let mut insert = |bytes: &[u8]| {
+                    if err.is_none() {
+                        match distinct.insert_single(bytes) {
+                            Ok(d) => held += d,
+                            Err(e) => err = Some(e),
                         }
                     }
-                    Some(groups) => {
-                        let mut err = None;
-                        each_valid(valid, groups, |row, group| {
-                            if err.is_none() {
-                                match distinct.insert_grouped(group as u32, strings.get(row)) {
-                                    Ok(d) => held += d,
-                                    Err(e) => err = Some(e),
-                                }
-                            }
-                        });
-                        if let Some(e) = err {
-                            return Err(e);
-                        }
+                };
+                match &column.cells {
+                    Cells::Bytes(strings) => {
+                        each_valid_row(valid, rows, |row| insert(strings.get(row)));
                     }
-                },
-                Cells::Uuid(bytes) => {
-                    let raw = bytes.as_slice::<u8>();
-                    match groups {
-                        None => {
-                            let mut err = None;
+                    Cells::Uuid(bytes) => {
+                        let raw = bytes.as_slice::<u8>();
+                        each_valid_row(valid, rows, |row| insert(&raw[row * 16..row * 16 + 16]));
+                    }
+                    Cells::Decimal(dec) => {
+                        match_each_decimal_value_type!(dec.values_type(), |T| {
+                            let buf = dec.buffer::<T>();
+                            let slice = buf.as_slice();
                             each_valid_row(valid, rows, |row| {
-                                if err.is_none() {
-                                    match distinct.insert_single(&raw[row * 16..row * 16 + 16]) {
-                                        Ok(d) => held += d,
-                                        Err(e) => err = Some(e),
-                                    }
-                                }
+                                let wide = DecimalValue::from(slice[row])
+                                    .cast::<vortex::dtype::i256>()
+                                    .map(i256::from)
+                                    .unwrap_or(i256::ZERO);
+                                insert(&from_decimal(wide));
                             });
-                            if let Some(e) = err {
-                                return Err(e);
-                            }
-                        }
-                        Some(groups) => {
-                            let mut err = None;
-                            each_valid(valid, groups, |row, group| {
-                                if err.is_none() {
-                                    match distinct
-                                        .insert_grouped(group as u32, &raw[row * 16..row * 16 + 16])
-                                    {
-                                        Ok(d) => held += d,
-                                        Err(e) => err = Some(e),
-                                    }
-                                }
-                            });
-                            if let Some(e) = err {
-                                return Err(e);
-                            }
-                        }
+                        });
                     }
+                    _ => return Err(atoms::internal()),
                 }
-                Cells::Decimal(dec) => {
-                    let mut err = None;
-                    match_each_decimal_value_type!(dec.values_type(), |T| {
-                        let buf = dec.buffer::<T>();
-                        let slice = buf.as_slice();
-                        match groups {
-                            None => {
-                                each_valid_row(valid, rows, |row| {
-                                    if err.is_none() {
-                                        let wide = DecimalValue::from(slice[row])
-                                            .cast::<vortex::dtype::i256>()
-                                            .map(i256::from)
-                                            .unwrap_or(i256::ZERO);
-                                        let bytes = from_decimal(wide);
-                                        match distinct.insert_single(&bytes) {
-                                            Ok(d) => held += d,
-                                            Err(e) => err = Some(e),
-                                        }
-                                    }
-                                });
-                            }
-                            Some(groups) => {
-                                each_valid(valid, groups, |row, group| {
-                                    if err.is_none() {
-                                        let wide = DecimalValue::from(slice[row])
-                                            .cast::<vortex::dtype::i256>()
-                                            .map(i256::from)
-                                            .unwrap_or(i256::ZERO);
-                                        let bytes = from_decimal(wide);
-                                        match distinct.insert_grouped(group as u32, &bytes) {
-                                            Ok(d) => held += d,
-                                            Err(e) => err = Some(e),
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
+                if let Some(e) = err {
+                    return Err(e);
                 }
-                _ => return Err(atoms::internal()),
-            },
+            }
             State::Samples(samples) => {
                 held += match groups {
                     None => update_samples_single(&mut samples[0], &column.cells, valid, dtype)?,
@@ -3013,16 +2886,10 @@ impl Aggregate {
                 held += into.merge(more, watch)?;
             }
             (
-                State::DistinctFixed(DistinctFixed::Grouped(seen, counts)),
-                State::DistinctFixed(DistinctFixed::Grouped(more, _)),
+                State::DistinctFixed(DistinctFixed::Grouped(pairs)),
+                State::DistinctFixed(DistinctFixed::Grouped(more)),
             ) => {
-                for (group, cell) in more {
-                    let group = groups[group as usize];
-                    if seen.insert((group, cell)) {
-                        counts[group as usize] += 1;
-                        held += DISTINCT_FIXED;
-                    }
-                }
+                held += pairs.merge(&more, groups, watch)? as i64;
             }
             (
                 State::DistinctBytes(DistinctBytes::Single(into)),
@@ -3031,18 +2898,10 @@ impl Aggregate {
                 held += into.merge(more, watch)?;
             }
             (
-                State::DistinctBytes(dest @ DistinctBytes::Grouped { .. }),
-                State::DistinctBytes(DistinctBytes::Grouped {
-                    table: other_table,
-                    arena: other_arena,
-                    ..
-                }),
+                State::DistinctBytes(DistinctBytes::Grouped(pairs)),
+                State::DistinctBytes(DistinctBytes::Grouped(more)),
             ) => {
-                for entry in other_table {
-                    let group = groups[entry.group as usize];
-                    let bytes = other_arena.get(entry.bytes);
-                    held += dest.insert_grouped(group, bytes)?;
-                }
+                held += pairs.merge(&more, groups, watch)? as i64;
             }
             (State::Samples(samples), State::Samples(more)) => {
                 for (group, more) in pairs.zip(more) {
@@ -3082,17 +2941,21 @@ impl Aggregate {
                 Validity::NonNullable,
             )
             .into_array()),
-            State::DistinctFixed(DistinctFixed::Grouped(_, counts)) => {
-                Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
-            }
+            State::DistinctFixed(DistinctFixed::Grouped(pairs)) => Ok(PrimitiveArray::new(
+                Buffer::from(pairs.counts()),
+                Validity::NonNullable,
+            )
+            .into_array()),
             State::DistinctBytes(DistinctBytes::Single(sharded)) => Ok(PrimitiveArray::new(
                 Buffer::from(vec![sharded.len() as u64]),
                 Validity::NonNullable,
             )
             .into_array()),
-            State::DistinctBytes(DistinctBytes::Grouped { counts, .. }) => {
-                Ok(PrimitiveArray::new(Buffer::from(counts), Validity::NonNullable).into_array())
-            }
+            State::DistinctBytes(DistinctBytes::Grouped(pairs)) => Ok(PrimitiveArray::new(
+                Buffer::from(pairs.counts()),
+                Validity::NonNullable,
+            )
+            .into_array()),
             State::Integers(accs) => {
                 let len = accs.len();
                 let signed = known()?.is_signed_int();
@@ -3816,6 +3679,48 @@ struct Groups {
     /// Estimated bytes held, and the limits on groups and bytes.
     held: u64,
     limits: (u64, u64),
+    /// Where distinct values are added, if not here.
+    inserts: Option<Inserts>,
+}
+
+/// Distinct values that other workers add to their groups while the next batches are numbered.
+struct Inserts {
+    watch: Arc<Watch>,
+    budget: Arc<Budget>,
+    /// Each keeps the columns of its batch until it is done.
+    tasks: VecDeque<JoinHandle<Result<(), Atom>>>,
+}
+
+impl Inserts {
+    /// Starts to add the `valid` values of a column. Returns false if they are too few for that,
+    /// or if the state is another one.
+    fn start(
+        &mut self,
+        state: &State,
+        column: &Column,
+        valid: &Mask,
+        groups: &Arc<Vec<u32>>,
+    ) -> bool {
+        macro_rules! start {
+            ($pairs:expr) => {{
+                let (pairs, cells, groups) = ($pairs.clone(), column.cells.clone(), groups.clone());
+                let valid = &column.valid & valid;
+                let (watch, budget) = (self.watch.clone(), self.budget.clone());
+                self.tasks.push_back(tokio::spawn(async move {
+                    pairs.update(&cells, &valid, &groups, &watch, &budget)
+                }));
+            }};
+        }
+        if valid.true_count() < MANY_KEYS_ROWS {
+            return false;
+        }
+        match state {
+            State::DistinctFixed(DistinctFixed::Grouped(pairs)) => start!(pairs),
+            State::DistinctBytes(DistinctBytes::Grouped(pairs)) => start!(pairs),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl Groups {
@@ -3909,6 +3814,7 @@ impl Groups {
             aggregates,
             held: 0,
             limits,
+            inserts: None,
         };
         groups.resize();
         Ok(groups)
@@ -4159,8 +4065,8 @@ impl Groups {
                 .map(|aggregate| {
                     let grouped = matches!(
                         aggregate.state,
-                        State::DistinctFixed(DistinctFixed::Grouped(..))
-                            | State::DistinctBytes(DistinctBytes::Grouped { .. })
+                        State::DistinctFixed(DistinctFixed::Grouped(_))
+                            | State::DistinctBytes(DistinctBytes::Grouped(_))
                     );
                     let (input, _) = aggregate.input.as_ref().filter(|_| grouped)?;
                     Some((*input, aggregate.filter))
@@ -4254,21 +4160,50 @@ impl Groups {
             }
             (groups, _) => groups,
         };
+        let numbers = numbers.map(Arc::new);
         for (place, aggregate) in self.aggregates.iter_mut().enumerate() {
             if merged[place] {
+                continue;
+            }
+            let distinct = distinct.get(place).and_then(Option::as_ref);
+            if let (Some(inserts), Some(numbers), Some(valid), Some((input, _))) =
+                (&mut self.inserts, &numbers, distinct, &aggregate.input)
+                && let Some(column) = &columns[*input]
+                && inserts.start(&aggregate.state, column, valid, numbers)
+            {
                 continue;
             }
             let inputs = Inputs {
                 columns: &columns,
                 arrays: &arrays,
                 masks: &masks,
-                distinct: distinct.get(place).and_then(Option::as_ref),
+                distinct,
                 rows,
             };
-            let held = aggregate.update(inputs, numbers.as_deref(), ctx)?;
+            let numbers = numbers.as_ref().map(|numbers| numbers.as_slice());
+            let held = aggregate.update(inputs, numbers, ctx)?;
             self.held = self.held.saturating_add_signed(held);
         }
         self.check()
+    }
+
+    /// Waits until at most `left` of the inserts still run.
+    async fn settle(&mut self, left: usize) -> Result<(), Atom> {
+        let Some(inserts) = &mut self.inserts else {
+            return Ok(());
+        };
+        inserts.budget.set_rest(self.held)?;
+        while inserts.tasks.len() > left
+            && let Some(task) = inserts.tasks.pop_front()
+        {
+            task.await.map_err(|_| atoms::internal())??;
+        }
+        if left == 0 {
+            self.held = self.held.saturating_add(inserts.budget.held());
+            self.inserts = None;
+            self.check()?;
+        }
+        Ok(())
     }
 
     /// Adds the groups of a later part of the data.
@@ -5268,6 +5203,11 @@ fn scan_group(
             }
             ParallelMode::Ordered if workers > 1 => {
                 let needs = Arc::new(groups.needs());
+                groups.inserts = Some(Inserts {
+                    watch: watch.clone(),
+                    budget: Arc::new(Budget::new(limits.1)),
+                    tasks: VecDeque::new(),
+                });
                 let text = match &groups.index {
                     Index::Bytes(index) => Some(index.text),
                     _ => None,
@@ -5337,6 +5277,9 @@ fn scan_group(
                         let copy = groups.receive(lookups, batch, &watch, &mut ctx).await?;
                         copies.extend(copy);
                     }
+                    groups
+                        .settle(if left == 0 { 0 } else { workers.min(INSERTS) })
+                        .await?;
                     // Each keeps its batch until it is done.
                     while copies.len() > left
                         && let Some(copy) = copies.pop_front()
