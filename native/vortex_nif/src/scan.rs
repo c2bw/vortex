@@ -328,31 +328,23 @@ impl Plan {
         let filter = self.filter.as_ref();
         let limit = self.limit.unwrap_or(u64::MAX);
         let session = filter.is_some().then(|| file.session().clone());
-        let splits = Splits::new(
-            readers,
-            filter,
-            projection,
-            range,
-            ahead,
-            move |mut batch| {
-                if batch.len() as u64 > limit {
-                    batch = batch.slice(0..limit as usize)?;
+        let cutting = file.session().clone();
+        let splits = Splits::new(readers, filter, projection, range, ahead, move |batch| {
+            let batch = engine::cut(&cutting, batch, limit)?;
+            // Filtered rows may keep far more memory alive than they need, and they are decoded
+            // here, on the workers. Others are decoded as they are taken, or those that wait
+            // could take much more memory than their part of the file.
+            match &session {
+                Some(session) => {
+                    let (batch, bytes) = compact_sparse_with_bytes(session, batch)?;
+                    Block::new(batch, bytes, max_bytes).settled(max_rows, max_bytes, session)
                 }
-                // Filtered rows may keep far more memory alive than they need, and they are decoded
-                // here, on the workers. Others are decoded as they are taken, or those that wait
-                // could take much more memory than their part of the file.
-                match &session {
-                    Some(session) => {
-                        let (batch, bytes) = compact_sparse_with_bytes(session, batch)?;
-                        Block::new(batch, bytes, max_bytes).settled(max_rows, max_bytes, session)
-                    }
-                    None => {
-                        let bytes = batch.nbytes();
-                        Ok(Block::new(batch, bytes, max_bytes))
-                    }
+                None => {
+                    let bytes = batch.nbytes();
+                    Ok(Block::new(batch, bytes, max_bytes))
                 }
-            },
-        );
+            }
+        });
         Ok((splits, pace))
     }
 }

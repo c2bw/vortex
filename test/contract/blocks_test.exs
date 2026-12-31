@@ -106,6 +106,29 @@ defmodule Vortex.BlocksTest do
     assert Enum.flat_map(batches, &Array.to_columns!(&1)["t"]) == text
   end
 
+  test "what a limit cuts from filtered rows stays encoded" do
+    # Decoded, 5,000 of these rows take 45 KB, and more with the text.
+    count = 60_000
+    small = Enum.map(1..count, &rem(&1 * 7, 50))
+    host = Enum.map(1..count, &"the host with number #{rem(&1, 23)}")
+    file = open(id: Enum.to_list(1..count), n: small, host: host)
+    query = file |> Vortex.filter(Vortex.expr(id > 10)) |> Vortex.select([:n, :host])
+
+    cut = [
+      Vortex.collect!(Vortex.limit(query, 5_000)),
+      Array.concat!(batches(Vortex.limit(query, 5_000), []))
+    ]
+
+    for rows <- cut do
+      assert rows.nbytes < 20_000
+
+      assert Array.to_columns!(rows) == %{
+               "n" => Enum.slice(small, 10, 5_000),
+               "host" => Enum.slice(host, 10, 5_000)
+             }
+    end
+  end
+
   describe "a range of a block" do
     setup do
       text = for _ <- 1..(2 * @rows), do: noise(1_000)

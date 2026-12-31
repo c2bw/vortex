@@ -10,6 +10,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use vortex::VortexSessionDefault;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::stream::{ArrayStream, ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{Buffer, ByteBuffer, ByteBufferMut};
@@ -557,14 +558,19 @@ fn limited_splits(
         range,
         ahead,
         move |batch| {
-            let batch = if batch.len() as u64 > limit {
-                batch.slice(0..limit as usize)?
-            } else {
-                batch
-            };
+            let batch = cut(&session, batch, limit)?;
             compact_sparse_with_bytes(&session, batch)
         },
     )
+}
+
+/// The first `rows` rows of a batch, as their encodings store them. Without that step, encoded
+/// rows count with all that they were cut from, and are decoded because of it.
+pub fn cut(session: &VortexSession, batch: ArrayRef, rows: u64) -> VortexResult<ArrayRef> {
+    if batch.len() as u64 <= rows {
+        return Ok(batch);
+    }
+    batch.slice(0..rows as usize)?.optimize_ctx(session)
 }
 
 /// The first `rows` rows of a batch and their bytes.
@@ -576,7 +582,7 @@ pub fn first_rows(
     if batch.len() as u64 <= rows {
         return Ok((batch, bytes));
     }
-    compact_sparse_with_bytes(session, batch.slice(0..rows as usize)?)
+    compact_sparse_with_bytes(session, cut(session, batch, rows)?)
 }
 
 /// The count of the `scan_count` NIF, for Layer B.
