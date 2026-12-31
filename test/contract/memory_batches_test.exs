@@ -296,9 +296,7 @@ defmodule Vortex.MemoryBatchesTest do
     assert Array.sort!(table, "k").nbytes < 100_000_000
   end
 
-  test "sort puts the rows of up to 16 columns in place, and a write those of any", %{
-    tmp_dir: dir
-  } do
+  test "sort puts the rows of up to 16 columns in place", %{tmp_dir: dir} do
     count = 70_000
     numbers = Enum.map(1..count, &rem(&1 * 7_919, count))
     nullable = Enum.map(numbers, &if(rem(&1, 5) > 0, do: &1))
@@ -335,6 +333,51 @@ defmodule Vortex.MemoryBatchesTest do
                  Enum.map(0..(count - 1), &if(rem(&1, 5) > 0, do: "a longer text #{&1}"))
 
         assert Array.to_columns!(Vortex.read!(path), max_bytes: 1_000_000_000) == columns
+      end
+    end
+  end
+
+  test "sorted lists of a fixed size are in place too, and written in order", %{tmp_dir: dir} do
+    count = 70_000
+    numbers = Enum.map(1..count, &rem(&1 * 7_919, count))
+    uuid = &("00000000-0000-0000-0000-" <> String.pad_leading("#{&1}", 12, "0"))
+    pairs = Enum.map(numbers, &[&1, -&1])
+    structs = Enum.map(numbers, &[%{"a" => &1, "b" => "a longer inner text #{&1}"}])
+
+    own = [
+      {"k", numbers},
+      {"u", Array.from_list!(Enum.map(numbers, uuid), dtype: :uuid)},
+      {"v", Array.from_list!(pairs, dtype: {:fixed_size_list, :i64, 2})},
+      {"n",
+       Array.from_list!(Enum.map(numbers, &if(rem(&1, 5) > 0, do: uuid.(&1))),
+         dtype: {:nullable, :uuid}
+       )},
+      {"s",
+       Array.from_list!(structs, dtype: {:fixed_size_list, {:struct, [a: :i64, b: :utf8]}, 1})}
+    ]
+
+    for others <- [0, 16] do
+      table = Array.from_columns!(own ++ for(i <- 1..others//1, do: {"c#{i}", numbers}))
+      sorted = Array.sort!(table, "k")
+      path = Path.join(dir, "lists-#{others}.vortex")
+
+      # The elements alone, without the numbers of the rows they would be taken from.
+      if others == 0 do
+        assert Array.child!(sorted, "u").nbytes == count * 16
+        assert Array.child!(sorted, "v").nbytes == count * 16
+      end
+
+      assert :ok = Vortex.write(path, sorted)
+
+      for result <- [sorted, Vortex.read!(path)] do
+        columns = Array.to_columns!(result, max_bytes: 1_000_000_000)
+        assert columns["k"] == Enum.to_list(0..(count - 1))
+        assert columns["u"] == Enum.map(0..(count - 1), uuid)
+        assert columns["n"] == Enum.map(0..(count - 1), &if(rem(&1, 5) > 0, do: uuid.(&1)))
+        assert columns["v"] == Enum.map(0..(count - 1), &[&1, -&1])
+
+        assert columns["s"] ==
+                 Enum.map(0..(count - 1), &[%{"a" => &1, "b" => "a longer inner text #{&1}"}])
       end
     end
   end

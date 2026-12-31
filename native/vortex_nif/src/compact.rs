@@ -13,6 +13,7 @@ use vortex::array::arrays::listview::{
     ListViewArraySlotsExt, ListViewDataParts, ListViewRebuildMode,
 };
 use vortex::array::arrays::primitive::PrimitiveDataParts;
+use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::struct_::StructDataParts;
 use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
 use vortex::array::arrays::varbinview::VarBinViewDataParts;
@@ -557,6 +558,23 @@ pub fn compact_gathered(array: Canonical, ctx: &mut ExecutionCtx) -> VortexResul
             let elements = compact_gathered(elements.execute::<Canonical>(ctx)?, ctx)?;
             let validity = compact_validity(validity, ctx)?;
             Ok(FixedSizeListArray::try_new(elements, size, validity, len)?.into_array())
+        }
+        // These are the elements of lists of a fixed size, whose own values are not in place yet.
+        Canonical::Struct(array) => {
+            let fields = array
+                .iter_unmasked_fields()
+                .map(|field| compact_gathered(field.clone().execute::<Canonical>(ctx)?, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let names = array.names().clone();
+            let (len, validity) = (array.len(), array.validity()?);
+            let validity = compact_validity(validity, ctx)?;
+            StructArray::try_new(names, fields, len, validity).map(IntoArray::into_array)
+        }
+        Canonical::Extension(array) => {
+            let storage = array.storage_array().clone().execute::<Canonical>(ctx)?;
+            let storage = compact_gathered(storage, ctx)?;
+            let dtype = array.ext_dtype().clone();
+            ExtensionArray::try_new(dtype, storage).map(IntoArray::into_array)
         }
         other => {
             let session = ctx.session().clone();

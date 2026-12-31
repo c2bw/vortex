@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use rustler::{Atom, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tempfile::{NamedTempFile, TempPath};
-use vortex::array::VortexSessionExecute;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::file::Writer as VortexWriter;
@@ -13,7 +12,7 @@ use vortex::io::{IoBuf, VortexWrite};
 
 use crate::hooks::{self, Fault, Stage};
 use crate::policy::{self, Policy};
-use crate::{Array, atoms, convert, engine, local, local::io_error, order, request, stats};
+use crate::{Array, atoms, convert, engine, local::io_error, request, stats};
 
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -279,24 +278,11 @@ fn writer_append(
         if hooks::fault(Fault::Append) {
             return Err(atoms::io());
         }
-        match order::scattered_ranges(&array.0) {
-            None => stage.writer.push(array.0.clone()).await,
-            Some(ranges) => {
-                let session = &request::executor()?.session;
-                let mut written = Ok(());
-                for range in ranges {
-                    let mut ctx = session.create_execution_ctx();
-                    let part = order::placed_range(&array.0, range, &mut ctx);
-                    drop(ctx);
-                    written = stage.writer.push(part.map_err(local::read_error)?).await;
-                    if written.is_err() {
-                        break;
-                    }
-                }
-                written
-            }
-        }
-        .map_err(|_| atoms::io())?;
+        stage
+            .writer
+            .push(array.0.clone())
+            .await
+            .map_err(|_| atoms::io())?;
         lease.complete(State::Open(stage))?;
         Ok(atoms::ok())
     })

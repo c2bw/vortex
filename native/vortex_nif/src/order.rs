@@ -11,11 +11,13 @@ use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
+use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbinview::{BinaryView, VarBinViewDataParts};
 use vortex::array::arrays::{
     Chunked, ChunkedArray, Constant, ConstantArray, Dict, DictArray, Extension, ExtensionArray,
-    PrimitiveArray, Struct, StructArray, VarBinView, VarBinViewArray,
+    FixedSizeList, FixedSizeListArray, PrimitiveArray, Struct, StructArray, VarBinView,
+    VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
 use vortex::array::scalar_fn::builtin::cast::Cast;
@@ -24,10 +26,10 @@ use vortex::array::scalar_fn::builtin::operators::{CompareMode, CompareOperator,
 use vortex::array::scalar_fn::builtin::pack::Pack;
 use vortex::array::validity::Validity;
 use vortex::array::{
-    AnyCanonical, ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
+    ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
     match_each_integer_ptype, match_each_signed_integer_ptype, match_each_unsigned_integer_ptype,
 };
-use vortex::buffer::{Buffer, ByteBuffer};
+use vortex::buffer::{Alignment, Buffer, ByteBuffer, ByteBufferMut};
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::VortexResult;
@@ -1057,77 +1059,6 @@ fn gather_text(array: ArrayRef, crew: &Crew, ctx: &mut ExecutionCtx) -> Result<A
     Ok(text.into_array())
 }
 
-/// Rows, and bytes of them, that a writer puts in place at once.
-const WRITTEN_ROWS: usize = 65_536;
-const WRITTEN_BYTES: u64 = 64 * 1024 * 1024;
-
-/// The ranges of rows in which to write a table whose columns are the rows of others in another
-/// order, as those of a wide sorted table are. The writer reads its input several times, and would
-/// gather the same rows each time. Returns `None` if the table can be written as it is.
-pub fn scattered_ranges(table: &ArrayRef) -> Option<Vec<Range<usize>>> {
-    let rows = table.len();
-    if !is_scattered(table, rows) {
-        return None;
-    }
-    let row = decoded_bytes(table).div_ceil(rows.max(1) as u64).max(1);
-    let most = usize::try_from(WRITTEN_BYTES / row).unwrap_or(WRITTEN_ROWS);
-    let step = most.clamp(8192, WRITTEN_ROWS);
-    let ranges = (0..rows).step_by(step);
-    Some(ranges.map(|row| row..rows.min(row + step)).collect())
-}
-
-/// Whether `array`, a column of a table with this many rows, picks them out of decoded values. A
-/// dictionary has fewer values.
-fn is_scattered(array: &ArrayRef, rows: usize) -> bool {
-    if let Some(picked) = array.as_opt::<Dict>() {
-        return picked.values().len() >= rows && picked.values().is::<AnyCanonical>();
-    }
-    if let Some(extension) = array.as_opt::<Extension>() {
-        return is_scattered(extension.storage_array(), rows);
-    }
-    array.as_opt::<Struct>().is_some_and(|table| {
-        table
-            .iter_unmasked_fields()
-            .any(|field| is_scattered(field, rows))
-    })
-}
-
-/// The rows of a range from `scattered_ranges`, with the scattered columns in place.
-pub fn placed_range(
-    table: &ArrayRef,
-    range: Range<usize>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let part = crate::nesting::slice(table, range)?;
-    let part = part.execute::<Canonical>(ctx)?.into_array();
-    place_scattered(&part, table.len(), ctx)
-}
-
-fn place_scattered(
-    array: &ArrayRef,
-    rows: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    if !is_scattered(array, rows) {
-        return Ok(array.clone());
-    }
-    if let Some(extension) = array.as_opt::<Extension>() {
-        let storage = place_scattered(extension.storage_array(), rows, ctx)?;
-        let dtype = extension.ext_dtype().clone();
-        return Ok(ExtensionArray::try_new(dtype, storage)?.into_array());
-    }
-    if let Some(table) = array.as_opt::<Struct>() {
-        let fields = table
-            .iter_unmasked_fields()
-            .map(|field| place_scattered(field, rows, ctx))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let names = table.names().clone();
-        return StructArray::try_new(names, fields, array.len(), array.validity()?)
-            .map(IntoArray::into_array);
-    }
-    Ok(array.clone().execute::<Canonical>(ctx)?.into_array())
-}
-
 /// Whether the columns or values of `array` are not at hand until it is decoded.
 fn in_parts(array: &ArrayRef) -> bool {
     array.is::<Chunked>() || (matches!(array.dtype(), DType::Struct(..)) && !array.is::<Struct>())
@@ -1165,8 +1096,48 @@ fn gather_column(
         return StructArray::try_new(names, fields, rows.len(), validity)
             .map(IntoArray::into_array);
     }
+    if let Some(lists) = values.as_opt::<FixedSizeList>()
+        && let Some(gathered) = gather_blocks(&lists, rows, ctx)?
+    {
+        return Ok(gathered);
+    }
     let gathered = values.take(rows.clone())?;
     compact_gathered(gathered.execute::<Canonical>(ctx)?, ctx)
+}
+
+/// Copies the numbers of each list at once, such as the bytes of a UUID. A `take` moves them one
+/// by one, which takes longer than the sort. Returns `None` for elements that are not plain numbers.
+fn gather_blocks(
+    lists: &ArrayView<'_, FixedSizeList>,
+    rows: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let (elements, size) = (lists.elements(), lists.list_size());
+    let DType::Primitive(ptype, Nullability::NonNullable) = *elements.dtype() else {
+        return Ok(None);
+    };
+    let width = size as usize * ptype.byte_width();
+    if width == 0 {
+        return Ok(None);
+    }
+    // They often are in chunks.
+    let numbers = elements.clone().execute::<PrimitiveArray>(ctx)?;
+    let Some(bytes) = numbers.buffer_handle().as_host_opt() else {
+        return Ok(None);
+    };
+    let picked = rows.clone().execute::<PrimitiveArray>(ctx)?;
+    let mut placed =
+        ByteBufferMut::with_capacity_aligned(rows.len() * width, Alignment::DEFAULT_ALIGNMENT);
+    match_each_unsigned_integer_ptype!(picked.ptype(), |T| {
+        for &row in picked.as_slice::<T>() {
+            let start = row as usize * width;
+            placed.extend_from_slice(&bytes[start..start + width]);
+        }
+    });
+    let elements = PrimitiveArray::from_byte_buffer(placed.freeze(), ptype, Validity::NonNullable);
+    let validity = compact_validity(lists.validity()?.take(rows)?, ctx)?;
+    FixedSizeListArray::try_new(elements.into_array(), size, validity, rows.len())
+        .map(|lists| Some(lists.into_array()))
 }
 
 /// Fallback for arrays exceeding `u32::MAX` rows.
