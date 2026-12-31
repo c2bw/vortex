@@ -15,7 +15,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use vortex::array::stream::SendableArrayStream;
 use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
 use vortex::dtype::Nullability;
-use vortex::expr::{BoundExpression, bound::pack as bound_pack, root};
+use vortex::expr::{BoundExpression, bound::and as bound_and, bound::pack as bound_pack, root};
 use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 
@@ -178,6 +178,29 @@ impl Plan {
         })
     }
 
+    /// This plan for only the rows that also match `filter`, which is bound to the file.
+    pub fn narrowed(&self, filter: BoundExpression) -> ResourceArc<Self> {
+        let filter = match self.filter.clone() {
+            Some(other) => bound_and(other, filter),
+            None => filter,
+        };
+        ResourceArc::new(Self {
+            file: self.file.clone(),
+            filter: Some(filter),
+            projection: self.projection.clone(),
+            range: self.range.clone(),
+            limit: self.limit,
+            column: self.column.clone(),
+            columns: self.columns.clone(),
+            _tracked: stats::Tracked::new(stats::Kind::Plan),
+        })
+    }
+
+    /// The rows of the file that this plan looks at, before its filter.
+    pub fn rows(&self, file: &VortexFile) -> Range<u64> {
+        self.range.clone().unwrap_or(0..file.row_count())
+    }
+
     /// The field whose values this plan selects in full, if it is that simple.
     pub fn whole_column(&self) -> Option<&str> {
         self.is_whole().then_some(self.column.as_deref()).flatten()
@@ -199,11 +222,22 @@ impl Plan {
         count_only: bool,
         max_splits_in_flight: Option<usize>,
     ) -> Result<SendableArrayStream, Atom> {
+        self.stream_of(file, self.range.as_ref(), count_only, max_splits_in_flight)
+    }
+
+    /// Like `stream`, for `range` instead of the range of the plan.
+    pub fn stream_of(
+        &self,
+        file: &VortexFile,
+        range: Option<&Range<u64>>,
+        count_only: bool,
+        max_splits_in_flight: Option<usize>,
+    ) -> Result<SendableArrayStream, Atom> {
         engine::scan_stream(
             file,
             self.filter.as_ref(),
             &self.projection,
-            self.range.as_ref(),
+            range,
             self.limit,
             count_only,
             max_splits_in_flight,

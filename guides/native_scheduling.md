@@ -29,6 +29,7 @@ message.
 | `limiter_new`, `limiter_stats`, `limiter_acquire`, `permit_release` | Semaphore and counter updates; waiting happens on the async runtime |
 | `cursor_stop`, `writer_state`, `storage_stats`, `storage_credentials` | One mutex held for a state transition; no I/O while held |
 | `ipc_decoder_open` | Allocates an empty decoder |
+| `top_shared` | Allocates an empty bound |
 | `test_barrier_arm`, `test_barrier_release`, `test_barrier_reset` | Internal test hooks; one mutex, no allocation proportional to input |
 
 ## Dirty schedulers

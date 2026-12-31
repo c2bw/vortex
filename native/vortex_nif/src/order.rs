@@ -1,6 +1,9 @@
 //! Sorting, and the first rows of a query in an order.
 
 use std::cmp::Ordering;
+use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_buffer::i256;
@@ -11,7 +14,9 @@ use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::{
     Chunked, ChunkedArray, ConstantArray, PrimitiveArray, Struct, StructArray,
 };
+use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::array::scalar_fn::builtin::get_item::GetItem;
+use vortex::array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex::array::scalar_fn::builtin::pack::Pack;
 use vortex::array::validity::Validity;
 use vortex::array::{
@@ -21,13 +26,15 @@ use vortex::array::{
 };
 use vortex::buffer::Buffer;
 use vortex::dtype::half::f16;
-use vortex::dtype::{DType, PType};
+use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::VortexResult;
-use vortex::expr::BoundExpression;
+use vortex::expr::{BoundExpression, bound};
+use vortex::extension::datetime::AnyTemporal;
 use vortex::file::VortexFile;
+use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::mask::Mask;
-use vortex::scalar::DecimalValue;
+use vortex::scalar::{DecimalValue, Scalar};
 use vortex::session::VortexSession;
 
 use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
@@ -1353,6 +1360,7 @@ enum Cutoff {
     Multi(Vec<CutoffVal>),
 }
 
+#[derive(Clone)]
 enum CutoffVal {
     Null,
     Fixed(u64),
@@ -1394,26 +1402,29 @@ fn extract_cutoff(
     let vals = cols
         .iter()
         .zip(descending)
-        .map(|(col, &desc)| {
-            if !col.valid.value(0) {
-                return CutoffVal::Null;
-            }
-            match &col.cells {
-                Cells::Bool(_) | Cells::Primitive(_) => {
-                    let flip = if desc { u64::MAX } else { 0 };
-                    CutoffVal::Fixed(col.cells.fixed_at(0) ^ flip)
-                }
-                Cells::Decimal(_) => CutoffVal::Wide(col.cells.wide_at(0)),
-                Cells::Uuid(_) => {
-                    let mut u = [0u8; 16];
-                    u.copy_from_slice(col.cells.uuid_at(0));
-                    CutoffVal::Uuid(u)
-                }
-                Cells::Bytes(strings) => CutoffVal::Bytes(strings.get(0).into()),
-            }
-        })
+        .map(|(col, &desc)| cutoff_value(col, desc))
         .collect();
     Ok(Cutoff::Multi(vals))
+}
+
+/// The value of a column with one row.
+fn cutoff_value(col: &Column, desc: bool) -> CutoffVal {
+    if !col.valid.value(0) {
+        return CutoffVal::Null;
+    }
+    match &col.cells {
+        Cells::Bool(_) | Cells::Primitive(_) => {
+            let flip = if desc { u64::MAX } else { 0 };
+            CutoffVal::Fixed(col.cells.fixed_at(0) ^ flip)
+        }
+        Cells::Decimal(_) => CutoffVal::Wide(col.cells.wide_at(0)),
+        Cells::Uuid(_) => {
+            let mut u = [0u8; 16];
+            u.copy_from_slice(col.cells.uuid_at(0));
+            CutoffVal::Uuid(u)
+        }
+        Cells::Bytes(strings) => CutoffVal::Bytes(strings.get(0).into()),
+    }
 }
 
 #[inline]
@@ -1557,6 +1568,11 @@ impl Best {
             waiting: Vec::new(),
             patience: count,
         })
+    }
+
+    /// Whether rows are compared by `key`, their first key, alone, and it is a number.
+    fn by_number(&self, key: &BoundExpression) -> bool {
+        self.descending.len() == 1 && is_fixed_dtype(key.dtype())
     }
 
     /// Filters a sorted later `part` against the current cutoff and adds any surviving prefix.
@@ -1726,10 +1742,12 @@ impl Best {
         &mut self,
         plan: &Plan,
         file: &VortexFile,
+        range: &Range<u64>,
+        thresholds: Option<&Thresholds>,
         watch: &Arc<Watch>,
         session: &VortexSession,
-        ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
+        let ctx = &mut session.create_execution_ctx();
         let workers = tokio::runtime::Handle::current()
             .metrics()
             .num_workers()
@@ -1740,7 +1758,7 @@ impl Best {
         let cutoff = Arc::new(RwLock::new(self.cutoff.clone()));
         let latest = cutoff.clone();
         let mut parts = plan
-            .stream(file, false, Some(workers))?
+            .stream_of(file, Some(range), false, Some(workers))?
             .map(|batch| {
                 let (watch, session) = (watch.clone(), session.clone());
                 let (descending, latest) = (descending.clone(), latest.clone());
@@ -1763,12 +1781,44 @@ impl Best {
         while let Some(part) = parts.next().await {
             watch.begin(Fault::SlowBatch)?;
             if let Some(part) = part? {
+                let before = self.cutoff.clone();
                 self.add_part(part, watch, session, ctx)?;
-                *cutoff.write().unwrap_or_else(PoisonError::into_inner) = self.cutoff.clone();
+                if self.cutoff.as_ref().map(Arc::as_ptr) != before.as_ref().map(Arc::as_ptr) {
+                    *cutoff.write().unwrap_or_else(PoisonError::into_inner) = self.cutoff.clone();
+                    if let Some(thresholds) = thresholds
+                        && let Some(bound) = self.bound(ctx)?
+                    {
+                        thresholds.improve(bound);
+                    }
+                }
+            }
+            if let Some(thresholds) = thresholds {
+                thresholds.refresh();
             }
         }
         drop(parts);
         self.settle(watch, session, ctx)
+    }
+
+    /// The first key of the last of `count` rows that are held, unless it is null.
+    fn bound(&self, ctx: &mut ExecutionCtx) -> Result<Option<Bound>, Atom> {
+        let Some(held) = self.held.as_ref().filter(|_| self.cutoff.is_some()) else {
+            return Ok(None);
+        };
+        let last = self.count - 1;
+        let last = held.keys.slice(last..last + 1).map_err(read_error)?;
+        let first = fields(last, ctx)?;
+        let first = first.first().ok_or_else(atoms::internal)?;
+        let column = Column::read(first.clone(), ctx)?;
+        Ok(match cutoff_value(&column, self.descending[0]) {
+            CutoffVal::Null => None,
+            key => Some(Bound {
+                key,
+                scalar: first.execute_scalar(0, ctx).map_err(read_error)?,
+                // Of rows with the same single key, the earlier ones win.
+                strict: self.descending.len() == 1,
+            }),
+        })
     }
 
     /// Replaces the positions of the rows that are held by the rows.
@@ -1893,6 +1943,289 @@ fn prefilter(
     )))
 }
 
+/// The first key of a row that `count` others are as good as.
+#[derive(Clone)]
+struct Bound {
+    key: CutoffVal,
+    scalar: Scalar,
+    /// Whether rows with the same first key lose too.
+    strict: bool,
+}
+
+/// The best bound so far on the first key of the rows that are still wanted. As the filter of a
+/// scan, it keeps blocks from being read whose statistics rule them out.
+struct Threshold {
+    descending: bool,
+    bound: RwLock<Option<Bound>>,
+    /// Counts the changes of `bound`.
+    generation: AtomicU64,
+}
+
+impl Threshold {
+    fn new(descending: bool) -> Self {
+        Self {
+            descending,
+            bound: RwLock::new(None),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn bound(&self) -> Option<Bound> {
+        self.bound
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Takes over `new` if it rules out more.
+    fn improve(&self, new: Bound) {
+        let mut bound = self.bound.write().unwrap_or_else(PoisonError::into_inner);
+        let better = match &*bound {
+            None => true,
+            Some(old) => match compare_values(&new.key, &old.key, self.descending) {
+                Some(Ordering::Less) => true,
+                Some(Ordering::Equal) => new.strict && !old.strict,
+                _ => false,
+            },
+        };
+        if better {
+            *bound = Some(new);
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// Which of two values of a key comes first, or `None` for values of different types.
+fn compare_values(a: &CutoffVal, b: &CutoffVal, descending: bool) -> Option<Ordering> {
+    let order = match (a, b) {
+        // These are flipped already.
+        (CutoffVal::Fixed(a), CutoffVal::Fixed(b)) => return Some(a.cmp(b)),
+        (CutoffVal::Wide(a), CutoffVal::Wide(b)) => a.cmp(b),
+        (CutoffVal::Bytes(a), CutoffVal::Bytes(b)) => a.cmp(b),
+        _ => return None,
+    };
+    Some(if descending { order.reverse() } else { order })
+}
+
+impl fmt::Debug for Threshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for Threshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("threshold")
+    }
+}
+
+impl DynamicExpressionSource for Threshold {
+    fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let Some(Bound { scalar, strict, .. }) = self.bound() else {
+            return Ok(bound::lit(true));
+        };
+        let key = bound::get_item(
+            input_field_name(0),
+            BoundExpression::new_root(scope.clone()),
+        );
+        if !key.dtype().eq_ignore_nullability(scalar.dtype()) {
+            return Ok(bound::lit(true));
+        }
+        let operator = match (self.descending, strict) {
+            (true, true) => CompareOperator::Gt,
+            (true, false) => CompareOperator::Gte,
+            (false, true) => CompareOperator::Lt,
+            (false, false) => CompareOperator::Lte,
+        };
+        // The order of `from_float`: one zero, and one NaN that comes last.
+        let mode = CompareMode::new(FloatOrder::Canonical).for_dtype(scalar.dtype());
+        Ok(bound::compare_with_mode(
+            operator,
+            mode,
+            key,
+            bound::lit(scalar),
+        ))
+    }
+}
+
+/// The threshold that all files of a dataset share. Files are read at the same time, so a bound
+/// may come from a later file than the one that uses it, and equal rows of that one win.
+struct Shared(Arc<Threshold>);
+
+#[rustler::resource_impl]
+impl Resource for Shared {}
+
+#[rustler::nif]
+fn top_shared(descending: bool) -> ResourceArc<Shared> {
+    ResourceArc::new(Shared(Arc::new(Threshold::new(descending))))
+}
+
+struct Thresholds {
+    own: Arc<Threshold>,
+    shared: Option<Arc<Threshold>>,
+}
+
+impl Thresholds {
+    fn improve(&self, bound: Bound) {
+        if let Some(shared) = &self.shared {
+            shared.improve(Bound {
+                strict: false,
+                ..bound.clone()
+            });
+        }
+        self.own.improve(bound);
+    }
+
+    /// Takes over what other files have found.
+    fn refresh(&self) {
+        if let Some(bound) = self.shared.as_ref().and_then(|shared| shared.bound()) {
+            self.own.improve(bound);
+        }
+    }
+}
+
+/// Fewer rows are read without a threshold: most of them are being read before there is one.
+const THRESHOLD_ROWS: u64 = 65_536;
+/// Rows at each end of a file that are read first to find a threshold. Often the best rows are the
+/// first or the last ones.
+const PROBE_ROWS: u64 = 8_192;
+/// A file needs this many times the rows of both ends for that, and more if all rows are compared
+/// by a single number, which is fast.
+const PROBE_SHARE: u64 = 8;
+const PROBE_SHARE_OF_NUMBERS: u64 = 32;
+
+/// The first key of a plan of keys and rows, if rows can be left out by it: it is a column whose
+/// values compare as they sort, and nothing in the plan can fail for a row, which would go
+/// unnoticed.
+fn threshold_key(plan: &Plan) -> Option<BoundExpression> {
+    let [keys, rows] = plan.fields() else {
+        return None;
+    };
+    let BoundExpression::Scalar { children, .. } = keys else {
+        return None;
+    };
+    let first = children.first()?;
+    let comparable = match first.dtype() {
+        DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => true,
+        DType::Extension(ext) => ext.metadata_opt::<AnyTemporal>().is_some(),
+        _ => false,
+    };
+    let safe = cannot_fail(keys) && cannot_fail(rows) && plan.filter().is_none_or(cannot_fail);
+    let column = match first {
+        BoundExpression::Scalar { children, .. } if adds_nulls(first) => &children[0],
+        _ => first,
+    };
+    (comparable && safe && !column.is_root() && only_columns(column)).then(|| first.clone())
+}
+
+/// Whether an expression has a value for every row, whatever its columns hold.
+fn cannot_fail(expression: &BoundExpression) -> bool {
+    match expression {
+        BoundExpression::Root { .. } => true,
+        BoundExpression::Scalar {
+            scalar_fn,
+            children,
+            ..
+        } => {
+            (scalar_fn.signature().is_infallible() || adds_nulls(expression))
+                && children.iter().all(cannot_fail)
+        }
+    }
+}
+
+/// Whether an expression only casts to the same type with nulls, as datasets do.
+fn adds_nulls(expression: &BoundExpression) -> bool {
+    expression.is::<Cast>() && *expression.dtype() == expression.child(0).dtype().as_nullable()
+}
+
+/// Looks for the best rows at both ends of the file, which give a first threshold.
+async fn probe(
+    plan: &Plan,
+    key: &BoundExpression,
+    file: &VortexFile,
+    best: &Best,
+    thresholds: &Thresholds,
+    watch: &Arc<Watch>,
+    session: &VortexSession,
+) -> Result<(), Atom> {
+    let rows = plan.rows(file);
+    let size = PROBE_ROWS.max((best.count as u64).saturating_mul(2));
+    let share = if best.by_number(key) {
+        PROBE_SHARE_OF_NUMBERS
+    } else {
+        PROBE_SHARE
+    };
+    if rows.end - rows.start < size.saturating_mul(2 * share) {
+        return Ok(());
+    }
+    let positions = row_idx()
+        .bind(file.dtype())
+        .map_err(|_| atoms::internal())?;
+    let keys = bound::pack([("0", key.clone())], Nullability::NonNullable);
+    let plan = plan.with_fields(vec![keys, positions]);
+    let end = async |range: Range<u64>| {
+        let mut end = Best::new(
+            plan.dtype(),
+            best.count,
+            vec![best.descending[0]],
+            best.max_bytes,
+        )?;
+        end.scan(&plan, file, &range, None, watch, session).await?;
+        Ok(end)
+    };
+    let found = futures::try_join!(
+        end(rows.start..rows.start + size),
+        end(rows.end - size..rows.end)
+    );
+    let found = found.and_then(|(mut first, last)| {
+        let mut ctx = session.create_execution_ctx();
+        first.merge(last, watch, session, &mut ctx)?;
+        first.settle(watch, session, &mut ctx)?;
+        first.bound(&mut ctx)
+    });
+    match found {
+        // Rows with other columns may still tie.
+        Ok(Some(bound)) => thresholds.improve(Bound {
+            strict: false,
+            ..bound
+        }),
+        Ok(None) => {}
+        // Keys that are worse than those of the result may take more memory.
+        Err(error) if error == atoms::resource_limit() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+/// Whether the statistics of the file rule out `filter` for at least half of `rows`.
+async fn rules_out_half(
+    filter: &BoundExpression,
+    file: &VortexFile,
+    rows: &Range<u64>,
+) -> Result<bool, Atom> {
+    /// Bounds the size of a mask.
+    const STEP: usize = 1 << 24;
+    let reader = file.layout_reader().map_err(read_error)?;
+    let mut left = 0;
+    for start in rows.clone().step_by(STEP) {
+        let range = start..rows.end.min(start + STEP as u64);
+        let all = Mask::new_true((range.end - range.start) as usize);
+        let kept = reader
+            .pruning_evaluation(&range, filter, all)
+            .map_err(read_error)?;
+        left += kept.await.map_err(read_error)?.true_count() as u64;
+    }
+    Ok(left <= (rows.end - rows.start) / 2)
+}
+
 /// Files with fewer rows are read at once: few of them can be left out.
 const LATE_ROWS: u64 = 32_768;
 /// Rows of the file for each wanted one from which they are read last.
@@ -1987,18 +2320,29 @@ fn columns_of(expression: &BoundExpression, columns: &mut HashSet<String>) -> bo
 }
 
 /// Finds the first `count` rows of a plan in the order of its keys. The projection holds a
-/// struct of keys and the rows.
+/// struct of keys and the rows. The files of a dataset get the same `shared`.
 #[rustler::nif]
 fn scan_top(
     env: Env,
     plan: ResourceArc<Plan>,
-    count: usize,
+    (count, max_bytes): (usize, u64),
     descending: Vec<bool>,
-    max_bytes: u64,
+    shared: Option<ResourceArc<Shared>>,
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let lease = plan.lease()?;
+    let thresholds = threshold_key(&plan).and_then(|key| {
+        let thresholds = Thresholds {
+            own: Arc::new(Threshold::new(*descending.first()?)),
+            shared: shared.map(|shared| shared.0.clone()),
+        };
+        thresholds.refresh();
+        let rows = plan.rows(&lease);
+        let worthwhile =
+            rows.end - rows.start >= THRESHOLD_ROWS || thresholds.own.bound().is_some();
+        worthwhile.then_some((key, thresholds))
+    });
     let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
     let (plan, late) = match read_late(&plan, &lease, count) {
         Some((plan, rows)) => (plan, Some(rows)),
@@ -2008,7 +2352,30 @@ fn scan_top(
         let watch = Arc::new(watch);
         let session = lease.session();
         let mut ctx = session.create_execution_ctx();
-        best.scan(&plan, &lease, &watch, session, &mut ctx).await?;
+        let rows = plan.rows(&lease);
+        // The scans of one call share the statistics that they read.
+        let file = VortexFile::clone(&lease).with_caching();
+        let mut narrowed = None;
+        if let Some((key, thresholds)) = &thresholds {
+            let source: Arc<dyn DynamicExpressionSource> = thresholds.own.clone();
+            let filter = bound::dynamic_expression(source, [key.clone()]);
+            let by_number = best.by_number(key);
+            let with_filter = plan.narrowed(filter.clone());
+            let ends = if by_number { &plan } else { &with_filter };
+            probe(ends, key, &file, &best, thresholds, &watch, session).await?;
+            // Workers check a single number faster than a filter does, so that one has to leave
+            // out blocks. For other keys, it saves decoding those of the rows that it leaves out.
+            if !by_number
+                || (thresholds.own.bound().is_some()
+                    && rules_out_half(&filter, &file, &rows).await?)
+            {
+                narrowed = Some(with_filter);
+            }
+        }
+        let narrowed = narrowed.as_ref().unwrap_or(&plan);
+        let thresholds = thresholds.as_ref().map(|(_, thresholds)| thresholds);
+        best.scan(narrowed, &file, &rows, thresholds, &watch, session)
+            .await?;
         if let Some(rows) = late {
             watch.check()?;
             best.read_rows(rows, &lease, plan.take_splits(), session, &mut ctx)

@@ -155,9 +155,10 @@ defmodule Vortex.Native do
   def array_in_order(_keys, _descending, _strict), do: :erlang.nif_error(:nif_not_loaded)
   def array_search(_array, _value, _after), do: :erlang.nif_error(:nif_not_loaded)
 
-  def scan_top(_plan, _count, _descending, _max_bytes, _owner, _timeout),
+  def scan_top(_plan, _limits, _descending, _shared, _owner, _timeout),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def top_shared(_descending), do: :erlang.nif_error(:nif_not_loaded)
   def top_merge(_into, _part, _left), do: :erlang.nif_error(:nif_not_loaded)
   def top_finish(_part, _left), do: :erlang.nif_error(:nif_not_loaded)
   def take_panics(), do: :erlang.nif_error(:nif_not_loaded)

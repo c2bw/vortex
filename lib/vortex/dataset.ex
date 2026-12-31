@@ -819,7 +819,8 @@ defmodule Vortex.Dataset do
   # Finds the first rows of each file in the order of the keys, and keeps the first of those seen
   # so far. Parts come in the order of the files, so equal rows keep theirs.
   def top(plan, count, descending, max_bytes, timeout) do
-    work = job(:top, &Scan.top(&1, count, descending, max_bytes, &2))
+    shared = Vortex.Native.top_shared(hd(descending))
+    work = job(:top, &Scan.top(&1, count, descending, max_bytes, shared, &2))
 
     run(plan, timeout, :top, nil, work, fn
       part, nil, _deadline ->

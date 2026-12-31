@@ -125,6 +125,138 @@ defmodule Vortex.TopTest do
     end
   end
 
+  # Enough rows for a threshold, which leaves out blocks of the file by their statistics.
+  @many 140_000
+
+  # Compares with sorting the table in memory.
+  defp check_large(dir, name, columns, keys, counts) do
+    rows = columns |> hd() |> elem(1) |> Array.length()
+    numbers = for row <- 0..(rows - 1), into: <<>>, do: <<row::little-signed-64>>
+    table = Array.from_columns!([{:row, Array.from_buffer!(numbers, :i64)} | columns])
+    path = Path.join(dir, "#{name}.vortex")
+    Vortex.write!(path, table, durability: :none)
+    file = Vortex.open!(path)
+    row = &(&1 |> Array.child!(:row) |> Array.to_list!(max_rows: rows))
+    part = file |> Vortex.scan() |> Vortex.row_range(1_000, rows - 3_000)
+    part = Vortex.filter(part, Vortex.expr(row != 1_001))
+    some = table |> Array.slice!(1_000, rows - 3_000) |> Array.filter!(Vortex.expr(row != 1_001))
+
+    for keys <- keys, {source, table} <- [{file, table}, {part, some}] do
+      expected = table |> Array.sort!(keys) |> row.()
+
+      for count <- counts do
+        assert source |> Vortex.top!(count, keys) |> row.() == Enum.take(expected, count),
+               "#{name}, top #{count} by #{inspect(keys)}"
+      end
+    end
+
+    Vortex.close(file)
+  end
+
+  # The best rows are at one end, anywhere, or tied in many blocks.
+  @places [
+    up: quote(do: & &1),
+    any: quote(do: fn _ -> :rand.uniform(200_000) end),
+    few: quote(do: fn _ -> :rand.uniform(3) end)
+  ]
+
+  for {place, at} <- @places do
+    @tag timeout: 600_000
+    test "gives the same rows as sorting a large file, #{place}", %{tmp_dir: dir} do
+      :rand.seed(:exsss, {26, 12, 23})
+
+      column = fn dtype, value ->
+        values =
+          for row <- 1..@many,
+              do: if(:rand.uniform(50) > 1, do: value.(unquote(at).(row)))
+
+        Array.from_list!(values, dtype: {:nullable, dtype})
+      end
+
+      share = fn place ->
+        case rem(place, 1_000) do
+          0 -> Enum.random([:nan, :infinity, :neg_infinity])
+          1 -> Enum.random([0.0, -0.0])
+          _ -> (place - 70_000) / 8
+        end
+      end
+
+      columns = [
+        half: Array.from_list!(for(row <- 1..@many, do: rem(row, 2))),
+        text: column.(:utf8, &"é-a-start-of-some-length-#{&1}"),
+        share: column.(:f64, share),
+        price: column.({:decimal, 20, 2}, &Decimal.new(1, &1, -2)),
+        at: column.({:timestamp, :us, "UTC"}, &DateTime.from_unix!(&1 * 7, :microsecond)),
+        flag: column.(:bool, &(rem(&1, 2) == 0))
+      ]
+
+      keys = [
+        [asc: :text],
+        [desc: :text, desc: :half],
+        [asc: :share, desc: :half],
+        [desc: :share, desc: :half],
+        [asc: :price, desc: :half],
+        [desc: :at, asc: :text],
+        [asc: :flag, desc: :half]
+      ]
+
+      check_large(dir, unquote(place), columns, keys, [10, 3_000])
+    end
+  end
+
+  # A single number needs more rows for a threshold.
+  test "gives the same rows as sorting a large file by a number", %{tmp_dir: dir} do
+    :rand.seed(:exsss, {26, 12, 24})
+    rows = 1..600_000
+    nan = <<0x7FF8000000000000::little-64>>
+    # The sign of a NaN does not matter.
+    other = <<0xFFF8000000000001::little-64>>
+
+    share = fn
+      row when rem(row, 100_003) == 0 -> Enum.random([nan, other])
+      row -> <<(row - 300_000) * 0.5::little-float-64>>
+    end
+
+    zero = fn _ -> <<Enum.random([0.0, -0.0])::little-float-64>> end
+
+    columns = [
+      up: Array.from_buffer!(for(row <- rows, into: <<>>, do: <<row::little-signed-64>>), :i64),
+      few: Array.from_buffer!(for(row <- rows, into: <<>>, do: <<div(row, 150_000)>>), :u8),
+      share: Array.from_buffer!(for(row <- rows, into: <<>>, do: share.(row)), :f64),
+      zero: Array.from_buffer!(for(row <- rows, into: <<>>, do: zero.(row)), :f64)
+    ]
+
+    keys = [[asc: :up], [desc: :up], [asc: :few], [desc: :few], [asc: :share], [desc: :share]]
+    check_large(dir, :numbers, columns, keys ++ [[desc: :zero], [asc: :zero]], [2, 10])
+  end
+
+  test "a threshold hides no failure and copes with few values", %{tmp_dir: dir} do
+    path = Path.join(dir, "large.vortex")
+    rows = Enum.to_list(0..(@many - 1))
+    sparse = Enum.map(rows, &if(&1 in [5, 70_000, 139_999], do: &1))
+
+    columns = [
+      row: rows,
+      by: Enum.map(rows, &if(&1 == 70_000, do: 0, else: 1)),
+      sparse: Array.from_list!(sparse, dtype: {:nullable, :i64}),
+      nan: Array.from_list!(Enum.map(rows, fn _ -> :nan end), dtype: :f64)
+    ]
+
+    Vortex.write!(path, columns, durability: :none)
+    file = Vortex.open!(path)
+    # Row 70,000 loses, but its value cannot be computed.
+    failing = Vortex.select(file, row: Vortex.expr(div(row, by)))
+    assert {:error, %Error{}} = Vortex.top(failing, 3, desc: Vortex.expr(row))
+    failing = Vortex.filter(file, Vortex.expr(div(row, by) >= 0))
+    assert {:error, %Error{}} = Vortex.top(failing, 3, desc: :row)
+
+    assert top(file, 3, desc: :sparse) == [139_999, 70_000, 5]
+    assert top(file, 5, desc: :sparse) == [139_999, 70_000, 5, 0, 1]
+    assert top(file, 5, asc: :sparse) == [5, 70_000, 139_999, 0, 1]
+    assert top(file, 3, desc: :nan) == [0, 1, 2]
+    assert top(file, 3, asc: :nan, desc: :row) == [139_999, 139_998, 139_997]
+  end
+
   test "copes with empty and very uneven files", %{tmp_dir: dir} do
     :rand.seed(:exsss, {26, 12, 21})
     rows = rows(5_000)

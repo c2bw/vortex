@@ -789,8 +789,11 @@ defmodule Vortex do
   The keys are those of `Vortex.Array.sort/2`: ascending unless written as `desc: key`, with
   nulls last. They may be columns that the query does not select. Equal rows keep their order.
 
-  All rows are read, but only the best `count` are held in memory, however many files a dataset
-  has. Takes `:max_bytes`, the most memory that the result and its keys may take (64 MiB), and
+  Only the best `count` rows are held in memory, however many files a dataset has. Blocks and
+  files are left out if their statistics show that none of their rows is among the best. That
+  makes the latest rows of a file in order of time fast to find.
+
+  Takes `:max_bytes`, the most memory that the result and its keys may take (64 MiB), and
   `:timeout`, which covers all files and putting their rows in order.
   """
   @spec top(queryable(), pos_integer(), Array.sort_key() | [Array.sort_key()], keyword()) ::
