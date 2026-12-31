@@ -3,11 +3,13 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
+use futures::future::{Either, select};
 use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::struct_::StructArrayExt;
@@ -39,7 +41,7 @@ use vortex::session::VortexSession;
 
 use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
-use crate::hooks::Fault;
+use crate::hooks::{self, Fault};
 use crate::local::{engine_error, read_error};
 use crate::request::{self, Watch, caught, guarded};
 use crate::scan::Plan;
@@ -1570,9 +1572,14 @@ impl Best {
         })
     }
 
-    /// Whether rows are compared by `key`, their first key, alone, and it is a number.
-    fn by_number(&self, key: &BoundExpression) -> bool {
-        self.descending.len() == 1 && is_fixed_dtype(key.dtype())
+    /// Whether the rows of `plan` are compared by a single number.
+    fn by_number(&self, plan: &Plan) -> bool {
+        let keys = plan.fields().first().map(BoundExpression::dtype);
+        let keys = keys.and_then(DType::as_struct_fields_opt);
+        self.descending.len() == 1
+            && keys
+                .and_then(|keys| keys.field_by_index(0))
+                .is_some_and(|key| is_fixed_dtype(&key))
     }
 
     /// Filters a sorted later `part` against the current cutoff and adds any surviving prefix.
@@ -1752,13 +1759,15 @@ impl Best {
             .metrics()
             .num_workers()
             .max(1);
+        // Fewer splits at a time give a cutoff sooner, but a remote file more round trips.
+        let splits = (plan.take_splits().is_some() || self.by_number(plan)).then_some(workers);
         let (count, max_bytes) = (self.count, self.max_bytes);
         let descending: Arc<[bool]> = self.descending.as_slice().into();
         // The latest cutoff. Batches come in order, so it is always that of earlier rows.
         let cutoff = Arc::new(RwLock::new(self.cutoff.clone()));
         let latest = cutoff.clone();
         let mut parts = plan
-            .stream_of(file, Some(range), false, Some(workers))?
+            .stream_of(file, Some(range), false, splits)?
             .map(|batch| {
                 let (watch, session) = (watch.clone(), session.clone());
                 let (descending, latest) = (descending.clone(), latest.clone());
@@ -2066,35 +2075,59 @@ fn top_shared(descending: bool) -> ResourceArc<Shared> {
 
 struct Thresholds {
     own: Arc<Threshold>,
-    shared: Option<Arc<Threshold>>,
+    shared: Arc<Threshold>,
 }
 
 impl Thresholds {
     fn improve(&self, bound: Bound) {
-        if let Some(shared) = &self.shared {
-            shared.improve(Bound {
-                strict: false,
-                ..bound.clone()
-            });
-        }
+        self.shared.improve(Bound {
+            strict: false,
+            ..bound.clone()
+        });
         self.own.improve(bound);
+    }
+
+    /// Keeps the rows whose first key is within the bound, whatever that is at the time.
+    fn filter(&self, key: &BoundExpression) -> BoundExpression {
+        let source: Arc<dyn DynamicExpressionSource> = self.own.clone();
+        bound::dynamic_expression(source, [key.clone()])
     }
 
     /// Takes over what other files have found.
     fn refresh(&self) {
-        if let Some(bound) = self.shared.as_ref().and_then(|shared| shared.bound()) {
+        if let Some(bound) = self.shared.bound() {
             self.own.improve(bound);
         }
     }
 }
 
-/// Fewer rows are read without a threshold: most of them are being read before there is one.
-const THRESHOLD_ROWS: u64 = 65_536;
-/// Rows at each end of a file that are read first to find a threshold. Often the best rows are the
-/// first or the last ones.
-const PROBE_ROWS: u64 = 8_192;
-/// A file needs this many times the rows of both ends for that, and more if all rows are compared
-/// by a single number, which is fast.
+/// Sizes from which rows are left out. Smaller ones let tests do with small files.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// Fewer rows are read without a filter, unless there is a bound already: most of them are
+    /// being read before there is one.
+    filtered: u64,
+    /// The same for a remote file, where this has to save more time than it takes to wait for
+    /// both ends and for the statistics.
+    remote: u64,
+    /// Rows at each end of a file that are read first to find a bound. Often the best rows are
+    /// the first or the last ones.
+    probe: u64,
+}
+
+const SIZES: Sizes = Sizes {
+    filtered: 65_536,
+    remote: 1 << 22,
+    probe: 8_192,
+};
+const SMALL_SIZES: Sizes = Sizes {
+    filtered: SIZES.filtered / 64,
+    remote: SIZES.filtered / 64,
+    probe: SIZES.probe / 64,
+};
+
+/// A file needs this many times the rows of both ends to read those first, and more if all rows
+/// are compared by a single number, which is fast.
 const PROBE_SHARE: u64 = 8;
 const PROBE_SHARE_OF_NUMBERS: u64 = 32;
 
@@ -2152,13 +2185,13 @@ async fn probe(
     key: &BoundExpression,
     file: &VortexFile,
     best: &Best,
-    thresholds: &Thresholds,
+    (thresholds, size): (&Thresholds, u64),
     watch: &Arc<Watch>,
     session: &VortexSession,
 ) -> Result<(), Atom> {
     let rows = plan.rows(file);
-    let size = PROBE_ROWS.max((best.count as u64).saturating_mul(2));
-    let share = if best.by_number(key) {
+    let size = size.max((best.count as u64).saturating_mul(2));
+    let share = if best.by_number(plan) {
         PROBE_SHARE_OF_NUMBERS
     } else {
         PROBE_SHARE
@@ -2203,6 +2236,34 @@ async fn probe(
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+/// Adds the rows of a plan to `best`, except for blocks that a bound on the first key rules out.
+async fn scan_filtered(
+    best: &mut Best,
+    plan: &Plan,
+    key: &BoundExpression,
+    file: &VortexFile,
+    (thresholds, sizes): (&Thresholds, Sizes),
+    watch: &Arc<Watch>,
+    session: &VortexSession,
+) -> Result<(), Atom> {
+    let rows = plan.rows(file);
+    // These scans share the statistics that they read.
+    let file = file.clone().with_caching();
+    let filter = thresholds.filter(key);
+    let filtered = plan.narrowed(filter.clone());
+    // Workers check a single number faster than a filter does, so that one has to leave out
+    // blocks. For other keys, it saves decoding those of the rows that it leaves out.
+    let by_number = best.by_number(plan);
+    let ends = if by_number { plan } else { &filtered };
+    let probed = (thresholds, sizes.probe);
+    probe(ends, key, &file, best, probed, watch, session).await?;
+    let useful = !by_number
+        || (thresholds.own.bound().is_some() && rules_out_half(&filter, &file, &rows).await?);
+    let plan = if useful { &filtered } else { plan };
+    best.scan(plan, &file, &rows, Some(thresholds), watch, session)
+        .await
 }
 
 /// Whether the statistics of the file rule out `filter` for at least half of `rows`.
@@ -2332,18 +2393,27 @@ fn scan_top(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let lease = plan.lease()?;
-    let thresholds = threshold_key(&plan).and_then(|key| {
-        let thresholds = Thresholds {
-            own: Arc::new(Threshold::new(*descending.first()?)),
-            shared: shared.map(|shared| shared.0.clone()),
-        };
-        thresholds.refresh();
-        let rows = plan.rows(&lease);
-        let worthwhile =
-            rows.end - rows.start >= THRESHOLD_ROWS || thresholds.own.bound().is_some();
-        worthwhile.then_some((key, thresholds))
-    });
-    let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
+    let remote = plan.take_splits().is_none();
+    let sizes = if hooks::fault(Fault::SmallTop) {
+        SMALL_SIZES
+    } else {
+        SIZES
+    };
+    let first = *descending.first().ok_or_else(atoms::internal)?;
+    let shared = shared.map_or_else(
+        || Arc::new(Threshold::new(first)),
+        |shared| shared.0.clone(),
+    );
+    let thresholds = || Thresholds {
+        own: Arc::new(Threshold::new(first)),
+        shared: shared.clone(),
+    };
+    let key = threshold_key(&plan).map(|key| (key, thresholds(), thresholds()));
+    let new = {
+        let dtype = plan.dtype().clone();
+        move || Best::new(&dtype, count, descending.clone(), max_bytes)
+    };
+    let mut best = new()?;
     let (plan, late) = match read_late(&plan, &lease, count) {
         Some((plan, rows)) => (plan, Some(rows)),
         None => (plan, None),
@@ -2353,29 +2423,55 @@ fn scan_top(
         let session = lease.session();
         let mut ctx = session.create_execution_ctx();
         let rows = plan.rows(&lease);
-        // The scans of one call share the statistics that they read.
-        let file = VortexFile::clone(&lease).with_caching();
-        let mut narrowed = None;
-        if let Some((key, thresholds)) = &thresholds {
-            let source: Arc<dyn DynamicExpressionSource> = thresholds.own.clone();
-            let filter = bound::dynamic_expression(source, [key.clone()]);
-            let by_number = best.by_number(key);
-            let with_filter = plan.narrowed(filter.clone());
-            let ends = if by_number { &plan } else { &with_filter };
-            probe(ends, key, &file, &best, thresholds, &watch, session).await?;
-            // Workers check a single number faster than a filter does, so that one has to leave
-            // out blocks. For other keys, it saves decoding those of the rows that it leaves out.
-            if !by_number
-                || (thresholds.own.bound().is_some()
-                    && rules_out_half(&filter, &file, &rows).await?)
-            {
-                narrowed = Some(with_filter);
+        let size = rows.end - rows.start;
+        let bounded = key.as_ref().is_some_and(|(_, thresholds, _)| {
+            thresholds.refresh();
+            thresholds.own.bound().is_some()
+        });
+        // The footer is known already, so this reads nothing.
+        if bounded
+            && let Some((key, thresholds, _)) = &key
+            && lease
+                .can_prune_bound(&thresholds.filter(key))
+                .map_err(read_error)?
+        {
+            return Ok(ResourceArc::new(Leaders(Slot::new(best, 0))));
+        }
+        let enough = if remote {
+            size >= sizes.remote
+        } else {
+            // The statistics of one block say no more than those of the file.
+            size >= sizes.filtered || (bounded && size > sizes.probe)
+        };
+        let mut other = new()?;
+        let publish = key.as_ref().map(|(_, thresholds, _)| thresholds);
+        match &key {
+            Some((key, thresholds, _)) if enough && !remote => {
+                let bound = (thresholds, sizes);
+                scan_filtered(&mut best, &plan, key, &lease, bound, &watch, session).await?;
+            }
+            // For a filter, every step waits for the one before, so that reading all rows can be
+            // faster, depending on the bandwidth and on the data. The first to be done wins. Each
+            // has a bound of its own: one from the rows before also leaves out equal rows, and
+            // the two are not at the same place.
+            Some((key, _, others)) if enough => {
+                let every = best.scan(&plan, &lease, &rows, publish, &watch, session);
+                let bound = (others, sizes);
+                let some = scan_filtered(&mut other, &plan, key, &lease, bound, &watch, session);
+                let filtered = match select(pin!(every), pin!(some)).await {
+                    Either::Left((done, _)) => done.map(|()| false),
+                    Either::Right((Ok(()), _)) => Ok(true),
+                    Either::Right((Err(_), every)) => every.await.map(|()| false),
+                }?;
+                if filtered {
+                    best = other;
+                }
+            }
+            _ => {
+                best.scan(&plan, &lease, &rows, publish, &watch, session)
+                    .await?;
             }
         }
-        let narrowed = narrowed.as_ref().unwrap_or(&plan);
-        let thresholds = thresholds.as_ref().map(|(_, thresholds)| thresholds);
-        best.scan(narrowed, &file, &rows, thresholds, &watch, session)
-            .await?;
         if let Some(rows) = late {
             watch.check()?;
             best.read_rows(rows, &lease, plan.take_splits(), session, &mut ctx)
@@ -2386,11 +2482,13 @@ fn scan_top(
     })
 }
 
-/// Adds the best rows of a later part of the data to `into`. The later part is used up.
+/// Adds the best rows of a later part of the data to `into`. The later part is used up. Files
+/// with fewer rows than wanted only have a bound together, which `shared` gets here.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn top_merge(
     into: ResourceArc<Leaders>,
     part: ResourceArc<Leaders>,
+    shared: ResourceArc<Shared>,
     left: Option<u64>,
 ) -> Result<Atom, Atom> {
     caught(|| {
@@ -2400,7 +2498,17 @@ fn top_merge(
         let mut ctx = session.create_execution_ctx();
         let later = part.0.take()?;
         into.0.update(Best::nbytes, |best| {
-            best.merge(later, &watch, session, &mut ctx)
+            let before = best.cutoff.clone();
+            best.merge(later, &watch, session, &mut ctx)?;
+            if best.cutoff.as_ref().map(Arc::as_ptr) != before.as_ref().map(Arc::as_ptr)
+                && let Some(bound) = best.bound(&mut ctx)?
+            {
+                shared.0.improve(Bound {
+                    strict: false,
+                    ..bound
+                });
+            }
+            Ok(())
         })?;
         Ok(atoms::ok())
     })

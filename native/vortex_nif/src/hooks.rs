@@ -152,7 +152,7 @@ fn test_barrier_reset() -> Result<Atom, Atom> {
 }
 
 /// Where a test can inject one failure: an I/O error of a writer, or a step that takes all the
-/// time it has.
+/// time it has. `SmallTop` is none: it makes one `top/4` of a file treat it like a larger one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Append,
@@ -168,6 +168,7 @@ pub enum Fault {
     SlowMerge,
     SlowFinish,
     SlowSort,
+    SmallTop,
 }
 
 impl Fault {
@@ -186,6 +187,7 @@ impl Fault {
             (atoms::slow_merge(), Self::SlowMerge),
             (atoms::slow_finish(), Self::SlowFinish),
             (atoms::slow_sort(), Self::SlowSort),
+            (atoms::small_top(), Self::SmallTop),
         ]
         .into_iter()
         .find_map(|(name, fault)| (name == atom).then_some(fault))

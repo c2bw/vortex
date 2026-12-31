@@ -829,7 +829,7 @@ defmodule Vortex.Dataset do
       part, best, deadline ->
         with {:ok, :ok} <-
                Request.within(deadline, :top, fn left ->
-                 best |> Vortex.Native.top_merge(part, left) |> Error.translate(:top)
+                 best |> Vortex.Native.top_merge(part, shared, left) |> Error.translate(:top)
                end),
              do: {:ok, 0, best}
     end)

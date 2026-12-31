@@ -791,7 +791,8 @@ defmodule Vortex do
 
   Only the best `count` rows are held in memory, however many files a dataset has. Blocks and
   files are left out if their statistics show that none of their rows is among the best. That
-  makes the latest rows of a file in order of time fast to find.
+  makes the latest rows of a file in order of time fast to find. A remote file of a few million
+  rows is also read as a whole meanwhile, in case that is faster, so it may take more requests.
 
   Takes `:max_bytes`, the most memory that the result and its keys may take (64 MiB), and
   `:timeout`, which covers all files and putting their rows in order.

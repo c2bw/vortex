@@ -157,7 +157,7 @@ Queries that combine rows hold state instead of a result:
 
 | Query | What `:max_bytes` limits | What memory grows with |
 | --- | --- | --- |
-| `Vortex.top/4` | The best rows and their keys, 64 MiB | `count`, not the number of rows or files |
+| `Vortex.top/4` | The best rows and their keys, 64 MiB | `count`, not the number of rows or files. Twice that while it reads a remote file of millions of rows |
 | `Vortex.group_by/4` | The keys and all aggregates, 64 MiB; `:max_rows` limits the number of groups | The number of groups |
 | `:count_distinct` | The same | The number of different values, per group |
 | `:median`, `{:quantile, ...}` | The same | The number of values, 8 bytes each |

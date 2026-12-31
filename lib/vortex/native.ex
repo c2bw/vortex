@@ -159,7 +159,7 @@ defmodule Vortex.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   def top_shared(_descending), do: :erlang.nif_error(:nif_not_loaded)
-  def top_merge(_into, _part, _left), do: :erlang.nif_error(:nif_not_loaded)
+  def top_merge(_into, _part, _shared, _left), do: :erlang.nif_error(:nif_not_loaded)
   def top_finish(_part, _left), do: :erlang.nif_error(:nif_not_loaded)
   def take_panics(), do: :erlang.nif_error(:nif_not_loaded)
   def array_reduce(_array, _operation), do: :erlang.nif_error(:nif_not_loaded)

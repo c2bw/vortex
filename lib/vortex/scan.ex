@@ -140,7 +140,7 @@ defmodule Vortex.Scan do
 
   @doc false
   # Finds the first `count` rows, for a plan that selects their keys and the rows. The result is
-  # for `Vortex.Native.top_merge/3` and `top_finish/2`. The files of a dataset share a bound from
+  # for `Vortex.Native.top_merge/4` and `top_finish/2`. The files of a dataset share a bound from
   # `Vortex.Native.top_shared/1`, so that one can leave out what others have beaten.
   def top(%__MODULE__{file: file} = plan, count, descending, max_bytes, shared \\ nil, timeout) do
     Vortex.Telemetry.span(:scan, file.source, fn ->
