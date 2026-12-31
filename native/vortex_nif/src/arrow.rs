@@ -773,7 +773,8 @@ fn trim_text(array: &arrow_array::ArrayRef) -> Trimmed {
     fn views<T: ByteViewType>(array: &GenericByteViewArray<T>) -> Trimmed {
         let stored: usize = array.data_buffers().iter().map(Buffer::len).sum();
         // Repeated values refer to the same text, which then is not copied for each of them.
-        Ok((array.total_buffer_bytes_used() < stored)
+        // A copy has to save an eighth to be worth its time.
+        Ok((array.total_buffer_bytes_used() < stored - stored / 8)
             .then(|| Arc::new(array.gc()) as arrow_array::ArrayRef))
     }
     Ok(match array.data_type() {
