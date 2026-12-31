@@ -65,7 +65,11 @@ impl Budget {
     /// Says how many bytes everything else takes now.
     pub fn set_rest(&self, bytes: u64) -> Result<(), Atom> {
         self.rest.store(bytes, Ordering::Relaxed);
-        self.add(0)
+        if self.add(0) {
+            Ok(())
+        } else {
+            Err(atoms::resource_limit())
+        }
     }
 
     fn left(&self) -> u64 {
@@ -75,15 +79,13 @@ impl Budget {
         self.max.saturating_sub(used)
     }
 
-    fn add(&self, bytes: u64) -> Result<(), Atom> {
+    /// Counts more pairs. Returns whether everything fits now.
+    fn add(&self, bytes: u64) -> bool {
         self.held.fetch_add(bytes, Ordering::Relaxed);
         let used = self
             .held()
             .saturating_add(self.rest.load(Ordering::Relaxed));
-        if used > self.max {
-            return Err(atoms::resource_limit());
-        }
-        Ok(())
+        used <= self.max
     }
 }
 
@@ -288,19 +290,34 @@ impl<S: Shard> Pairs<S> {
                 if sorted[place].is_empty() {
                     continue;
                 }
-                let left = budget.left();
-                let mut added = 0;
-                let mut shard = lock(&self.shards[place]);
-                for (value, group, at) in sorted[place].drain(..) {
-                    added += shard.insert(value, group, bytes(at).as_ref())?;
-                    if added > left {
-                        break;
-                    }
+                if !self.insert_in(place, sorted[place].drain(..), &bytes, budget)? {
+                    return Err(atoms::resource_limit());
                 }
-                drop(shard);
-                budget.add(added)?;
             }
         }
+    }
+
+    /// Adds pairs of one shard. Returns false if they do not fit, after which some are missing.
+    fn insert_in<T, B: AsRef<[u8]>>(
+        &self,
+        place: usize,
+        pairs: impl Iterator<Item = (u64, u32, T)>,
+        bytes: impl Fn(T) -> B,
+        budget: &Budget,
+    ) -> Result<bool, Atom> {
+        let left = budget.left();
+        let mut added = 0;
+        let mut shard = lock(&self.shards[place]);
+        for (value, group, at) in pairs {
+            added += shard.insert(value, group, bytes(at).as_ref())?;
+            if added > left {
+                // Final, as what else is held may shrink before it is looked at again.
+                budget.add(added);
+                return Ok(false);
+            }
+        }
+        drop(shard);
+        Ok(budget.add(added))
     }
 }
 
@@ -397,5 +414,42 @@ impl Pairs<Bytes> {
             }
             _ => Err(atoms::internal()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EACH: u64 = DISTINCT_FIXED as u64;
+
+    fn pairs(count: u64) -> impl Iterator<Item = (u64, u32, ())> {
+        (0..count).map(|value| (value, 0, ()))
+    }
+
+    #[test]
+    fn pairs_that_fit_are_all_added() {
+        let shards = Pairs::<Fixed>::new();
+        let budget = Budget::new(100 * EACH);
+        let added = shards.insert_in(0, pairs(100), |()| [], &budget);
+        assert!(added.is_ok_and(|all| all));
+        assert_eq!(lock(&shards.shards[0]).len(), 100);
+        assert_eq!(budget.held(), 100 * EACH);
+    }
+
+    #[test]
+    fn missing_pairs_are_reported_when_the_rest_shrinks_meanwhile() {
+        let shards = Pairs::<Fixed>::new();
+        let budget = Budget::new(100 * EACH);
+        // Nothing is left when the first pair is added, and enough for all right after that.
+        budget.rest.store(100 * EACH, Ordering::Relaxed);
+        let bytes = |()| {
+            budget.rest.store(0, Ordering::Relaxed);
+            []
+        };
+        let added = shards.insert_in(0, pairs(100), bytes, &budget);
+        assert!(lock(&shards.shards[0]).len() < 100);
+        assert!(added.is_ok_and(|all| !all));
+        assert_eq!(budget.held(), EACH);
     }
 }
