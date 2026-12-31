@@ -7,7 +7,11 @@ defmodule Vortex.Batches do
 
   # `due` is when the next batch must be there, from the demand for it until its delivery.
   defstruct [:plan, :pending, :open, :left, :timeout, :deadline, :due, :opts] ++
-              [ahead: 0, queue: []]
+              [ahead: 0, most: 0, queue: [], again: nil, skip: 0]
+
+  # With a limit, a file that starts early has the limit known then. When that turns out too high,
+  # `again` has the source and the limit it should have had. Extra rows are cut off, and after a
+  # failure, which may come from rows that are not needed, the file is read again.
 
   def stream(%Scan{} = plan, opts, timeout, total) do
     Stream.resource(
@@ -18,7 +22,10 @@ defmodule Vortex.Batches do
         case plan.file do
           %Dataset{} ->
             {files, plan} = Dataset.prune(plan)
-            %{state | plan: plan, pending: files, left: plan.limit, ahead: ahead(plan)}
+            most = most_ahead(plan)
+            # Often the first file is enough for a limit.
+            ahead = if plan.limit, do: 0, else: most
+            %{state | plan: plan, pending: files, left: plan.limit, most: most, ahead: ahead}
 
           _file ->
             %{state | pending: [], open: {nil, cursor(plan, opts)}}
@@ -36,34 +43,59 @@ defmodule Vortex.Batches do
   defp next(%{open: nil, queue: [], pending: []} = state), do: {:halt, state}
   defp next(%{open: nil, left: 0} = state), do: {:halt, state}
 
-  defp next(%{open: nil, queue: [%Error{} = error | _]}), do: raise(error)
+  defp next(%{open: nil, queue: [{_, _, %Error{} = error} | _]}), do: raise(error)
 
-  defp next(%{open: nil, queue: [open | queue]} = state),
-    do: {[], read_ahead(%{state | open: open, queue: queue})}
+  defp next(%{open: nil, queue: [{source, limit, open} | queue]} = state) do
+    again = if limit != state.left, do: {source, state.left}
+    {[], read_ahead(%{state | open: open, queue: queue, again: again})}
+  end
 
   defp next(%{open: nil, pending: [source | pending]} = state),
     do: {[], read_ahead(%{state | open: open!(state, source, demand!(state)), pending: pending})}
 
+  defp next(%{left: 0, again: {_, _}} = state), do: {[], close_open(state)}
+
   defp next(%{open: {_file, cursor}} = state) do
     case Cursor.next(cursor, timeout: demand!(state)) do
       {:ok, batch} ->
-        {[batch], %{state | left: state.left && state.left - Array.length(batch), due: nil}}
+        deliver(state, batch)
 
       :eof ->
-        {[], close_open(state)}
+        {[], close_open(%{state | ahead: min(2 * state.ahead + 1, state.most)})}
 
       {:error, error} ->
-        raise error
+        if state.again, do: {[], read_again(state)}, else: raise(error)
     end
+  end
+
+  defp deliver(%{again: nil, skip: 0} = state, batch),
+    do: {[batch], %{state | left: state.left && state.left - Array.length(batch), due: nil}}
+
+  defp deliver(%{skip: skip} = state, batch) do
+    case Array.length(batch) - skip do
+      rows when rows <= 0 ->
+        {[], %{state | skip: -rows}}
+
+      rows ->
+        rows = min(rows, state.left)
+        {[Array.slice!(batch, skip, rows)], %{state | left: state.left - rows, skip: 0, due: nil}}
+    end
+  end
+
+  # Opens the current file with the right limit, to pass over the rows already returned.
+  defp read_again(%{again: {source, limit}, left: left} = state) do
+    state = close_open(state)
+    open = open!(%{state | left: limit}, source, demand!(state))
+    %{state | open: open, skip: limit - left}
   end
 
   # A filter can take a whole file to fill one batch, so the next files start on theirs. Without
   # one, a consumer is rarely faster than a file, and a limit may never reach the next.
   @files_ahead 3
-  defp ahead(%{limit: nil, predicate: predicate, file: dataset}) when predicate != nil,
+  defp most_ahead(%{predicate: predicate, file: dataset}) when predicate != nil,
     do: min(@files_ahead, dataset.concurrency - 1)
 
-  defp ahead(_plan), do: 0
+  defp most_ahead(_plan), do: 0
 
   # The files that start early are in the state, which enumeration cleans up.
   defp read_ahead(%{pending: [source | pending], queue: queue, ahead: ahead} = state)
@@ -77,7 +109,7 @@ defmodule Vortex.Batches do
         error in Error -> error
       end
 
-    ahead = %{state | pending: pending, queue: queue ++ [opened]}
+    ahead = %{state | pending: pending, queue: queue ++ [{source, state.left, opened}]}
 
     case opened do
       %Error{code: code} when code in [:timeout, :busy] -> state
@@ -126,7 +158,7 @@ defmodule Vortex.Batches do
   defp cursor(plan, opts), do: plan |> Scan.cursor(opts) |> Error.unwrap!()
 
   defp close(state) do
-    for {file, cursor} <- state.queue, do: close_open(%{open: {file, cursor}})
+    for {_, _, {file, cursor}} <- state.queue, do: close_open(%{open: {file, cursor}, again: nil})
     close_open(state)
   end
 
@@ -135,6 +167,6 @@ defmodule Vortex.Batches do
   defp close_open(%{open: {file, cursor}} = state) do
     Cursor.close(cursor)
     if file, do: Vortex.close(file)
-    %{state | open: nil}
+    %{state | open: nil, again: nil}
   end
 end

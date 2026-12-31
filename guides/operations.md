@@ -60,7 +60,8 @@ process that keeps only small handles rarely collects by itself, so call
 its own task.
 
 A filtered `Vortex.stream!/2` over a dataset starts on up to three later files
-early, and holds one batch of each. Otherwise cursor prefetch defaults to zero. A nonzero setting reserves capacity in a
+early, and holds one batch of each. With a limit, it does so only once the first file
+was not enough. Otherwise cursor prefetch defaults to zero. A nonzero setting reserves capacity in a
 bounded queue before pulling a batch. Up to 16 cursors can prefetch at once
 and each can retain up to its configured number of future delivery batches.
 Files that datasets start early count as well. When all 16 places are taken, opening a cursor or

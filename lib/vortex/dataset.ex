@@ -32,8 +32,9 @@ defmodule Vortex.Dataset do
 
   Whole results, counts and aggregates read several files at a time and combine them in order.
   `Vortex.stream!/2` returns one file after another, but starts on the next three early when the
-  query has a filter. A query with a limit stops at the first file that reaches it. `Vortex.row_range/3`, `Vortex.prepare/1` and cursors work on a
-  single file.
+  query has a filter. A query with a limit stops at the first file that reaches it. With a filter
+  too, it reads more and more files at a time as long as that takes. `Vortex.row_range/3`,
+  `Vortex.prepare/1` and cursors work on a single file.
 
   The list of files is fixed when the dataset is opened, and each file's schema is checked when
   the file is read. Files must not change while the dataset is in use.
@@ -622,7 +623,11 @@ defmodule Vortex.Dataset do
   # returns its result; `join` returns the rows used and the new accumulator. Both get the
   # deadline, which covers all files and joining them. Files run at the same time unless a limit
   # makes each depend on the ones before.
-  defp run(plan, timeout, operation, acc, work, join) do
+  #
+  # With a filter, a limit may still need many files. Given `fit`, those after the first start
+  # early, with a limit that may be too high. `fit` turns such a result into what the rows that
+  # are left would give, or returns `:again` to run the file with the right limit.
+  defp run(plan, timeout, operation, acc, work, join, fit \\ nil) do
     deadline = Request.deadline(timeout)
     {files, plan} = prune(plan)
     # Every file runs in its own process, which gets a copy of the plan.
@@ -640,14 +645,7 @@ defmodule Vortex.Dataset do
       end
     end
 
-    results =
-      if plan.limit || match?([_], files),
-        do: files,
-        else: Window.stream(files, plan.file.concurrency, &one.(&1, nil))
-
-    Enum.reduce_while(results, {:ok, plan.limit, acc}, fn item, {:ok, left, acc} ->
-      result = if is_list(results), do: one.(item, left), else: item
-
+    step = fn result, {:ok, left, acc} ->
       with {:ok, result} <- result,
            {:ok, rows, acc} <- join.(result, acc, deadline) do
         left = left && left - rows
@@ -655,12 +653,92 @@ defmodule Vortex.Dataset do
       else
         error -> {:halt, error}
       end
-    end)
+    end
+
+    in_turn = fn files, state ->
+      Enum.reduce_while(files, state, fn file, {:ok, left, _} = state ->
+        step.(one.(file, left), state)
+      end)
+    end
+
+    start = {:ok, plan.limit, acc}
+
+    cond do
+      match?([_], files) ->
+        in_turn.(files, start)
+
+      plan.limit == nil ->
+        files
+        |> Window.stream(plan.file.concurrency, &one.(&1, nil))
+        |> Enum.reduce_while(start, step)
+
+      fit != nil and plan.predicate != nil and most_early(plan.file, files) > 1 ->
+        # Often the first file is enough.
+        case step.(one.(hd(files), plan.limit), start) do
+          {:cont, state} ->
+            most = most_early(plan.file, files)
+            {rest, state} = early(tl(files), most, state, one, step, fit)
+            in_turn.(rest, state)
+
+          {:halt, state} ->
+            state
+        end
+
+      true ->
+        in_turn.(files, start)
+    end
     |> case do
       {:ok, _left, acc} -> {:ok, acc}
       error -> error
     end
   end
+
+  # Runs files at the same time, each with the limit known when it starts. Returns the state and the
+  # files still to run in turn: a failure with too high a limit may come from rows that are not
+  # needed.
+  defp early(files, most, {:ok, left, _} = state, one, step, fit) do
+    current = :atomics.new(1, signed: false)
+    :atomics.put(current, 1, left)
+
+    files
+    |> Window.stream(
+      most,
+      fn file ->
+        limit = :atomics.get(current, 1)
+        {limit, one.(file, limit)}
+      end,
+      2
+    )
+    |> Enum.reduce_while({files, state}, fn {limit, result}, {files, {:ok, left, _} = state} ->
+      fitted =
+        case result do
+          _ when limit == left -> result
+          {:ok, result} -> fit.(result, left)
+          {:error, _} -> :again
+        end
+
+      with result when result != :again <- fitted,
+           {:cont, {:ok, left, _} = state} <- step.(result, state) do
+        :atomics.put(current, 1, left)
+        {:cont, {tl(files), state}}
+      else
+        :again -> {:halt, {files, state}}
+        {:halt, state} -> {:halt, {[], state}}
+      end
+    end)
+  end
+
+  # How many files with a limit may run at the same time. A session that lets few requests wait
+  # would turn some away with `:busy`; one place is for running a file again.
+  defp most_early(dataset, files) do
+    case session(dataset, files) do
+      nil -> dataset.concurrency
+      session -> min(dataset.concurrency, session.max_active_jobs + session.max_queued - 1)
+    end
+  end
+
+  defp session(%{session: nil}, [{{:object, %Storage{session: session}, _}, _} | _]), do: session
+  defp session(%{session: session}, _files), do: session
 
   # A step of `work` that one native job does.
   defp job(operation, submit),
@@ -669,21 +747,26 @@ defmodule Vortex.Dataset do
   @doc false
   def count(plan, timeout) do
     work = job(:count, &Scan.count_rows/2)
-    run(plan, timeout, :count, 0, work, fn rows, total, _ -> {:ok, rows, total + rows} end)
+    join = fn rows, total, _ -> {:ok, rows, total + rows} end
+    run(plan, timeout, :count, 0, work, join, &{:ok, min(&1, &2)})
   end
 
   @doc false
   def collect(plan, {max_rows, max_bytes} = limits, timeout) do
     work = job(:collect, &Scan.collect(&1, limits, &2))
+    # A slice would keep the memory of all rows.
+    fit = &if(Array.length(&1) <= &2, do: {:ok, &1}, else: :again)
 
-    run(plan, timeout, :collect, {[], 0, 0}, work, fn array, {arrays, rows, bytes}, _deadline ->
+    join = fn array, {arrays, rows, bytes}, _deadline ->
       length = Array.length(array)
       {rows, bytes} = {rows + length, bytes + Array.nbytes(array)}
 
       if rows > max_rows or bytes > max_bytes,
         do: {:error, Error.new(:resource_limit, :collect)},
         else: {:ok, length, {[array | arrays], rows, bytes}}
-    end)
+    end
+
+    run(plan, timeout, :collect, {[], 0, 0}, work, join, fit)
     |> case do
       {:ok, {[array], _, _}} ->
         {:ok, array}

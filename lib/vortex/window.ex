@@ -5,17 +5,21 @@ defmodule Vortex.Window do
   # leaves the results of all others waiting in memory. Here, at most twice as many items as may
   # run are started and not yet consumed.
 
-  defstruct [:items, :fun, :most, :window, next: 0, started: 0, running: %{}, done: %{}]
+  defstruct [:items, :fun, :most, :window, :widest, next: 0, started: 0, running: %{}, done: %{}]
 
   @doc """
   Returns a stream of results. The function runs in linked tasks, which stop with the caller or
   when the stream ends early. An exception in one is raised when the stream gets to its item.
+
+  With `first`, only that many items start at once, and twice as many after each result, for a
+  reader that may need few of them.
   """
-  def stream(items, most, fun) do
+  def stream(items, most, fun, first \\ nil) do
     Stream.resource(
       fn ->
-        window = if most == 1, do: 1, else: 2 * most
-        %__MODULE__{items: items, fun: fun, most: most, window: window}
+        widest = if most == 1, do: 1, else: 2 * most
+        window = min(first || widest, widest)
+        %__MODULE__{items: items, fun: fun, most: most, window: window, widest: widest}
       end,
       &next/1,
       &stop/1
@@ -30,7 +34,8 @@ defmodule Vortex.Window do
 
   defp next(%{done: done, next: next} = state) when is_map_key(done, next) do
     {result, done} = Map.pop!(done, next)
-    {[result], %{state | done: done, next: next + 1}}
+    window = min(2 * state.window, state.widest)
+    {[result], %{state | done: done, next: next + 1, window: window}}
   end
 
   defp next(%{items: [item | items], running: running, started: started} = state)

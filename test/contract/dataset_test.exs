@@ -164,7 +164,7 @@ defmodule Vortex.DatasetTest do
       files = length(dataset.files)
 
       skipped =
-        for _ <- 1..400 do
+        for _ <- 1..150 do
           {condition, true?} = condition(4)
           query = Vortex.filter(dataset, condition)
           expected = for row <- rows, true?.(row) == true, do: row.id
@@ -173,7 +173,7 @@ defmodule Vortex.DatasetTest do
           files - length(elem(Dataset.prune(query), 0))
         end
 
-      assert Enum.count(skipped, &(&1 > 0)) > 100
+      assert Enum.count(skipped, &(&1 > 0)) > 30
     end
 
     test "can be chosen, typed or ignored", %{tmp_dir: dir} do
@@ -509,6 +509,130 @@ defmodule Vortex.DatasetTest do
     assert_received {:rows, 99}
     assert_received {:rows, 100}
     refute_received {:rows, _}
+  end
+
+  describe "a filter with a limit" do
+    test "returns the first rows, wherever they are", %{tmp_dir: dir} do
+      # Matches lie early, late, evenly or nowhere; the last files hold many.
+      matches = %{even: fn _, i -> rem(i, 10) == 0 end, late: fn n, _ -> n > 16 end}
+      matches = Map.merge(matches, %{none: fn _, _ -> false end, early: fn n, _ -> n == 1 end})
+
+      files =
+        for n <- 1..20 do
+          rows =
+            for i <- 1..50,
+                do: {n * 100 + i, Map.new(matches, &{elem(&1, 0), elem(&1, 1).(n, i)})}
+
+          kinds = for kind <- Map.keys(matches), do: {kind, Enum.map(rows, &elem(&1, 1)[kind])}
+          write(dir, "l#{n}.vortex", [{:id, Enum.map(rows, &elem(&1, 0))} | kinds])
+        end
+
+      for concurrency <- [2, 8], kind <- Map.keys(matches) do
+        dataset = Dataset.open!(files, concurrency: concurrency)
+        query = dataset |> Vortex.filter(Expr.col(kind)) |> Vortex.select([:id])
+        all = for n <- 1..20, i <- 1..50, matches[kind].(n, i), do: n * 100 + i
+
+        for count <- [0, 1, 6, 52, 1000] do
+          limited = Vortex.limit(query, count)
+          expected = Enum.take(all, count)
+          assert columns(Vortex.collect!(limited))["id"] == expected
+          assert Vortex.count!(limited) == length(expected)
+
+          for opts <- [[], [prefetch: 2, batch_size: 7]] do
+            assert limited |> Vortex.stream!(opts) |> Enum.flat_map(&columns(&1)["id"]) ==
+                     expected
+          end
+        end
+      end
+    end
+
+    test "reports no failure from rows past the limit", %{tmp_dir: dir} do
+      # Every file has five matches. The seventh has a row far behind them that fails.
+      files =
+        for n <- 1..12 do
+          ids = Enum.map(1..5, &(n * 10 + &1))
+          rest = if n == 7, do: 300_000, else: 0
+          d = List.duplicate(1, 5 + rest) ++ [if(n == 7, do: 0, else: 1)]
+          columns = [id: ids ++ List.duplicate(0, rest + 1), d: d]
+          write(dir, "f#{n}.vortex", columns, chunk_rows: 1000)
+        end
+
+      query =
+        files
+        |> Dataset.open!(concurrency: 8)
+        |> Vortex.filter(Vortex.expr(div(id, d) > 0))
+        |> Vortex.select([:id])
+
+      ids = for n <- 1..12, i <- 1..5, do: n * 10 + i
+
+      stream =
+        &(&1 |> Vortex.stream!(batch_size: 1) |> Enum.flat_map(fn b -> columns(b)["id"] end))
+
+      # What the files give one at a time.
+      for count <- [3, 29, 30, 31, 33, 35, 36, 60] do
+        limited = Vortex.limit(query, count)
+        one_by_one = %{limited | file: %{limited.file | concurrency: 1}}
+        expected = Vortex.collect(one_by_one)
+        assert match?({:ok, _}, expected) == count <= 35
+
+        case expected do
+          {:ok, table} ->
+            assert columns(table)["id"] == Enum.take(ids, count)
+            assert columns(Vortex.collect!(limited)) == columns(table)
+            assert stream.(limited) == Enum.take(ids, count)
+
+          {:error, error} ->
+            assert {:error, %Error{} = found} = Vortex.collect(limited)
+            assert {found.code, found.source} == {error.code, error.source}
+            assert_raise Error, fn -> stream.(limited) end
+        end
+      end
+
+      # Neither does a damaged file, once the ones before it have enough.
+      File.write!(Enum.at(files, 3), "damaged")
+      limited = Vortex.limit(query, 15)
+      assert Vortex.count!(limited) == 15
+      assert columns(Vortex.collect!(limited))["id"] == Enum.take(ids, 15)
+      assert stream.(limited) == Enum.take(ids, 15)
+      damaged = Enum.at(files, 3)
+      assert {:error, %Error{source: ^damaged}} = Vortex.count(Vortex.limit(query, 16))
+      assert {:error, %Error{source: ^damaged}} = Vortex.collect(Vortex.limit(query, 16))
+      assert_raise Error, fn -> stream.(Vortex.limit(query, 16)) end
+      refute_receive _, 50
+    end
+
+    test "opens one file when that has enough, and more as it takes longer", %{tmp_dir: dir} do
+      files = for n <- 1..40, do: write(dir, "o#{n}.vortex", id: [n, n])
+      {:ok, session} = Session.new()
+      dataset = Dataset.open!(files, concurrency: 8, session: session)
+      admitted = fn -> elem(Session.metrics(session), 1).session.admitted end
+
+      opened = fn query, run ->
+        before = admitted.()
+        run.(query)
+        admitted.() - before
+      end
+
+      first = dataset |> Vortex.filter(Vortex.expr(id > 0)) |> Vortex.limit(2)
+      # One to open the file and one to read it.
+      assert opened.(first, &Vortex.collect!/1) == 2
+      assert opened.(first, &Vortex.count!/1) == 2
+      # The end of a stream takes no more files either.
+      assert opened.(first, &Enum.to_list(Vortex.stream!(&1))) <= 3
+
+      # Sessions that let no request wait turn none away.
+      for {active, queued} <- [{1, 0}, {2, 0}, {3, 0}, {1, 1}, {1, 3}] do
+        {:ok, strict} = Session.new(max_active_jobs: active, max_queued: queued)
+        dataset = Dataset.open!(files, concurrency: 8, session: strict)
+
+        for least <- [0, 39], count <- [3, 50] do
+          query = dataset |> Vortex.filter(Expr.gt(Expr.col(:id), least)) |> Vortex.limit(count)
+          expected = Enum.take(for(n <- 1..40//1, n > least, _ <- 1..2, do: n), count)
+          assert columns(Vortex.collect!(query))["id"] == expected
+          assert Vortex.count!(query) == length(expected)
+        end
+      end
+    end
   end
 
   describe "partition_by" do

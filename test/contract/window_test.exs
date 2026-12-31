@@ -52,6 +52,40 @@ defmodule Vortex.WindowTest do
     end
   end
 
+  test "starts few at first when asked, and more with each result" do
+    started = :counters.new(1, [])
+
+    work = fn n ->
+      :counters.add(started, 1, 1)
+      n
+    end
+
+    # After each result, how many may have started: those returned and the window ahead of them.
+    seen =
+      1..60
+      |> Enum.to_list()
+      |> Window.stream(4, work, 2)
+      |> Enum.map(fn n ->
+        Process.sleep(2)
+        {n, :counters.get(started, 1)}
+      end)
+
+    assert Enum.map(seen, &elem(&1, 0)) == Enum.to_list(1..60)
+    for {{n, count}, most} <- Enum.zip(seen, [2, 5, 10, 11, 12]), do: assert(count in n..most)
+
+    assert 1..9 |> Enum.to_list() |> Window.stream(1, & &1, 2) |> Enum.to_list() == [
+             1,
+             2,
+             3,
+             4,
+             5,
+             6,
+             7,
+             8,
+             9
+           ]
+  end
+
   test "raises an exception in place of the result and leaves nothing behind" do
     Process.flag(:trap_exit, true)
     parent = self()
