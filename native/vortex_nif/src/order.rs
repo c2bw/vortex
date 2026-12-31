@@ -1,8 +1,7 @@
 //! Sorting, and the first rows of a query in an order.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
@@ -1512,7 +1511,7 @@ struct Best {
     /// Keys and rows, in order.
     held: Option<Part>,
     /// Cached cutoff from `held.keys[count - 1]` once `held` reaches `count` rows.
-    cutoff: Option<Cutoff>,
+    cutoff: Option<Arc<Cutoff>>,
     /// Later parts, each in order.
     waiting: Vec<Part>,
     /// How many rows may wait: `count` within a file, where each batch gains from a new cutoff.
@@ -1558,101 +1557,6 @@ impl Best {
             waiting: Vec::new(),
             patience: count,
         })
-    }
-
-    /// Adds a batch that holds a struct of keys and the rows.
-    fn update(
-        &mut self,
-        batch: ArrayRef,
-        watch: &Watch,
-        session: &VortexSession,
-        ctx: &mut ExecutionCtx,
-    ) -> Result<(), Atom> {
-        if batch.is_empty() || self.count == 0 {
-            return Ok(());
-        }
-        let parts = fields(batch, ctx)?;
-        let [keys, rows] = parts.as_slice() else {
-            return Err(atoms::internal());
-        };
-        let batch_len = keys.len();
-
-        // Pre-filter against the cached cutoff once `held` has reached `count` rows, so losing
-        // batches and losing rows are never sorted or materialized.
-        if self.cutoff.is_some() && batch_len <= u32::MAX as usize {
-            let winning_idx = match self.cutoff.as_ref().ok_or_else(atoms::internal)? {
-                Cutoff::Fixed { is_null, key } => {
-                    let key_cols = fields(keys.clone(), ctx)?;
-                    let [key_arr] = key_cols.as_slice() else {
-                        return Err(atoms::internal());
-                    };
-                    let col = Column::read(key_arr.clone(), ctx)?;
-                    let mut winners =
-                        collect_fixed_below_cutoff(&col, self.descending[0], *is_null, *key);
-                    if winners.is_empty() {
-                        None
-                    } else {
-                        if winners.len() > self.count {
-                            winners.select_nth_unstable(self.count - 1);
-                            winners.truncate(self.count);
-                        }
-                        radix_sort_u64_u32(&mut winners);
-                        Some(row_indices_u32(
-                            winners.into_iter().map(|(_, r)| r).collect(),
-                        ))
-                    }
-                }
-                cutoff @ Cutoff::Multi(_) => {
-                    let key_arrays = fields(keys.clone(), ctx)?;
-                    if key_arrays.len() != self.descending.len() {
-                        return Err(atoms::internal());
-                    }
-                    let cols: Vec<Column> = key_arrays
-                        .into_iter()
-                        .map(|k| Column::read(k, ctx))
-                        .collect::<Result<_, _>>()?;
-                    let mut winners = Vec::new();
-                    for r in 0..batch_len {
-                        if compare_row_to_cutoff(&cols, r, cutoff, &self.descending)
-                            == Ordering::Less
-                        {
-                            winners.push(r as u32);
-                        }
-                    }
-                    if winners.is_empty() {
-                        None
-                    } else {
-                        tie_break_top(&mut winners, &cols, &self.descending, self.count);
-                        Some(row_indices_u32(winners))
-                    }
-                }
-            };
-            if let Some(idx) = winning_idx {
-                let keys = pick_best(keys, idx.clone(), self.max_bytes, session, ctx)?;
-                let rows = pick_best(rows, idx, self.max_bytes, session, ctx)?;
-                self.add(Part::new(keys, rows), watch, session, ctx)?;
-            }
-            return Ok(());
-        }
-
-        let first = order(keys.clone(), &self.descending, self.count, ctx)?;
-        if first.is_empty() {
-            return Ok(());
-        }
-        let idx = first.into_array();
-        let mut keys_picked = pick_best(keys, idx.clone(), self.max_bytes, session, ctx)?;
-        let wanted = self.wanted(&keys_picked, ctx)?;
-        if wanted > 0 {
-            let idx = if wanted < keys_picked.len() {
-                keys_picked = keys_picked.slice(0..wanted).map_err(read_error)?;
-                idx.slice(0..wanted).map_err(read_error)?
-            } else {
-                idx
-            };
-            let rows = pick_best(rows, idx, self.max_bytes, session, ctx)?;
-            self.add(Part::new(keys_picked, rows), watch, session, ctx)?;
-        }
-        Ok(())
     }
 
     /// Filters a sorted later `part` against the current cutoff and adds any surviving prefix.
@@ -1804,9 +1708,9 @@ impl Best {
             }
             self.held = parts.pop();
             self.cutoff = match &self.held {
-                Some(held) if self.count > 0 && held.keys.len() == self.count => Some(
+                Some(held) if self.count > 0 && held.keys.len() == self.count => Some(Arc::new(
                     extract_cutoff(&held.keys, self.count - 1, &self.descending, ctx)?,
-                ),
+                )),
                 _ => None,
             };
         }
@@ -1814,6 +1718,57 @@ impl Best {
             return Err(atoms::resource_limit());
         }
         Ok(())
+    }
+
+    /// Adds the rows of a plan. Workers look for the best ones of each batch, and only those are
+    /// put in order here.
+    async fn scan(
+        &mut self,
+        plan: &Plan,
+        file: &VortexFile,
+        watch: &Arc<Watch>,
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<(), Atom> {
+        let workers = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .max(1);
+        let (count, max_bytes) = (self.count, self.max_bytes);
+        let descending: Arc<[bool]> = self.descending.as_slice().into();
+        // The latest cutoff. Batches come in order, so it is always that of earlier rows.
+        let cutoff = Arc::new(RwLock::new(self.cutoff.clone()));
+        let latest = cutoff.clone();
+        let mut parts = plan
+            .stream(file, false, Some(workers))?
+            .map(|batch| {
+                let (watch, session) = (watch.clone(), session.clone());
+                let (descending, latest) = (descending.clone(), latest.clone());
+                async move {
+                    let batch = batch.map_err(read_error)?;
+                    tokio::spawn(async move {
+                        watch.check()?;
+                        let cutoff = latest
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let cutoff = cutoff.as_deref();
+                        prefilter(batch, &descending, count, max_bytes, cutoff, &session)
+                    })
+                    .await
+                    .map_err(|_| atoms::internal())?
+                }
+            })
+            .buffered(workers);
+        while let Some(part) = parts.next().await {
+            watch.begin(Fault::SlowBatch)?;
+            if let Some(part) = part? {
+                self.add_part(part, watch, session, ctx)?;
+                *cutoff.write().unwrap_or_else(PoisonError::into_inner) = self.cutoff.clone();
+            }
+        }
+        drop(parts);
+        self.settle(watch, session, ctx)
     }
 
     /// Replaces the positions of the rows that are held by the rows.
@@ -1883,89 +1838,59 @@ fn is_fixed_dtype(dtype: &DType) -> bool {
     }
 }
 
-fn is_single_fixed_key(dtype: &DType, descending: &[bool]) -> bool {
-    if descending.len() != 1 {
-        return false;
-    }
-    let Some(keys_dtype) = dtype
-        .as_struct_fields_opt()
-        .and_then(|top| top.field_by_index(0))
-    else {
-        return false;
-    };
-    let Some(key_fields) = keys_dtype.as_struct_fields_opt() else {
-        return false;
-    };
-    key_fields.names().len() == 1
-        && key_fields
-            .field_by_index(0)
-            .is_some_and(|key| is_fixed_dtype(&key))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prefilter_fixed_batch(
+/// Finds the rows of a batch that can be among the best, in order. The batch holds a struct of
+/// keys and the rows. `cutoff` holds the keys of a row that at least `count` earlier ones are as
+/// good as.
+fn prefilter(
     batch: ArrayRef,
-    descending: bool,
+    descending: &[bool],
     count: usize,
-    cutoff_active: &AtomicBool,
-    cutoff_key: &AtomicU64,
     max_bytes: u64,
-    watch: &Watch,
+    cutoff: Option<&Cutoff>,
     session: &VortexSession,
 ) -> Result<Option<Part>, Atom> {
-    watch.check()?;
-    if batch.is_empty() {
+    if batch.is_empty() || count == 0 {
         return Ok(None);
     }
     let mut ctx = session.create_execution_ctx();
     let mut parts = fields(batch, &mut ctx)?;
-    if parts.len() != 2 {
+    let (Some(rows), Some(keys), None) = (parts.pop(), parts.pop(), parts.pop()) else {
         return Err(atoms::internal());
-    }
-    let rows = parts.pop().ok_or_else(atoms::internal)?;
-    let keys = parts.pop().ok_or_else(atoms::internal)?;
-    let batch_len = keys.len();
-
-    let idx = if batch_len <= u32::MAX as usize && cutoff_active.load(AtomicOrdering::Acquire) {
-        let cut = cutoff_key.load(AtomicOrdering::Relaxed);
-        let winning = {
-            let key_cols = fields(keys.clone(), &mut ctx)?;
-            let [key_arr] = key_cols.as_slice() else {
-                return Err(atoms::internal());
-            };
-            let col = Column::read(key_arr.clone(), &mut ctx)?;
-            let mut winners = collect_fixed_below_cutoff(&col, descending, false, cut);
-            if winners.is_empty() {
-                None
-            } else {
-                if winners.len() > count {
-                    winners.select_nth_unstable(count - 1);
-                    winners.truncate(count);
-                }
-                radix_sort_u64_u32(&mut winners);
-                Some(row_indices_u32(
-                    winners.into_iter().map(|(_, r)| r).collect(),
-                ))
-            }
-        };
-        match winning {
-            Some(idx) => idx,
-            None => return Ok(None),
-        }
-    } else {
-        let first = order(keys.clone(), &[descending], count, &mut ctx)?;
-        if first.is_empty() {
-            return Ok(None);
-        }
-        first.into_array()
     };
-
-    watch.check()?;
-    let picked_keys = pick_best(&keys, idx.clone(), max_bytes, session, &mut ctx)?;
+    let columns = key_columns(keys.clone(), descending, &mut ctx)?;
+    let first = match cutoff.filter(|_| keys.len() <= u32::MAX as usize) {
+        None => order_columns(&columns, descending, count)?,
+        Some(&Cutoff::Fixed { is_null, key }) => {
+            let mut winners = collect_fixed_below_cutoff(&columns[0], descending[0], is_null, key);
+            if winners.len() > count {
+                winners.select_nth_unstable(count - 1);
+                winners.truncate(count);
+            }
+            radix_sort_u64_u32(&mut winners);
+            RowIndices::U32(winners.into_iter().map(|(_, row)| row).collect())
+        }
+        Some(cutoff) => {
+            let mut winners: Vec<u32> = (0..keys.len() as u32)
+                .filter(|&row| {
+                    compare_row_to_cutoff(&columns, row as usize, cutoff, descending)
+                        == Ordering::Less
+                })
+                .collect();
+            tie_break_top(&mut winners, &columns, descending, count);
+            RowIndices::U32(winners)
+        }
+    };
+    drop(columns);
+    if first.is_empty() {
+        return Ok(None);
+    }
+    let first = first.into_array();
+    let picked_keys = pick_best(&keys, first.clone(), max_bytes, session, &mut ctx)?;
     drop(keys);
-    let picked_rows = pick_best(&rows, idx, max_bytes, session, &mut ctx)?;
-    drop(rows);
-    Ok(Some(Part::new(picked_keys, picked_rows)))
+    Ok(Some(Part::new(
+        picked_keys,
+        pick_best(&rows, first, max_bytes, session, &mut ctx)?,
+    )))
 }
 
 /// Files with fewer rows are read at once: few of them can be left out.
@@ -2074,7 +1999,6 @@ fn scan_top(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let lease = plan.lease()?;
-    let parallel_fixed = count > 0 && is_single_fixed_key(plan.dtype(), &descending);
     let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
     let (plan, late) = match read_late(&plan, &lease, count) {
         Some((plan, rows)) => (plan, Some(rows)),
@@ -2084,73 +2008,7 @@ fn scan_top(
         let watch = Arc::new(watch);
         let session = lease.session();
         let mut ctx = session.create_execution_ctx();
-        let workers = tokio::runtime::Handle::current()
-            .metrics()
-            .num_workers()
-            .max(1);
-        if parallel_fixed && workers > 1 {
-            let cutoff_active = Arc::new(AtomicBool::new(false));
-            let cutoff_key = Arc::new(AtomicU64::new(u64::MAX));
-            let desc = best.descending[0];
-            let stream = plan.stream(&lease, false, Some(workers))?;
-            let worker_session = session.clone();
-            let watch_map = watch.clone();
-            let active_map = cutoff_active.clone();
-            let key_map = cutoff_key.clone();
-            let mut prepared = stream
-                .map(move |batch| {
-                    let session = worker_session.clone();
-                    let watch = watch_map.clone();
-                    let cutoff_active = active_map.clone();
-                    let cutoff_key = key_map.clone();
-                    async move {
-                        let batch = batch.map_err(read_error)?;
-                        tokio::spawn(async move {
-                            prefilter_fixed_batch(
-                                batch,
-                                desc,
-                                count,
-                                &cutoff_active,
-                                &cutoff_key,
-                                max_bytes,
-                                &watch,
-                                &session,
-                            )
-                        })
-                        .await
-                        .map_err(|_| atoms::internal())?
-                    }
-                })
-                .buffered(workers);
-            let mut published_cutoff: Option<u64> = None;
-            while let Some(part) = prepared.next().await {
-                watch.begin(Fault::SlowBatch)?;
-                if let Some(part) = part? {
-                    best.add_part(part, &watch, session, &mut ctx)?;
-                    if let Some(&Cutoff::Fixed {
-                        is_null: false,
-                        key,
-                    }) = best.cutoff.as_ref()
-                        && published_cutoff.is_none_or(|prev| key < prev)
-                    {
-                        cutoff_key.fetch_min(key, AtomicOrdering::Relaxed);
-                        if published_cutoff.is_none() {
-                            cutoff_active.store(true, AtomicOrdering::Release);
-                        }
-                        published_cutoff = Some(key);
-                    }
-                }
-            }
-            drop(prepared);
-            best.settle(&watch, session, &mut ctx)?;
-        } else {
-            let mut stream = plan.stream(&lease, false, None)?;
-            while let Some(batch) = stream.next().await {
-                watch.begin(Fault::SlowBatch)?;
-                best.update(batch.map_err(read_error)?, &watch, session, &mut ctx)?;
-            }
-            best.settle(&watch, session, &mut ctx)?;
-        }
+        best.scan(&plan, &lease, &watch, session, &mut ctx).await?;
         if let Some(rows) = late {
             watch.check()?;
             best.read_rows(rows, &lease, plan.take_splits(), session, &mut ctx)
