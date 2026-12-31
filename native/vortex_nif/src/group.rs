@@ -29,6 +29,7 @@ use vortex::array::arrays::{
 };
 use vortex::array::buffer::BufferHandle;
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
+use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
@@ -1087,7 +1088,8 @@ enum State {
     Fixed(Vec<Option<u64>>),
     Wide(Vec<Option<[u8; WIDE]>>),
     Bytes(Vec<SsoBytes>),
-    Values(Vec<Option<Scalar>>),
+    /// First or last values.
+    Picked(Picked),
     DistinctFixed(DistinctFixed),
     DistinctBytes(DistinctBytes),
     /// Every number, which exact quantiles need.
@@ -1464,7 +1466,7 @@ impl State {
             return unsupported;
         };
         if operation == atoms::first() || operation == atoms::last() {
-            return Ok(Self::Values(Vec::new()));
+            return Ok(Self::Picked(Picked::default()));
         }
         let numeric = matches!(
             dtype,
@@ -1529,7 +1531,7 @@ impl State {
             Self::Fixed(_) => size_of::<Option<u64>>(),
             Self::Wide(_) => size_of::<Option<[u8; WIDE]>>(),
             Self::Bytes(_) => size_of::<SsoBytes>(),
-            Self::Values(_) => size_of::<Option<Scalar>>(),
+            Self::Picked(_) => size_of::<Place>(),
             Self::DistinctFixed(_) | Self::DistinctBytes(_) => size_of::<u64>(),
             Self::Samples(_) => size_of::<Vec<f64>>(),
             Self::SharedSamples(_) => 0,
@@ -1549,7 +1551,7 @@ impl State {
             Self::Fixed(best) => best.resize(groups, None),
             Self::Wide(best) => best.resize(groups, None),
             Self::Bytes(best) => best.resize(groups, SsoBytes::None),
-            Self::Values(values) => values.resize(groups, None),
+            Self::Picked(picked) => picked.places.resize(groups, NOWHERE),
             Self::DistinctFixed(DistinctFixed::Single(_))
             | Self::DistinctBytes(DistinctBytes::Single(_))
             | Self::SharedSamples(_) => {}
@@ -2664,6 +2666,8 @@ struct Inputs<'a> {
     masks: &'a [Option<Mask>],
     /// The rows to use instead of those of the filter.
     distinct: Option<&'a Mask>,
+    /// Which of the arrays are decoded and keep no other memory alive.
+    compacted: &'a [bool],
     rows: usize,
 }
 
@@ -2681,6 +2685,7 @@ impl Aggregate {
             arrays,
             masks,
             distinct,
+            compacted,
             rows,
         } = inputs;
         if matches!(self.state, State::SharedSamples(_)) {
@@ -2701,9 +2706,10 @@ impl Aggregate {
             return Ok(0);
         };
         let mut held = 0i64;
-        if let State::Values(values) = &mut self.state {
+        if let State::Picked(picked) = &mut self.state {
             let last = self.operation == atoms::last();
-            return pick(values, &arrays[*input], &chosen, groups, last, ctx);
+            let compacted = compacted.get(*input).is_some_and(|&compacted| compacted);
+            return picked.update(&arrays[*input], &chosen, groups, last, compacted, ctx);
         }
         let maximum = self.operation == atoms::max();
         if let State::Count(counts) = &mut self.state {
@@ -2952,7 +2958,7 @@ impl Aggregate {
                     update_moments_grouped(moments, &column.cells, valid, groups, dtype)?;
                 }
             },
-            State::Count(_) | State::Values(_) | State::SharedSamples(_) => {
+            State::Count(_) | State::Picked(_) | State::SharedSamples(_) => {
                 return Err(atoms::internal());
             }
         }
@@ -3003,13 +3009,8 @@ impl Aggregate {
                     }
                 }
             }
-            (State::Values(values), State::Values(more)) => {
-                for (group, value) in pairs.zip(more) {
-                    if value.is_some() && (last || values[group].is_none()) {
-                        held += scalar_bytes(&value) - scalar_bytes(&values[group]);
-                        values[group] = value;
-                    }
-                }
+            (State::Picked(picked), State::Picked(more)) => {
+                held += picked.merge(more, groups, last)?
             }
             (
                 State::DistinctFixed(DistinctFixed::Single(into)),
@@ -3348,17 +3349,7 @@ impl Aggregate {
                 }
                 Ok(builder.finish())
             }
-            State::Values(values) => {
-                let dtype = known()?.as_nullable();
-                build(&dtype, values.into_iter(), |value| {
-                    value
-                        .map(|value| {
-                            Scalar::try_new(dtype.clone(), value.value().cloned())
-                                .map_err(|_| atoms::internal())
-                        })
-                        .transpose()
-                })
-            }
+            State::Picked(picked) => picked.finish(&known()?.as_nullable(), ctx),
         }
     }
 }
@@ -3526,56 +3517,257 @@ fn keep_best<T: Ord>(
     }
 }
 
-fn scalar_bytes(value: &Option<Scalar>) -> i64 {
-    value
-        .as_ref()
-        .map_or(0, |value| value.approx_nbytes() as i64)
+/// Bytes of values that were replaced and are not freed yet, beside as many as are in use.
+const PICKED_SLACK: u64 = 1024 * 1024;
+/// Parts that are joined at first. The number doubles each time.
+const PICKED_PARTS: usize = 64;
+
+/// The part and the row in it that holds the value of a group.
+type Place = (u32, u32);
+/// The place of a value that was not found yet.
+const NOWHERE: Place = (u32::MAX, 0);
+
+/// The first or last value of each group that is not null. Reading single values of an encoded
+/// column is slow, so those that a batch adds are taken from it together.
+struct Picked {
+    /// Columns that keep no other memory alive, with the average bytes of a row.
+    parts: Vec<(ArrayRef, u64)>,
+    places: Vec<Place>,
+    /// Bytes of the values in use, and of all.
+    used: u64,
+    stored: u64,
+    /// The number of parts from which they are joined.
+    most: usize,
+    /// Whether the last batch added few first values, as those of most groups are known.
+    settled: Arc<AtomicBool>,
 }
 
-/// Keeps the first or last value of each group that is not null.
-fn pick(
-    values: &mut [Option<Scalar>],
-    array: &ArrayRef,
-    chosen: &Mask,
-    groups: Option<&[u32]>,
-    last: bool,
-    ctx: &mut ExecutionCtx,
-) -> Result<i64, Atom> {
-    let valid = array
-        .validity()
-        .and_then(|validity| validity.execute_mask(array.len(), ctx))
-        .map_err(read_error)?;
-    let mask = &valid & chosen;
-    let Some(groups) = groups else {
-        if !last && values[0].is_some() {
-            return Ok(0);
+impl Default for Picked {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            places: Vec::new(),
+            used: 0,
+            stored: 0,
+            most: PICKED_PARTS,
+            settled: Arc::default(),
         }
-        let row = if last { mask.last() } else { mask.first() };
-        let Some(row) = row else {
-            return Ok(0);
-        };
-        let value = Some(array.execute_scalar(row, ctx).map_err(read_error)?);
-        let held = scalar_bytes(&value) - scalar_bytes(&values[0]);
-        values[0] = value;
-        return Ok(held);
-    };
-    let mut rows: HashMap<u32, usize> = HashMap::new();
-    each_valid(&mask, groups, |row, group| {
-        if last {
-            rows.insert(group as u32, row);
-        } else if values[group].is_none() {
-            rows.entry(group as u32).or_insert(row);
-        }
-    });
-    let mut held = 0;
-    let mut probe = array.repeated_probe();
-    for (group, row) in rows {
-        let value = probe.execute_scalar(row, ctx).map_err(read_error)?;
-        let value = Some(value);
-        held += scalar_bytes(&value) - scalar_bytes(&values[group as usize]);
-        values[group as usize] = value;
     }
-    Ok(held)
+}
+
+impl Picked {
+    /// Adds a batch. `compacted` tells that `array` is decoded and keeps no other memory alive.
+    fn update(
+        &mut self,
+        array: &ArrayRef,
+        chosen: &Mask,
+        groups: Option<&[u32]>,
+        last: bool,
+        compacted: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<i64, Atom> {
+        if groups.is_none() && !last && self.places[0] != NOWHERE {
+            return Ok(0);
+        }
+        let valid = array
+            .validity()
+            .and_then(|validity| validity.execute_mask(array.len(), ctx))
+            .map_err(read_error)?;
+        let mask = &valid & chosen;
+        let Some(groups) = groups else {
+            let row = if last { mask.last() } else { mask.first() };
+            let Some(row) = row else {
+                return Ok(0);
+            };
+            // One value is read faster on its own.
+            let value = array.execute_scalar(row, ctx).map_err(read_error)?;
+            let before = self.used;
+            self.used = value.approx_nbytes() as u64;
+            self.stored = self.used;
+            self.parts = vec![(ConstantArray::new(value, 1).into_array(), self.used)];
+            self.places[0] = (0, 0);
+            return Ok(self.used as i64 - before as i64);
+        };
+        let row = |row: usize| (row, groups[row]);
+        match (mask.bit_buffer(), last) {
+            (AllOr::None, _) => Ok(0),
+            (AllOr::All, false) => {
+                self.add(array, (0..groups.len()).map(row), last, compacted, ctx)
+            }
+            (AllOr::All, true) => {
+                let rows = (0..groups.len()).rev();
+                self.add(array, rows.map(row), last, compacted, ctx)
+            }
+            (AllOr::Some(bits), false) => {
+                self.add(array, bits.set_indices().map(row), last, compacted, ctx)
+            }
+            (AllOr::Some(bits), true) => {
+                let rows: Vec<usize> = bits.set_indices().collect();
+                let rows = rows.into_iter().rev();
+                self.add(array, rows.map(row), last, compacted, ctx)
+            }
+        }
+    }
+
+    /// Adds rows of `array` with their groups. The first one of a group counts, so the rows come
+    /// in reverse for last values.
+    fn add(
+        &mut self,
+        array: &ArrayRef,
+        rows: impl Iterator<Item = (usize, u32)>,
+        last: bool,
+        compacted: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<i64, Atom> {
+        let before = self.used;
+        let part = u32::try_from(self.parts.len()).map_err(|_| atoms::resource_limit())?;
+        let mut picked: Vec<(usize, u32)> = Vec::new();
+        for (row, group) in rows {
+            let place = &mut self.places[group as usize];
+            if *place == NOWHERE {
+                *place = (part, 0);
+            } else if last && place.0 != part {
+                self.used -= self.parts[place.0 as usize].1;
+                *place = (part, 0);
+            } else {
+                continue;
+            }
+            picked.push((row, group));
+        }
+        if !last {
+            let few = picked.len() < array.len() / 8;
+            self.settled.store(few, AtomicOrdering::Relaxed);
+        }
+        if picked.is_empty() {
+            return Ok(0);
+        }
+        if last {
+            picked.reverse();
+        }
+        // Taking most rows of a column would only copy it.
+        let all =
+            compacted && picked.len() >= array.len() / 2 && u32::try_from(array.len()).is_ok();
+        let values = if all {
+            for &(row, group) in &picked {
+                self.places[group as usize].1 = row as u32;
+            }
+            array.clone()
+        } else {
+            for (index, &(_, group)) in picked.iter().enumerate() {
+                self.places[group as usize].1 = index as u32;
+            }
+            let rows = row_indices(picked.iter().map(|&(row, _)| row as u64).collect());
+            let values = array.take(rows).and_then(|values| compact(values, ctx));
+            values.map_err(read_error)?
+        };
+        let width = values.nbytes().div_ceil(values.len() as u64);
+        self.used += width * picked.len() as u64;
+        self.stored += width * values.len() as u64;
+        self.parts.push((values, width));
+        if self.parts.len() > self.most || self.stored > 2 * self.used + PICKED_SLACK {
+            self.join(ctx)?;
+        }
+        Ok(self.used as i64 - before as i64)
+    }
+
+    /// Adds the values of a later part of the data, whose groups are numbered by `groups` here.
+    fn merge(&mut self, more: Self, groups: &[u32], last: bool) -> Result<i64, Atom> {
+        let mut ctx = request::executor()?.session.create_execution_ctx();
+        let mut rows: Vec<Vec<(usize, u32)>> = vec![Vec::new(); more.parts.len()];
+        for (&(part, row), &group) in more.places.iter().zip(groups) {
+            if let Some(rows) = rows.get_mut(part as usize) {
+                rows.push((row as usize, group));
+            }
+        }
+        let mut held = 0;
+        for ((values, _), mut rows) in more.parts.into_iter().zip(rows) {
+            // The numbers of a batch may stand for the same group, whose first row then counts.
+            if !rows.is_sorted() {
+                rows.sort_unstable();
+            }
+            held += if last {
+                self.add(&values, rows.into_iter().rev(), last, true, &mut ctx)?
+            } else {
+                self.add(&values, rows.into_iter(), last, true, &mut ctx)?
+            };
+        }
+        Ok(held)
+    }
+
+    /// Copies the values in use to a single part, which frees the others.
+    fn join(&mut self, ctx: &mut ExecutionCtx) -> Result<(), Atom> {
+        if self.parts.len() > self.most {
+            self.most *= 2;
+        }
+        let rows = self.rows().flatten().collect();
+        let values = self.take(row_indices(rows), ctx)?;
+        let known = self.places.iter_mut().filter(|place| **place != NOWHERE);
+        for (row, place) in known.enumerate() {
+            *place = (0, row as u32);
+        }
+        let width = values.nbytes().div_ceil(values.len().max(1) as u64);
+        self.used = width * values.len() as u64;
+        self.stored = self.used;
+        self.parts = vec![(values, width)];
+        Ok(())
+    }
+
+    /// The row of each group in all parts one after the other.
+    fn rows(&self) -> impl Iterator<Item = Option<u64>> {
+        let mut end = 0;
+        let starts: Vec<u64> = self
+            .parts
+            .iter()
+            .map(|(values, _)| {
+                let start = end;
+                end += values.len() as u64;
+                start
+            })
+            .collect();
+        self.places
+            .iter()
+            .map(move |&(part, row)| Some(starts.get(part as usize)? + u64::from(row)))
+    }
+
+    /// Takes rows of all parts, which are used up.
+    fn take(&mut self, rows: ArrayRef, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
+        let mut parts: Vec<ArrayRef> = std::mem::take(&mut self.parts)
+            .into_iter()
+            .map(|(values, _)| values)
+            .collect();
+        let values = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            let dtype = parts.first().ok_or_else(atoms::internal)?.dtype().clone();
+            let parts = ChunkedArray::try_new(parts, dtype).map_err(read_error)?;
+            decoded(&parts.into_array(), ctx)?
+        };
+        values
+            .take(rows)
+            .and_then(|values| compact(values, ctx))
+            .map_err(read_error)
+    }
+
+    fn finish(mut self, dtype: &DType, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
+        if self.parts.is_empty() {
+            return build(dtype, self.places.iter(), |_| Ok(None));
+        }
+        let mut found = BitBufferMut::with_capacity(self.places.len());
+        let mut rows = Vec::with_capacity(self.places.len());
+        for row in self.rows() {
+            found.append(row.is_some());
+            rows.push(row.unwrap_or(0));
+        }
+        let found = Validity::from_bit_buffer(found.freeze(), Nullability::Nullable);
+        let rows = PrimitiveArray::new(Buffer::from(rows), found);
+        let values = self.take(rows.into_array(), ctx)?;
+        if values.dtype() == dtype {
+            Ok(values)
+        } else {
+            let values = values.cast(dtype.clone()).map_err(read_error)?;
+            decoded(&values, ctx)
+        }
+    }
 }
 
 fn build<T>(
@@ -4060,6 +4252,7 @@ impl Groups {
                         arrays: &[],
                         masks: &[],
                         distinct: None,
+                        compacted: &[],
                         rows: 1,
                     };
                     let held = aggregate.update(inputs, None, ctx)?;
@@ -4162,7 +4355,7 @@ impl Groups {
             if let Some((input, _)) = aggregate.input
                 && !matches!(
                     aggregate.state,
-                    State::Count(_) | State::Values(_) | State::SharedSamples(_)
+                    State::Count(_) | State::Picked(_) | State::SharedSamples(_)
                 )
                 && !columns.contains(&input)
             {
@@ -4187,8 +4380,19 @@ impl Groups {
                 .aggregates
                 .iter()
                 .map(|aggregate| {
-                    let in_any_order = is_o1_order_insensitive(&aggregate.state);
-                    self.keys > 0 && in_any_order && (integer || !adds_floats(&aggregate.state))
+                    let merged = is_o1_order_insensitive(&aggregate.state)
+                        || matches!(aggregate.state, State::Picked(_));
+                    self.keys > 0 && merged && (integer || !adds_floats(&aggregate.state))
+                })
+                .collect(),
+            picked: self
+                .aggregates
+                .iter()
+                .map(|aggregate| match (&aggregate.state, &aggregate.input) {
+                    (State::Picked(picked), Some((input, _))) if self.keys > 0 => {
+                        Some((*input, picked.settled.clone()))
+                    }
+                    _ => None,
                 })
                 .collect(),
             distinct: self
@@ -4265,6 +4469,7 @@ impl Groups {
             columns,
             masks,
             distinct,
+            compacted,
             partial,
             ..
         } = batch;
@@ -4310,6 +4515,7 @@ impl Groups {
                 arrays: &arrays,
                 masks: &masks,
                 distinct,
+                compacted: &compacted,
                 rows,
             };
             let numbers = numbers.as_ref().map(|numbers| numbers.as_slice());
@@ -4528,6 +4734,8 @@ struct Needs {
     /// Which aggregates can be computed for each batch and merged. The last digits of a sum of
     /// floats could change, so those are only merged for one integer key.
     partial: Vec<bool>,
+    /// The input of each aggregate that picks values of groups, and whether it has most of them.
+    picked: Vec<Option<(usize, Arc<AtomicBool>)>>,
     /// The input and the condition of each aggregate that counts distinct values of groups.
     distinct: Vec<Option<(usize, Option<usize>)>>,
     /// Whether to number the rows of batches with many keys too, if the keys often repeat.
@@ -4548,6 +4756,8 @@ struct Prepared {
     repeated: bool,
     /// The rows for each aggregate that counts distinct values, without most repeated ones.
     distinct: Vec<Option<Mask>>,
+    /// Which of the arrays are decoded and keep no other memory alive.
+    compacted: Vec<bool>,
     /// Some of the aggregates for each number. The others read `columns`.
     partial: Option<Vec<Option<Aggregate>>>,
     /// `keys`, ready to be looked up by several workers.
@@ -4583,6 +4793,7 @@ impl Needs {
             masks: Vec::new(),
             repeated: false,
             distinct: Vec::new(),
+            compacted: Vec::new(),
             partial: None,
             hashed: None,
         };
@@ -4675,9 +4886,32 @@ impl Needs {
                     .push(Some(without_repeats(&both, false, &valid)?));
             }
         }
+        if prepared.numbers.is_none() {
+            // Every batch then adds many values, unless they are first ones that are known.
+            prepared.compacted = vec![false; prepared.arrays.len()];
+            for (input, settled) in self.picked.iter().flatten() {
+                if !settled.load(AtomicOrdering::Relaxed) && !prepared.compacted[*input] {
+                    let array = &mut prepared.arrays[*input];
+                    *array = compact(array.clone(), ctx).map_err(read_error)?;
+                    prepared.compacted[*input] = true;
+                }
+            }
+        }
         prepared.columns = columns;
         prepared.masks = masks;
         Ok(prepared)
+    }
+
+    /// Which aggregates are worth computing for a batch on its own.
+    fn mergeable(&self) -> Vec<bool> {
+        let settled = |picked: &Option<(usize, Arc<AtomicBool>)>| {
+            let settled = picked.as_ref().map(|(_, settled)| settled);
+            settled.is_some_and(|settled| settled.load(AtomicOrdering::Relaxed))
+        };
+        let partial = self.partial.iter().zip(&self.picked);
+        partial
+            .map(|(&partial, picked)| partial && !settled(picked))
+            .collect()
     }
 }
 
@@ -4717,6 +4951,7 @@ impl Prepared {
                 arrays: &self.arrays,
                 masks: &self.masks,
                 distinct: None,
+                compacted: &[],
                 rows: self.rows,
             };
             aggregate.update(inputs, numbers, ctx)?;
@@ -5268,6 +5503,7 @@ fn scan_group(
                                         arrays: &arrays,
                                         masks: &masks,
                                         distinct: None,
+                                        compacted: &[],
                                         rows,
                                     };
                                     agg.update(inputs, None, &mut ctx)?;
@@ -5354,7 +5590,8 @@ fn scan_group(
                                     // Without keys, there is nothing to look up.
                                     let groups = Groups::new(&dtype, 0, (*specs).clone(), limits)
                                         .map_err(Refusal::code)?;
-                                    batch.aggregate(groups.aggregates, &needs.partial, &mut ctx)?;
+                                    let mergeable = needs.mergeable();
+                                    batch.aggregate(groups.aggregates, &mergeable, &mut ctx)?;
                                 }
                                 if let Some(text) = text {
                                     batch.hash(text, &mut ctx)?;
