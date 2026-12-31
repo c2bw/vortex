@@ -241,8 +241,17 @@ impl StoreClient {
                 left = left.saturating_sub(started.elapsed() / running as u32);
             }
         };
+        let answered = async {
+            let response = HttpService::call(&self.uploads, request).await?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            // The store reads the body of an error, which has to arrive in time as well.
+            let (parts, body) = response.into_parts();
+            Ok(HttpResponse::from_parts(parts, body.bytes().await?.into()))
+        };
         tokio::select! {
-            response = HttpService::call(&self.uploads, request) => response,
+            response = answered => response,
             _ = expired => Err(HttpError::new(HttpErrorKind::Timeout, Failure::Temporary)),
         }
     }

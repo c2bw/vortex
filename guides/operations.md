@@ -102,7 +102,11 @@ and deletes it automatically on completion, error, cancellation or owner exit.
   `:max_queued` of its session or `:max_queued_jobs` is below 16.
 - **Slow connections**: uploads of one client that run at the same time slow each other down. The
   client's `:request_timeout` counts the time of each one only by its share, so an upload that
-  fits alone also fits beside others.
+  fits alone also fits beside others. When the store hangs, they therefore fail only after
+  `:request_timeout` times the number of uploads in flight, where each part counts as one, or
+  after `:timeout` if that is earlier. With the defaults of 15 and 30 seconds, 8 hung files of a
+  partitioned write take 2 minutes to fail, as each of them may take 8 times `:timeout`, and one
+  hung upload in 4 parts takes 30 seconds. Lower `:request_timeout` to notice this sooner.
 - **Orphan cleanup**: if the OS process terminates abruptly (`SIGKILL`), call
   `Vortex.Storage.cleanup_staging/1` on the configured staging directory at startup. It
   removes only orphaned `.vortex-stage-*` entries that are not owned by an active upload

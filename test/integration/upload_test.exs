@@ -108,6 +108,24 @@ defmodule Vortex.UploadTest do
       assert {:ok, %{multipart_cleanup_failures: 0}} = Storage.stats(client)
     end
 
+    test "fails in time when an error stalls in its body", %{server: server} do
+      client = S3Server.client(server, request_timeout: 500)
+
+      S3Server.fault(
+        server,
+        &if(&1.kind in [:put, :part], do: {:stall, "500 Internal Server Error"})
+      )
+
+      for {opts, code} <- [{[], :io}, {[multipart_threshold: @part], :commit_unknown}] do
+        started = System.monotonic_time(:millisecond)
+
+        assert {:error, %Error{code: ^code}} =
+                 write(client, "a.vortex", numbers(8), [timeout: 10_000] ++ opts)
+
+        assert System.monotonic_time(:millisecond) - started < 5_000
+      end
+    end
+
     test "checks its options", %{client: client} do
       for bad <- [0, 17, 1.5, :many] do
         assert_raise ArgumentError, ~r/upload_concurrency/, fn ->
@@ -188,8 +206,8 @@ defmodule Vortex.UploadTest do
       :telemetry.attach(
         id,
         [:vortex, :storage, :transfer],
-        fn _, measured, metadata, _ -> send(parent, {:transfer, self(), measured, metadata}) end,
-        nil
+        &__MODULE__.transferred/4,
+        parent
       )
 
       on_exit(fn -> :telemetry.detach(id) end)
@@ -265,6 +283,9 @@ defmodule Vortex.UploadTest do
       assert Vortex.Runtime.stats().active_jobs == 0
     end
   end
+
+  def transferred(_event, measured, metadata, parent),
+    do: send(parent, {:transfer, self(), measured, metadata})
 
   # About 9 MB/s for all uploads together.
   defp shared_link do

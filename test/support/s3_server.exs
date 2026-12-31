@@ -5,7 +5,8 @@ defmodule Vortex.Test.S3Server do
 
   @doc """
   Starts a server. `fault` gets every request as a map with `:method`, `:key`, `:query`, `:headers`
-  and `:size`, and returns `nil`, `{:wait, milliseconds}` or `{:reply, status, headers}`.
+  and `:size`, and returns `nil`, `{:wait, milliseconds}`, `{:reply, status, headers}` or `{:stall, status}`, which
+  never sends the body it announces.
   """
   def start(fault \\ fn _request -> nil end) do
     options = [:binary, active: false, packet: :http_bin, ip: {127, 0, 0, 1}, backlog: 256]
@@ -71,6 +72,7 @@ defmodule Vortex.Test.S3Server do
       {status, headers, reply} =
         case fault do
           {:reply, status, headers} -> {status, headers, ""}
+          {:stall, status} -> {status, [{"content-length", 10}], ""}
           _ -> Agent.get_and_update(state, &answer(request, body, &1))
         end
 
