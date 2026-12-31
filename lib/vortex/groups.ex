@@ -109,6 +109,25 @@ defmodule Vortex.Groups do
 
   defp aggregate!(_aggregate), do: invalid!()
 
+  @doc """
+  The plan and the aggregates without a condition that all of them share, which the plan then has
+  as a filter. That skips the parts of a file, or whole files, in which no row can match. Returns
+  `nil` if there is none, or if the plan has a limit, which counts rows without the condition.
+  """
+  def filtered(%Scan{limit: nil} = plan, aggregates)
+      when is_list(aggregates) or is_map(aggregates) do
+    split =
+      for {name, spec} <- aggregates, {spec, where} = condition(spec), do: {{name, spec}, where}
+
+    with [{_, %Expr{ast: ast} = where} | _] <- split,
+         true <- length(split) == Enum.count(aggregates),
+         true <- Enum.all?(split, &match?({_, %Expr{ast: ^ast}}, &1)),
+         do: {Vortex.filter(plan, where), Enum.map(split, &elem(&1, 0))},
+         else: (_ -> nil)
+  end
+
+  def filtered(_plan, _aggregates), do: nil
+
   # Splits off `where: condition`, the last element of a tuple.
   defp condition({:count, [where: %Expr{} = where]}), do: {:count, where}
 

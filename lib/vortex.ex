@@ -701,8 +701,17 @@ defmodule Vortex do
     opts = Options.request!(opts, structs: true, max_bytes: 256 * 1024 * 1024)
     limits = {1, Options.uint!(opts[:max_bytes], :max_bytes)}
 
-    plan
-    |> group([], aggregates, limits, Request.deadline(opts[:timeout]), :aggregate)
+    deadline = Request.deadline(opts[:timeout])
+
+    result =
+      with {filtered, plain} <- Vortex.Groups.filtered(plan, aggregates),
+           {:error, %Error{code: code}} when code in [:invalid_expression, :type_mismatch] <-
+             group(filtered, [], plain, limits, deadline, :aggregate) do
+        # As a condition of the aggregates, it gives the error that names one of them.
+        nil
+      end
+
+    (result || group(plan, [], aggregates, limits, deadline, :aggregate))
     |> Vortex.Groups.to_map(aggregates, opts)
   end
 

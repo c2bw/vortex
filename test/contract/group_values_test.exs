@@ -148,4 +148,101 @@ defmodule Vortex.GroupValuesTest do
       end
     end
   end
+
+  describe "a condition that all aggregates share" do
+    setup %{tmp_dir: dir} do
+      rows =
+        for id <- 0..19_999 do
+          %{id: id, val: if(rem(id, 7) > 0, do: id / 4), text: "text #{rem(id * 7, 1_000)}"}
+        end
+
+      schema = [id: :i64, val: {:nullable, :f64}, text: :utf8]
+      table = Array.from_rows!(rows, schema: schema)
+      %{sources: [open(table, dir), dataset(table, dir)], rows: rows}
+    end
+
+    defp aggregates(where) do
+      [
+        n: {:count, where: where},
+        vals: {:count, :val, where: where},
+        nulls: {:null_count, :val, where: where},
+        sum: {:sum, :id, where: where},
+        most: {:max, :text, where: where},
+        texts: {:count_distinct, :text, where: where},
+        first: {:first, :val, where: where},
+        last: {:last, :id, where: where},
+        half: {:median, :id, where: where}
+      ]
+    end
+
+    # The same with a first aggregate of all rows.
+    defp each(source, where),
+      do: source |> Vortex.aggregate!([{:all, :count} | aggregates(where)]) |> Map.delete(:all)
+
+    test "gives what each of them gives", %{sources: sources, rows: rows} do
+      conditions = [
+        {Vortex.expr(id >= 19_500), &(&1.id >= 19_500)},
+        {Vortex.expr(val > 100.0 and id < 700),
+         &(&1.val != nil and &1.val > 100.0 and &1.id < 700)},
+        {Vortex.expr(is_null(val)), &(&1.val == nil)},
+        {Vortex.expr(id >= 0), fn _ -> true end},
+        {Vortex.expr(id < 0), fn _ -> false end}
+      ]
+
+      for source <- sources, {where, match} <- conditions do
+        found = Vortex.aggregate!(source, aggregates(where))
+        kept = Enum.filter(rows, match)
+        assert found == each(source, where)
+        assert found == Vortex.aggregate!(source, Map.new(aggregates(where)))
+        assert found.n == length(kept)
+        assert found.sum == if(kept != [], do: kept |> Enum.map(& &1.id) |> Enum.sum())
+        assert found.most == kept |> Enum.map(& &1.text) |> Enum.max(fn -> nil end)
+        assert found.first == kept |> Enum.map(& &1.val) |> Enum.find(& &1)
+
+        # A query with a filter, columns and a range of its own.
+        query =
+          source
+          |> Vortex.select([:text, id: Vortex.expr(id + 1), val: Vortex.expr(val * 2)])
+          |> Vortex.filter(Vortex.expr(val > 1_000))
+
+        assert Vortex.aggregate!(query, aggregates(where)) == each(query, where)
+      end
+
+      file = hd(sources)
+      where = Vortex.expr(rem(id, 2) == 1)
+
+      for query <- [
+            Vortex.row_range(file, 100, 5_000),
+            Vortex.limit(file, 10),
+            Vortex.limit(file, 0)
+          ],
+          do: assert(Vortex.aggregate!(query, aggregates(where)) == each(query, where))
+
+      assert %{n: 5} = Vortex.aggregate!(Vortex.limit(file, 10), aggregates(where))
+    end
+
+    test "gives the same errors", %{sources: sources} do
+      for source <- sources do
+        for where <- [Vortex.expr(id + 1), Vortex.expr(missing > 1), Vortex.expr(id == "text")] do
+          same = Vortex.aggregate(source, a: {:sum, :id, where: where}, b: {:count, where: where})
+          assert {:error, %Error{} = error} = same
+
+          assert {:error, other} =
+                   Vortex.aggregate(source, a: {:sum, :id, where: where}, b: :count)
+
+          assert Map.take(error, [:code, :operation, :details, :source]) ==
+                   Map.take(other, [:code, :operation, :details, :source])
+        end
+
+        assert {:error, %Error{code: :type_mismatch, details: %{field: "a"}}} =
+                 Vortex.aggregate(source, a: {:sum, :id, where: Vortex.expr(id + 1)})
+
+        assert {:error, %Error{details: %{field: "b"}}} =
+                 Vortex.aggregate(source,
+                   a: {:count, where: Vortex.expr(id > 1)},
+                   b: {:sum, :text, where: Vortex.expr(id > 1)}
+                 )
+      end
+    end
+  end
 end
