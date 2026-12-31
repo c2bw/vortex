@@ -152,6 +152,11 @@ fn of_struct<'a>(value: Term<'a>, module: Term<'a>) -> Option<Kind<'a>> {
     }
 }
 
+/// Whether a time zone is UTC, which has two names.
+fn utc(zone: Term<'_>) -> bool {
+    bytes(zone).is_some_and(|zone| zone == b"Etc/UTC" || zone == b"UTC")
+}
+
 /// How many digits an integer has, or nothing if they are too many for a decimal.
 fn digits(coefficient: Term<'_>) -> Option<i64> {
     if let Ok(value) = coefficient.decode::<i64>() {
@@ -227,7 +232,9 @@ impl<'a> Type<'a> {
             | (Date, Date)
             | (Time, Time)
             | (Naive, Naive) => return true,
-            (DateTime(zone), DateTime(other)) => return zone == other,
+            (DateTime(zone), DateTime(other)) => {
+                return zone == other || (utc(*zone) && utc(*other));
+            }
             (Integer | Float | Special, Integer | Float | Special) => Float,
             (Text | Atom | Special, Text | Atom | Special) => Text,
             (Decimal(whole, scale), Decimal(other_whole, other_scale)) => {
@@ -317,8 +324,7 @@ impl<'a> Type<'a> {
             Kind::Time => (atoms::time(), atoms::us()).encode(env),
             Kind::Naive => (atoms::timestamp(), atoms::us(), atoms::nil()).encode(env),
             Kind::DateTime(zone) => {
-                let utc = bytes(*zone).is_some_and(|zone| zone == b"Etc/UTC");
-                let zone = if utc { "UTC".encode(env) } else { *zone };
+                let zone = if utc(*zone) { "UTC".encode(env) } else { *zone };
                 (atoms::timestamp(), atoms::us(), zone).encode(env)
             }
             Kind::Decimal(whole, scale) => {
@@ -533,6 +539,7 @@ fn guessed_table<'a>(
         return Ok(None);
     };
     let mut fields = Vec::with_capacity(named.len());
+    let mut keys = Vec::with_capacity(named.len());
     for (name, column) in named {
         let Ok(dtype) = column.values.native(env) else {
             return Ok(None);
@@ -543,8 +550,9 @@ fn guessed_table<'a>(
             dtype
         };
         fields.push((name, dtype));
+        keys.push(column.key);
     }
-    match build(env, rows, fields, gaps, true) {
+    match build(env, rows, fields, gaps, Some(&keys)) {
         Ok(array) => Ok(Some(array)),
         Err(error) if error.0 == atoms::resource_limit() => Err(error),
         Err(_) => Ok(None),
@@ -556,10 +564,10 @@ fn build<'a>(
     rows: Term<'a>,
     fields: Vec<(String, DType)>,
     gaps: bool,
-    tighten: bool,
+    guessed: Option<&[Term<'a>]>,
 ) -> Result<ArrayRef, InputError> {
     let mut budget = convert::MAX_INPUT_BYTES;
-    convert::rows_input(env, rows, fields, gaps, tighten, &mut budget, MAX_ROWS)
+    convert::rows_input(env, rows, fields, gaps, guessed, &mut budget, MAX_ROWS)
 }
 
 /// A table of rows, with the types of their values.
@@ -575,7 +583,7 @@ pub fn table<'a>(env: Env<'a>, rows: Term<'a>, gaps: bool) -> Result<ArrayRef, I
     let fields = named(&columns, gaps).map_err(failed)?.into_iter();
     let fields = fields.map(|(name, column)| Ok((name, column.values.native(env)?)));
     let fields = fields.collect::<Result<_, _>>().map_err(failed)?;
-    build(env, rows, fields, gaps, false)
+    build(env, rows, fields, gaps, None)
 }
 
 /// An array of a list, with the type of its values.

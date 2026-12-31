@@ -2460,6 +2460,12 @@ impl RowColumn {
         }
     }
 
+    /// Takes values only from this key, whether it is an atom or text.
+    fn only(&mut self, key: Term<'_>) {
+        self.bin_key = key.as_c_arg();
+        self.atom_key = None;
+    }
+
     /// The value of this column in a map with text or atoms as keys. The kind of key that was
     /// there last is tried first. Nothing is found in other terms.
     #[inline]
@@ -2553,14 +2559,15 @@ impl ListBuilder {
 /// using pre-encoded binary/existing-atom keys and raw `enif_*` typed column builders.
 /// Wired into `#[rustler::nif] fn array_from_rows` in Wave 2.
 ///
-/// With `tighten`, columns of guessed types that turn out to have no nulls are not nullable.
+/// With `guessed`, the types come from the first rows, whose keys these are. Then a row with the same
+/// name as the other kind of key is an error, and columns that get no nulls are not nullable.
 #[allow(dead_code)]
 pub fn rows_input(
     env: Env<'_>,
     rows: Term<'_>,
     schema: Vec<(String, DType)>,
     missing_nil: bool,
-    tighten: bool,
+    guessed: Option<&[Term<'_>]>,
     budget: &mut usize,
     max_rows: usize,
 ) -> Result<ArrayRef, (Atom, Option<String>, usize)> {
@@ -2591,11 +2598,14 @@ pub fn rows_input(
     let mut seen_names = std::collections::HashSet::with_capacity(schema.len());
     let mut columns = Vec::with_capacity(schema.len());
     let mut fast_cols = 0usize;
-    for (name, col_dtype) in schema {
+    for (index, (name, col_dtype)) in schema.into_iter().enumerate() {
         if !seen_names.insert(name.clone()) || name.len() > 4096 {
             return Err((atoms::schema_mismatch(), None, 0));
         }
-        let column = RowColumn::new(env, &name, ColBuilder::new(env, &col_dtype, len));
+        let mut column = RowColumn::new(env, &name, ColBuilder::new(env, &col_dtype, len));
+        if let Some(key) = guessed.and_then(|keys| keys.get(index)) {
+            column.only(*key);
+        }
         if !column.builder.charges() {
             fast_cols += 1;
         }
@@ -2661,7 +2671,7 @@ pub fn rows_input(
     let mut names = Vec::with_capacity(ncols);
     let mut children = Vec::with_capacity(ncols);
     for mut col in columns {
-        if tighten {
+        if guessed.is_some() {
             col.builder.tighten();
         }
         let array = col

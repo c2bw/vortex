@@ -405,7 +405,16 @@ defmodule Vortex.DataTest do
     plain =
       [1, 2 ** 70, -1.5, true, nil, "text", <<255>>, <<1::3>>, :atom, :nan, :infinity] ++
         [~D[2026-01-01], ~T[10:00:00], ~N[2026-01-01 00:00:00], ~U[2026-01-01 00:00:00Z]] ++
-        [paris, {1}, 1..2, self(), [], %{}, %{"__struct__" => "x"}] ++
+        [
+          %{~U[2026-01-01 00:00:00Z] | time_zone: "UTC"},
+          paris,
+          {1},
+          1..2,
+          self(),
+          [],
+          %{},
+          %{"__struct__" => "x"}
+        ] ++
         Enum.map(
           ~w(0 1.5 -0.001 1e5 1e-5 1e70 1e80 1e-80),
           &Decimal.new/1
@@ -463,6 +472,53 @@ defmodule Vortex.DataTest do
       deep = Enum.reduce(1..depth, 1, fn _, value -> [value] end)
       assert {:error, %Error{}} = Array.from_list([deep])
       assert {:error, %Error{}} = Array.from_rows([%{a: deep}])
+    end
+  end
+
+  test "rows with the same name as another kind of key are an error anywhere" do
+    rows = List.duplicate(%{i: 1, d: ~D[2026-01-01]}, 150)
+    texts = Enum.map(rows, &Map.new(&1, fn {key, value} -> {"#{key}", value} end))
+
+    for {rows, from, to} <- [{rows, :i, "i"}, {rows, :d, "d"}, {texts, "i", :i}],
+        at <- [0, 99, 100, 149] do
+      rows =
+        List.update_at(rows, at, fn row ->
+          {value, row} = Map.pop!(row, from)
+          Map.put(row, to, value)
+        end)
+
+      assert {:error, %Error{code: :schema_mismatch, message: message}} = Array.from_rows(rows)
+      assert message =~ "row #{Kernel.max(at, 1)} does not have the same keys as row 0"
+
+      assert {:error, %Error{code: :schema_mismatch, message: message}} =
+               Array.from_rows(rows, missing: nil)
+
+      assert message =~ "a column name appears twice"
+    end
+  end
+
+  test "both names of UTC are one time zone" do
+    etc = ~U[2026-01-01 00:00:00.000000Z]
+    utc = %{etc | time_zone: "UTC"}
+    type = {:timestamp, :us, "UTC"}
+
+    for {a, b} <- [{etc, utc}, {utc, etc}], count <- [1, 150] do
+      values = List.duplicate(a, count) ++ [b]
+      list = Array.from_list!(values)
+      assert Array.dtype(list) == type
+      assert Array.to_list!(list) == List.duplicate(etc, count + 1)
+
+      rows = Enum.map(values, &%{at: &1, all: [&1, a]})
+      columns = [all: Enum.map(rows, & &1.all), at: values]
+
+      for table <- [
+            Array.from_rows!(rows),
+            Array.from_rows!(rows, missing: nil),
+            Array.from_columns!(columns)
+          ] do
+        assert Array.dtype(table) == {:struct, [{"all", {:list, type}}, {"at", type}]}
+        assert Array.to_list!(table["at"]) == List.duplicate(etc, count + 1)
+      end
     end
   end
 

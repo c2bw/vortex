@@ -78,16 +78,8 @@ fn array_from_rows<'a>(
         }
         let fields = decode_row_schema(schema)?;
         let mut budget = convert::MAX_INPUT_BYTES;
-        convert::rows_input(
-            env,
-            rows,
-            fields,
-            missing_nil,
-            false,
-            &mut budget,
-            1_000_000,
-        )
-        .map(EncodedArray::new)
+        convert::rows_input(env, rows, fields, missing_nil, None, &mut budget, 1_000_000)
+            .map(EncodedArray::new)
     })
 }
 
