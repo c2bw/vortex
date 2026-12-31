@@ -1,35 +1,75 @@
-//! Steps of a merge that several threads share, as merges run outside the runtime.
+//! Steps of merges and sorts that several threads share, as those run outside the runtime.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use rustler::Atom;
 
-use crate::atoms;
+use crate::{atoms, request};
 
 const THREADS: usize = 8;
 /// Entries of a hash table from which starting threads takes less time than adding them.
 pub const WORK: usize = 16_384;
 
-/// How many threads to use for adding this many entries to hash tables.
-pub fn threads(work: usize) -> usize {
-    if work < WORK {
-        return 1;
+static CPUS: LazyLock<usize> =
+    LazyLock::new(|| std::thread::available_parallelism().map_or(4, usize::from));
+
+/// The threads that help callers of `each` at the moment.
+static HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// A place among some helpers, given back when dropped.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(helpers: &'a AtomicUsize, most: usize) -> Option<Self> {
+        helpers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |helpers| {
+                (helpers < most).then_some(helpers + 1)
+            })
+            .ok()
+            .map(|_| Self(helpers))
     }
-    let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-    cpus.min(THREADS)
 }
 
-/// Runs `step` for each item on some threads, of which this is one. Returns the results in the
-/// order of the items, or one of the errors, after which no further item is started.
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// How many threads to use for adding this many entries to hash tables.
+pub fn threads(work: usize) -> usize {
+    if work < WORK { 1 } else { THREADS.min(*CPUS) }
+}
+
+/// Runs `step` for each item on up to `threads` threads, of which this is one. Returns the results
+/// in the order of the items, or one of the errors, after which no further item is started.
+///
+/// All callers together have fewer helpers than one may have threads, so that many of them at once
+/// do not start many threads each: they then work alone, as each has a scheduler. Nobody waits for
+/// a helper to become free.
 pub fn each<T: Send, R: Send>(
     threads: usize,
     items: Vec<T>,
     step: impl Fn(T) -> Result<R, Atom> + Sync,
 ) -> Result<Vec<R>, Atom> {
-    if threads.min(items.len()) <= 1 {
+    let most = request::workers().max(THREADS.min(*CPUS)) - 1;
+    each_with(&HELPERS, most, threads, items, step)
+}
+
+fn each_with<T: Send, R: Send>(
+    helpers: &AtomicUsize,
+    most: usize,
+    threads: usize,
+    items: Vec<T>,
+    step: impl Fn(T) -> Result<R, Atom> + Sync,
+) -> Result<Vec<R>, Atom> {
+    let places: Vec<_> = (1..threads.min(items.len()))
+        .map_while(|_| Place::take(helpers, most))
+        .collect();
+    if places.is_empty() {
         return items.into_iter().map(step).collect();
     }
-    let helpers = threads.min(items.len()) - 1;
     let left = Mutex::new(items.into_iter().enumerate());
     let run = || {
         let mut done = Vec::new();
@@ -50,8 +90,16 @@ pub fn each<T: Send, R: Send>(
     };
     let mut done = std::thread::scope(|scope| {
         // Without a thread for each helper, the others do more.
-        let helpers: Vec<_> = (0..helpers)
-            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+        let run = &run;
+        let helpers: Vec<_> = places
+            .into_iter()
+            .map_while(|place| {
+                let help = move || {
+                    let _place = place;
+                    run()
+                };
+                std::thread::Builder::new().spawn_scoped(scope, help).ok()
+            })
             .collect();
         let mut done = run();
         for helper in helpers {
@@ -80,6 +128,39 @@ mod tests {
                     doubled.is_ok_and(|all| all == (0..count).map(|i| i * 2).collect::<Vec<_>>())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn callers_share_the_helpers_and_go_on_without_one() {
+        let (helpers, others, peak) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        for most in [0, 3] {
+            std::thread::scope(|scope| {
+                for _ in 0..16 {
+                    scope.spawn(|| {
+                        let caller = std::thread::current().id();
+                        let done = each_with(&helpers, most, 8, (0..64).collect(), |item: u64| {
+                            let helps = std::thread::current().id() != caller;
+                            if helps {
+                                let busy = others.fetch_add(1, Ordering::AcqRel) + 1;
+                                peak.fetch_max(busy, Ordering::AcqRel);
+                            }
+                            std::thread::sleep(std::time::Duration::from_micros(100));
+                            if helps {
+                                others.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            Ok(item)
+                        });
+                        assert!(done.is_ok_and(|all| all == (0..64).collect::<Vec<_>>()));
+                    });
+                }
+            });
+            assert!(peak.load(Ordering::Acquire) <= most);
+            assert_eq!(helpers.load(Ordering::Acquire), 0);
         }
     }
 }

@@ -76,7 +76,6 @@ const REPEATS_SAMPLE: usize = 1024;
 const LOOKUP_ROWS: usize = 65_536;
 const DISTINCT_SHARDS: usize = 8;
 const DISTINCT_TILE: usize = 16_384;
-const DISTINCT_MERGE_PARALLEL_THRESHOLD: usize = 16_384;
 
 static DISTINCT_SEED: OnceLock<u64> = OnceLock::new();
 static DISTINCT_BYTES_HASHER: OnceLock<DefaultHashBuilder> = OnceLock::new();
@@ -820,74 +819,15 @@ impl ShardedFixed {
             .zip(other.shards.iter())
             .map(|(a, b)| a.len().min(b.len()))
             .sum();
-        if work < DISTINCT_MERGE_PARALLEL_THRESHOLD {
-            let mut held = 0i64;
-            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += merge_fixed_shard(into, from, seed, watch)?;
-            }
-            return Ok(held);
-        }
-        let threads = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(1, DISTINCT_SHARDS);
-        if threads <= 1 {
-            let mut held = 0i64;
-            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += merge_fixed_shard(into, from, seed, watch)?;
-            }
-            return Ok(held);
-        }
-        let mut pairs: Vec<(&mut HashTable<u64>, HashTable<u64>)> =
-            self.shards.iter_mut().zip(*other.shards).collect();
-        let chunk_size = DISTINCT_SHARDS.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            let mut rest = pairs.split_off(chunk_size.min(pairs.len()));
-            while !rest.is_empty() {
-                let split_at = chunk_size.min(rest.len());
-                let tail = rest.split_off(split_at);
-                let chunk = rest;
-                rest = tail;
-                handles.push(scope.spawn(move || {
-                    let mut local_held = 0i64;
-                    for (into, from) in chunk {
-                        local_held += merge_fixed_shard(into, from, seed, watch)?;
-                    }
-                    Ok::<i64, Atom>(local_held)
-                }));
-            }
-            let mut total_held = 0i64;
-            let mut first_err = None;
-            for (into, from) in pairs {
-                match merge_fixed_shard(into, from, seed, watch) {
-                    Ok(h) => total_held += h,
-                    Err(e) => {
-                        first_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(h)) => total_held += h,
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(atoms::internal());
-                        }
-                    }
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(total_held),
-            }
-        })
+        let pairs = self.shards.iter_mut().zip(*other.shards).collect();
+        let held = parallel::each(
+            parallel::threads(work),
+            pairs,
+            |(into, from): (&mut HashTable<u64>, HashTable<u64>)| {
+                merge_fixed_shard(into, from, seed, watch)
+            },
+        )?;
+        Ok(held.into_iter().sum())
     }
 }
 
@@ -990,74 +930,13 @@ impl ShardedBytes {
             .zip(other.shards.iter())
             .map(|(a, b)| a.table.len().min(b.table.len()))
             .sum();
-        if work < DISTINCT_MERGE_PARALLEL_THRESHOLD {
-            let mut held = 0i64;
-            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += into.merge_from(from, watch)?;
-            }
-            return Ok(held);
-        }
-        let threads = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(1, DISTINCT_SHARDS);
-        if threads <= 1 {
-            let mut held = 0i64;
-            for (into, from) in self.shards.iter_mut().zip(*other.shards) {
-                held += into.merge_from(from, watch)?;
-            }
-            return Ok(held);
-        }
-        let mut pairs: Vec<(&mut BytesShard, BytesShard)> =
-            self.shards.iter_mut().zip(*other.shards).collect();
-        let chunk_size = DISTINCT_SHARDS.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            let mut rest = pairs.split_off(chunk_size.min(pairs.len()));
-            while !rest.is_empty() {
-                let split_at = chunk_size.min(rest.len());
-                let tail = rest.split_off(split_at);
-                let chunk = rest;
-                rest = tail;
-                handles.push(scope.spawn(move || {
-                    let mut local_held = 0i64;
-                    for (into, from) in chunk {
-                        local_held += into.merge_from(from, watch)?;
-                    }
-                    Ok::<i64, Atom>(local_held)
-                }));
-            }
-            let mut total_held = 0i64;
-            let mut first_err = None;
-            for (into, from) in pairs {
-                match into.merge_from(from, watch) {
-                    Ok(h) => total_held += h,
-                    Err(e) => {
-                        first_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(h)) => total_held += h,
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(atoms::internal());
-                        }
-                    }
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(total_held),
-            }
-        })
+        let pairs = self.shards.iter_mut().zip(*other.shards).collect();
+        let held = parallel::each(
+            parallel::threads(work),
+            pairs,
+            |(into, from): (&mut BytesShard, BytesShard)| into.merge_from(from, watch),
+        )?;
+        Ok(held.into_iter().sum())
     }
 }
 

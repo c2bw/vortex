@@ -21,7 +21,9 @@ defmodule Vortex.Runtime do
     * `:max_queued_jobs` - requests that may wait for the runtime, 0 to 65,536 (default
       1,024). `0` makes requests beyond the job cap fail fast.
 
-  4 to 32 more threads, depending on the CPUs, serve blocking file operations.
+  4 to 32 more threads, depending on the CPUs, serve blocking file operations. Sorting a table in
+  memory and merging the groups of several files each run on their caller, with the help of
+  threads that all callers share: at most 7, or one less than `:worker_threads` if that is more.
 
   `stats/0` returns values that span every session in the VM:
 
