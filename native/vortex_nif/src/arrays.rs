@@ -11,12 +11,20 @@ use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{self, ArrayExprExt};
 
-use crate::{Array, EncodedArray, atoms, convert, engine, nesting, request};
+use crate::{Array, EncodedArray, atoms, convert, engine, infer, nesting, request};
 
-type InputError = (Atom, Option<String>, usize);
+pub type InputError = (Atom, Option<String>, usize);
 
+/// Builds an array of a list. Without a dtype, it is inferred.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn array_from_list<'a>(env: Env<'a>, values: Term<'a>, dtype: Term<'a>) -> Term<'a> {
+    if atoms::nil() == dtype {
+        return guarded(env, || {
+            infer::list(env, values)
+                .map(EncodedArray::new)
+                .map_err(|(code, index)| (code, None::<String>, index))
+        });
+    }
     let result = convert::dtype(dtype)
         .map_err(|code| (code, None::<String>, 0))
         .and_then(|dtype| {
@@ -56,15 +64,18 @@ fn decode_row_schema(schema: Term) -> Result<Vec<(String, DType)>, InputError> {
     }
 }
 
+/// Builds a table of rows. Without a schema, it is inferred.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn array_from_rows<'a>(
     env: Env<'a>,
     rows: Term<'a>,
     schema: Term<'a>,
     missing_nil: bool,
-    tighten: bool,
 ) -> Term<'a> {
     guarded(env, || {
+        if atoms::nil() == schema {
+            return infer::table(env, rows, missing_nil).map(EncodedArray::new);
+        }
         let fields = decode_row_schema(schema)?;
         let mut budget = convert::MAX_INPUT_BYTES;
         convert::rows_input(
@@ -72,7 +83,7 @@ fn array_from_rows<'a>(
             rows,
             fields,
             missing_nil,
-            tighten,
+            false,
             &mut budget,
             1_000_000,
         )

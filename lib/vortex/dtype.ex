@@ -108,14 +108,14 @@ defmodule Vortex.DType do
   @doc false
   # The same type with nulls allowed everywhere but in the row itself.
   def all_nullable({:struct, fields}),
-    do: {:struct, for({name, dtype} <- fields, do: {name, deep_nullable(dtype)})}
+    do: {:struct, for({name, dtype} <- fields, do: {name, nullable(dtype)})}
 
   def all_nullable(dtype), do: dtype
 
-  defp deep_nullable({:nullable, dtype}), do: deep_nullable(dtype)
-  defp deep_nullable({:struct, _} = dtype), do: {:nullable, all_nullable(dtype)}
-  defp deep_nullable({:list, dtype}), do: {:nullable, {:list, deep_nullable(dtype)}}
-  defp deep_nullable(dtype), do: {:nullable, dtype}
+  defp nullable({:nullable, dtype}), do: nullable(dtype)
+  defp nullable({:struct, _} = dtype), do: {:nullable, all_nullable(dtype)}
+  defp nullable({:list, dtype}), do: {:nullable, {:list, nullable(dtype)}}
+  defp nullable(dtype), do: {:nullable, dtype}
 
   @doc false
   def fields({:struct, fields}), do: fields
@@ -197,27 +197,18 @@ defmodule Vortex.DType do
   defp kind(_value), do: "other terms"
 
   @doc false
-  # Flat columns of one kind take a fast path. For others, the native library merges the types of
-  # all values: integers and floats become floats, atoms become text, and lists and maps combine
-  # what they hold. `infer_problem/2` follows the same rules. The native decoder checks that text
-  # is valid UTF-8.
+  # The native library merges the types of all values: integers and floats become floats, atoms
+  # become text, and lists and maps combine what they hold. `infer_problem/2` follows the same
+  # rules. The native decoder checks that text is valid UTF-8.
   def infer(values) do
-    with :error <- infer(values, false),
+    with :error <- infer_flat(values),
          {:error, _} <- Vortex.Native.array_infer(values),
          do: :error
   end
 
   @doc false
-  # Whether an array of an inferred type only takes values that have this type. Integers also
-  # stand for stored dates and decimals, and all time zones are taken as one.
-  def guessable?({:nullable, dtype}), do: guessable?(dtype)
-  def guessable?({:list, dtype}), do: guessable?(dtype)
-  def guessable?({:struct, fields}), do: Enum.all?(fields, &guessable?(elem(&1, 1)))
-  def guessable?(dtype), do: dtype in [:bool, :i64, :f64, :utf8]
-
-  @doc false
-  def nullable({:nullable, _} = dtype), do: dtype
-  def nullable(dtype), do: {:nullable, dtype}
+  # The type of a column if all values are of one plain kind, which is faster to see here.
+  def infer_flat(values), do: infer(values, false)
 
   # A partial type is {nullable?, kind}. The kind :none stands for no values yet.
   defp type_of(nil), do: {true, :none}

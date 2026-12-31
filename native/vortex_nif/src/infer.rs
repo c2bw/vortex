@@ -3,19 +3,32 @@
 //! The rules are those by which `Vortex.DType.infer_problem/2` explains a failure: integers and
 //! floats become floats, atoms become text, and lists and maps combine what they hold. The order
 //! of the values does not matter, so each is added to the type of those before it.
+//!
+//! Finding the types of all values takes about as long as building an array of them. So the first
+//! values tell the types of plain values, and of lists and maps of them. If they are wrong,
+//! building the array fails, and all values are looked at.
 
 use std::collections::HashMap;
 
 use rustler::sys::{ERL_NIF_TERM, enif_get_double, enif_get_int64, enif_get_list_cell};
 use rustler::types::map::MapIterator;
 use rustler::{Atom, Binary, Encoder, Env, Term, TermType};
+use vortex::array::ArrayRef;
+use vortex::dtype::DType;
 
+use crate::arrays::InputError;
 use crate::request::guarded;
 use crate::{atoms, convert};
 
 /// Values below this depth are not looked at. No dtype may be as deep, so building an array of
 /// them fails, whatever they are.
 const DEPTH: usize = 2 * convert::MAX_DEPTH;
+
+/// The most rows that one call takes.
+const MAX_ROWS: usize = 1_000_000;
+
+/// How many values tell the type of the others.
+const FIRST: usize = 100;
 
 /// The most digits of a decimal type.
 const DIGITS: i64 = 76;
@@ -238,11 +251,19 @@ impl<'a> Type<'a> {
 
     /// Extends the type by each element of a list.
     fn add_all(&mut self, list: Term<'a>, depth: usize) -> bool {
+        self.add_first(list, usize::MAX, depth)
+    }
+
+    /// Extends the type by some elements of a list, from the first one on.
+    fn add_first(&mut self, list: Term<'a>, mut most: usize, depth: usize) -> bool {
         let env = list.get_env();
         let mut rest = list.as_c_arg();
         let mut head: ERL_NIF_TERM = 0;
         // SAFETY: The elements and the rest of a list belong to the same environment.
-        while unsafe { enif_get_list_cell(env.as_c_arg(), rest, &mut head, &mut rest) } != 0 {
+        while most > 0
+            && unsafe { enif_get_list_cell(env.as_c_arg(), rest, &mut head, &mut rest) } != 0
+        {
+            most -= 1;
             // Long lists of one kind of number are common.
             let same = match self.kind {
                 Kind::Float => is_float(env, head),
@@ -254,7 +275,24 @@ impl<'a> Type<'a> {
             }
         }
         // An improper list ends in something else.
-        unsafe { Term::new(env, rest) }.is_empty_list()
+        most == 0 || unsafe { Term::new(env, rest) }.is_empty_list()
+    }
+
+    /// Whether an array of this type only takes values that have this type. Integers also stand
+    /// for stored dates and decimals, and all time zones are taken as one.
+    fn guessable(&self) -> bool {
+        match &self.kind {
+            Kind::Bool | Kind::Integer | Kind::Float | Kind::Special | Kind::Text | Kind::Atom => {
+                true
+            }
+            Kind::List(elements) => elements.guessable(),
+            Kind::Map(fields) => fields.fields.iter().all(|field| field.values.guessable()),
+            _ => false,
+        }
+    }
+
+    fn native(&self, env: Env<'a>) -> Result<DType, Atom> {
+        convert::dtype(self.dtype(env).ok_or_else(atoms::schema_mismatch)?)
     }
 
     fn add_map(&mut self, value: Term<'a>, depth: usize) -> bool {
@@ -375,14 +413,15 @@ struct Keys<'a> {
 
 /// The columns in order of first appearance, or an error if a row is not a plain map, a key is
 /// neither an atom nor text, or the values of a column have no common type. Without `gaps`, it is
-/// also an error if a row lacks a key.
-fn columns(rows: Term<'_>, gaps: bool) -> Result<Vec<Column<'_>>, Atom> {
+/// also an error if a row lacks a key. Looks at `most` rows.
+fn columns(rows: Term<'_>, gaps: bool, most: usize) -> Result<Vec<Column<'_>>, Atom> {
     let mismatch = |_| atoms::schema_mismatch();
     let mut columns: Vec<Column> = Vec::new();
     let mut keys = Keys::default();
     // Also refuses improper lists, on which the iterator below would panic.
-    let total = rows.list_length().map_err(mismatch)?;
-    for (number, row) in rows.into_list_iterator().map_err(mismatch)?.enumerate() {
+    let total = rows.list_length().map_err(mismatch)?.min(most);
+    let rows = rows.into_list_iterator().map_err(mismatch)?.take(most);
+    for (number, row) in rows.enumerate() {
         // With as many keys as columns, a row that lacks one has another, which is new.
         let known = !gaps && number > 0;
         if known && row.map_size().map_err(mismatch)? != columns.len() {
@@ -435,38 +474,141 @@ fn columns(rows: Term<'_>, gaps: bool) -> Result<Vec<Column<'_>>, Atom> {
     Ok(columns)
 }
 
-/// The keys of rows and their dtypes, or an error if any has none. Elixir finds out why.
-#[rustler::nif(schedule = "DirtyCpu")]
-fn array_infer_rows<'a>(env: Env<'a>, rows: Term<'a>, gaps: bool) -> Term<'a> {
-    guarded(env, || {
-        columns(rows, gaps)?
-            .iter()
-            .map(|column| Some((column.key, column.values.dtype(env)?)))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(atoms::schema_mismatch)
-    })
+/// The names of columns, which are put in the order that `Vortex.Array.from_columns/2` gives
+/// them: by name, or by key if all rows have the same ones, where atoms come before text.
+fn named<'a, 'b>(
+    columns: &'b [Column<'a>],
+    gaps: bool,
+) -> Result<Vec<(String, &'b Column<'a>)>, Atom> {
+    let mut named = Vec::with_capacity(columns.len());
+    for column in columns.iter() {
+        let name = name(column.key).and_then(|name| String::from_utf8(name).ok());
+        named.push((name.ok_or_else(atoms::schema_mismatch)?, column));
+    }
+    named.sort_by(|(a, first), (b, second)| {
+        let texts = (!first.key.is_atom()).cmp(&!second.key.is_atom());
+        if gaps {
+            a.cmp(b)
+        } else {
+            texts.then_with(|| a.cmp(b))
+        }
+    });
+    Ok(named)
 }
 
-/// The dtypes of some keys of rows. A row without one of them counts as a null.
-#[rustler::nif(schedule = "DirtyCpu")]
-fn array_infer_keys<'a>(env: Env<'a>, rows: Term<'a>, keys: Vec<Term<'a>>) -> Term<'a> {
-    guarded(env, || {
-        let mut columns: Vec<Type> = keys.iter().map(|_| Type::default()).collect();
-        rows.list_length().map_err(|_| atoms::schema_mismatch())?;
-        for row in rows
-            .into_list_iterator()
-            .map_err(|_| atoms::schema_mismatch())?
-        {
-            for (key, column) in keys.iter().zip(&mut columns) {
-                match row.map_get(*key) {
-                    Ok(value) if !column.add(value, 1) => return Err(atoms::schema_mismatch()),
+/// A table with the types that the first rows have, or nothing if other rows do not fit. Columns
+/// of guessed types may have nulls, and are made not nullable if they turn out to have none. The
+/// only error is that the rows are too large, which other types would not change.
+fn guessed_table<'a>(
+    env: Env<'a>,
+    rows: Term<'a>,
+    total: usize,
+    gaps: bool,
+) -> Result<Option<ArrayRef>, InputError> {
+    let Ok(mut columns) = columns(rows, gaps, FIRST) else {
+        return Ok(None);
+    };
+    // Known before the other rows are looked at. Elixir then takes the rows in parts.
+    let cells = total.saturating_mul(columns.len());
+    if total > MAX_ROWS || cells.saturating_mul(16) > convert::MAX_INPUT_BYTES {
+        return Err((atoms::resource_limit(), None, 0));
+    }
+    let mut others: Vec<&mut Column> = columns
+        .iter_mut()
+        .filter(|column| !column.values.guessable())
+        .collect();
+    // Types that building does not check, or that are not known yet, need all rows.
+    if !others.is_empty() {
+        for row in rows.into_list_iterator().into_iter().flatten().skip(FIRST) {
+            for column in &mut others {
+                match row.map_get(column.key) {
+                    Ok(value) if !column.values.add(value, 1) => return Ok(None),
                     Ok(_) => {}
-                    Err(_) => column.nullable = true,
+                    Err(_) => column.values.nullable = true,
                 }
             }
         }
-        let dtypes = columns.iter().map(|column| column.dtype(env));
-        dtypes
+    }
+    let Ok(named) = named(&columns, gaps) else {
+        return Ok(None);
+    };
+    let mut fields = Vec::with_capacity(named.len());
+    for (name, column) in named {
+        let Ok(dtype) = column.values.native(env) else {
+            return Ok(None);
+        };
+        let dtype = if column.values.guessable() {
+            dtype.as_nullable()
+        } else {
+            dtype
+        };
+        fields.push((name, dtype));
+    }
+    match build(env, rows, fields, gaps, true) {
+        Ok(array) => Ok(Some(array)),
+        Err(error) if error.0 == atoms::resource_limit() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn build<'a>(
+    env: Env<'a>,
+    rows: Term<'a>,
+    fields: Vec<(String, DType)>,
+    gaps: bool,
+    tighten: bool,
+) -> Result<ArrayRef, InputError> {
+    let mut budget = convert::MAX_INPUT_BYTES;
+    convert::rows_input(env, rows, fields, gaps, tighten, &mut budget, MAX_ROWS)
+}
+
+/// A table of rows, with the types of their values.
+pub fn table<'a>(env: Env<'a>, rows: Term<'a>, gaps: bool) -> Result<ArrayRef, InputError> {
+    let failed = |code| (code, None, 0);
+    let total = rows.list_length().unwrap_or(0);
+    if total > FIRST
+        && let Some(array) = guessed_table(env, rows, total, gaps)?
+    {
+        return Ok(array);
+    }
+    let columns = columns(rows, gaps, usize::MAX).map_err(failed)?;
+    let fields = named(&columns, gaps).map_err(failed)?.into_iter();
+    let fields = fields.map(|(name, column)| Ok((name, column.values.native(env)?)));
+    let fields = fields.collect::<Result<_, _>>().map_err(failed)?;
+    build(env, rows, fields, gaps, false)
+}
+
+/// An array of a list, with the type of its values.
+pub fn list<'a>(env: Env<'a>, values: Term<'a>) -> Result<ArrayRef, (Atom, usize)> {
+    let build = |values_type: &Type<'a>| {
+        let dtype = values_type.native(env).map_err(|code| (code, 0))?;
+        convert::vector_input(values, &dtype, &mut { convert::MAX_INPUT_BYTES })
+    };
+    if values.list_length().is_ok_and(|total| total > FIRST) {
+        let mut first = Type::default();
+        if first.add_first(values, FIRST, 1) && first.guessable() {
+            match build(&first) {
+                Err((code, _)) if code != atoms::resource_limit() => {}
+                // Elixir takes values that are too large in parts.
+                result => return result,
+            }
+        }
+    }
+    let mut all = Type::default();
+    if !all.add_all(values, 1) {
+        return Err((atoms::schema_mismatch(), 0));
+    }
+    build(&all)
+}
+
+/// The names and dtypes of the columns of rows, or an error if any has none. Elixir finds out why.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn array_infer_rows<'a>(env: Env<'a>, rows: Term<'a>, gaps: bool) -> Term<'a> {
+    guarded(env, || {
+        let columns = columns(rows, gaps, usize::MAX)?;
+        named(&columns, gaps)?
+            .into_iter()
+            .map(|(name, column)| Some((name, column.values.dtype(env)?)))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(atoms::schema_mismatch)
     })

@@ -25,8 +25,6 @@ defmodule Vortex.Array do
   # result keeps as chunks.
   @call_bytes 64 * 1024 * 1024
   @part_rows 65_536
-  # How many values tell the type of a column, if it is one of `DType.guessable?/1`.
-  @first_rows 100
   @unlimited {0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF}
 
   @behaviour Access
@@ -98,26 +96,24 @@ defmodule Vortex.Array do
   def from_list(values, opts \\ []) when is_list(values) do
     opts = Options.validate!(opts, dtype: nil)
 
-    with :error <- guessed_list(values, opts[:dtype]),
+    with :error <- merged_list(values, opts[:dtype]),
          {:ok, dtype} <- infer(values, DType.normalize(opts[:dtype]), nil, :from_list) do
       decode_list(values, dtype, @part_rows) |> from_native(:from_list)
     end
   end
 
-  # Finding the type of lists and maps takes about as long as building an array of them. So the
-  # first ones tell the type, and if that is wrong, building fails and all are looked at.
-  defp guessed_list([first | _] = values, nil) when is_list(first) or is_map(first) do
-    with {first, [_ | _]} <- Enum.split(values, @first_rows),
-         {:ok, dtype} <- DType.infer(first),
-         true <- DType.guessable?(dtype),
-         {:ok, encoded} <- Native.array_from_list(values, dtype) do
+  # The native library infers the type of nested and mixed values while it builds the array. When
+  # that fails, taking both steps on their own tells why, or takes the values in parts.
+  defp merged_list(values, nil) do
+    with :error <- DType.infer_flat(values),
+         {:ok, encoded} <- Native.array_from_list(values, nil) do
       {:ok, wrap(encoded)}
     else
       _ -> :error
     end
   end
 
-  defp guessed_list(_values, _dtype), do: :error
+  defp merged_list(_values, _dtype), do: :error
 
   @doc "Builds a vector or raises a typed error."
   @spec from_list!(list(), keyword()) :: t()
@@ -421,51 +417,23 @@ defmodule Vortex.Array do
     end
   end
 
-  # Without `missing: nil`, rows with other keys than the first are an error.
+  # The native library infers the types while it builds the columns. Without `missing: nil`, a row
+  # with other keys than the first is an error.
   defp inferred_rows(rows, nil, missing) do
     gaps = is_nil(missing)
 
-    with :error <- guessed_rows(rows, gaps),
-         {:ok, columns} <- Native.array_infer_rows(rows, gaps),
-         {:ok, fields} <- inferred_fields(columns, gaps),
+    with {:error, reason} <- Native.array_from_rows(rows, nil, gaps),
+         true <- too_large?(reason),
+         {:ok, fields} <- Native.array_infer_rows(rows, gaps),
          {:ok, encoded} <- decode_rows(rows, fields, gaps) do
       {:ok, wrap(encoded)}
     else
-      {:ok, %__MODULE__{}} = array -> array
+      {:ok, encoded} -> {:ok, wrap(encoded)}
       _ -> :error
     end
   end
 
   defp inferred_rows(_rows, _schema, _missing), do: :error
-
-  # The first rows tell the types of columns, as in `guessed_list/2`. Here, nulls are allowed in
-  # all of them, and columns that turn out to have none are not nullable.
-  defp guessed_rows(rows, gaps) do
-    with {first, [_ | _]} <- Enum.split(rows, @first_rows),
-         {:ok, columns} <- Native.array_infer_rows(first, gaps),
-         {[_ | _] = guessed, others} <- Enum.split_with(columns, &DType.guessable?(elem(&1, 1))),
-         keys = Enum.map(others, &elem(&1, 0)),
-         {:ok, dtypes} <- if(keys == [], do: {:ok, []}, else: Native.array_infer_keys(rows, keys)),
-         guessed = Enum.map(guessed, fn {key, dtype} -> {key, DType.nullable(dtype)} end),
-         {:ok, fields} <- inferred_fields(guessed ++ Enum.zip(keys, dtypes), gaps),
-         {:ok, encoded} <- Native.array_from_rows(rows, fields, gaps, true) do
-      {:ok, wrap(encoded)}
-    else
-      _ -> :error
-    end
-  end
-
-  # The fields in the order in which `from_rows_fallback/4` passes them to `from_columns/2`.
-  defp inferred_fields(columns, gaps) do
-    columns = if gaps, do: columns, else: Enum.sort(columns)
-    fields = Enum.map(columns, fn {key, dtype} -> {Options.name!(key), dtype} end)
-    fields = if gaps, do: Enum.sort_by(fields, &elem(&1, 0)), else: fields
-    names = Enum.map(fields, &elem(&1, 0))
-
-    if names != [] and Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
-      do: {:ok, fields},
-      else: :error
-  end
 
   defp decode_rows(rows, fields, missing_nil) do
     part_rows = div(@call_bytes, Kernel.length(fields) * 32)
@@ -473,7 +441,7 @@ defmodule Vortex.Array do
   end
 
   defp decode_rows(rows, fields, missing_nil, part_rows) do
-    result = Native.array_from_rows(rows, fields, missing_nil, false)
+    result = Native.array_from_rows(rows, fields, missing_nil)
 
     with {:error, reason} <- result,
          true <- too_large?(reason) and match?([_, _ | _], rows) do
@@ -1340,7 +1308,7 @@ defmodule Vortex.Array do
       {name, values}, acc ->
         dtype = Map.get(explicit, name)
 
-        with :error <- guessed_list(values, dtype),
+        with :error <- merged_list(values, dtype),
              {:ok, dtype} <- infer(values, dtype, name, operation) do
           {:cont, [{name, dtype, values} | acc]}
         else

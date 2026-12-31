@@ -2340,7 +2340,7 @@ impl ColBuilder {
         Ok(())
     }
 
-    /// Makes a column not nullable if it got no nulls. This is for the types that Elixir guesses.
+    /// Makes a column not nullable if it got no nulls. This is for guessed types.
     fn tighten(&mut self) {
         match self {
             Self::I64(_, valid, _) | Self::F64(_, valid) | Self::Bool(_, valid) => {

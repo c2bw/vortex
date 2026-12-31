@@ -551,6 +551,19 @@ defmodule Vortex.DataTest do
       end
     end
 
+    # Nothing in the first rows but nulls and empty lists.
+    late = List.duplicate(%{n: nil, l: [], id: 1}, 120)
+
+    for {value, list, n, l} <- [
+          {1, [1], :i64, :i64},
+          {~D[2026-01-01], [~D[2026-01-01]], {:date, :days}, {:date, :days}}
+        ] do
+      type = {:struct, [{"id", :i64}, {"l", {:list, l}}, {"n", {:nullable, n}}]}
+      table = Array.from_rows!(late ++ [%{n: value, l: list, id: 2}])
+      assert Array.dtype(table) == type
+      assert Array.at!(table, 120) == %{"id" => 2, "l" => list, "n" => value}
+    end
+
     # Columns of lists that do not have the same length, or not the same as others.
     long = List.duplicate([1], 150)
 
