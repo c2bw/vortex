@@ -32,6 +32,7 @@ mod scan;
 pub mod selection;
 mod shared_reads;
 mod sparse;
+pub mod splits;
 mod stats;
 mod structs;
 mod sums;

@@ -15,7 +15,8 @@ Use the typed error code to diagnose failures. `:invalid_format` means the file 
 A cursor decodes up to four row splits at once, or fewer when `:max_bytes` holds fewer
 splits of the file, and retains them until they are read. Pass a smaller `:max_bytes` to
 reduce this. Batches cut from a decoded split are returned without a native job, so they do
-not count toward the active-job limits.
+not count toward the active-job limits. `Vortex.collect/2` and `Vortex.count/2` start with few
+splits when a filter has a limit, and go on with as many as a full scan if those have few matches.
 
 Remote reads of nearby segments are merged into requests of up to 1 MiB. A request reads at
 most 64 KiB that no reader has asked for. One client sends up to 32 range requests at once.
