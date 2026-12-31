@@ -11,7 +11,7 @@ Vortex keeps columnar buffers in Rust native memory, exposed to Elixir as immuta
 - **Direct column extraction**: `Vortex.Array.to_columns/2` encodes selected children directly into column lists without materializing an intermediate list of row maps. Prefer it over `to_rows/2` for wide tables.
 - **Strings on the BEAM heap**: equal strings that are close together in a column usually share one term. A string longer than 64 bytes may be part of a block of up to 1 KiB, which it keeps alive; use `:binary.copy/1` before storing a few of many such strings for long.
 - **Bounded streaming**: `Vortex.stream!/2` defaults to `prefetch: 0` (pull-on-demand). Increasing `:batch_size` or `:prefetch` trades higher peak native memory for throughput.
-- **S3 upload staging**: peak local disk equals the full encoded object (`staged_bytes`, bounded by `:max_staging_bytes`); peak upload RAM is bounded separately to one part buffer (`upload_buffer_bytes`, 5–64 MiB for multipart).
+- **S3 upload staging**: peak local disk equals the full encoded object (`staged_bytes`, bounded by `:max_staging_bytes`); peak upload RAM is bounded separately (`upload_buffer_bytes`): the object for a single request, or the parts sent at once, `:part_size` times `:upload_concurrency`, for multipart.
 
 ## Live inspection APIs
 

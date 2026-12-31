@@ -48,7 +48,8 @@ defmodule Vortex.S3MultipartTest do
 
     assert bytes > 10 * 1024 * 1024
     assert staged == bytes
-    assert buffer == 5 * 1024 * 1024
+    # All three parts can be in memory at once.
+    assert buffer == bytes
 
     File.write!(
       Provider.signal("multipart.json"),
@@ -291,7 +292,8 @@ defmodule Vortex.S3MultipartTest do
                schema: schema,
                staging_dir: dir,
                multipart_threshold: 0,
-               part_size: part_size
+               part_size: part_size,
+               upload_concurrency: 1
              )
 
     assert bytes > part_size
@@ -326,6 +328,7 @@ defmodule Vortex.S3MultipartTest do
           compression: :none,
           multipart_threshold: part_size,
           part_size: part_size,
+          upload_concurrency: 1,
           timeout: timeout
         )
       end

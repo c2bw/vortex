@@ -72,8 +72,10 @@ pending native operation unwinds.
 S3 writes stage the encoded file on local disk. By default, objects up to
 64 MiB use a single PUT and larger objects use multipart upload. You can
 lower `:multipart_threshold` to use multipart sooner. `:part_size` defaults
-to 8 MiB and accepts 5 to 64 MiB. Each upload sends one part at a time and
-supports up to 10,000 parts. `Vortex.Storage.write_stream/4` consumes
+to 8 MiB and accepts 5 to 64 MiB, and an upload has up to 10,000 parts.
+`:upload_concurrency` is the most parts of one upload that are sent at once,
+1 to 16. It defaults to 4, or to as many parts as fit into 64 MiB if those are
+fewer. `Vortex.Storage.write_stream/4` consumes
 batches with the local writer's backpressure and begins publication after
 writing the footer.
 
@@ -88,8 +90,9 @@ and deletes it automatically on completion, error, cancellation or owner exit.
   it or hitting OS disk-full (`ENOSPC`) returns `:resource_limit` and removes the owned
   staging directory without affecting unrelated files.
 - **Peak upload RAM** is bounded separately from disk: `upload_buffer_bytes` is at most
-  `min(bytes, part_size)` for multipart uploads (one part buffer in memory at a time,
-  5–64 MiB) or `bytes` for single-PUT uploads below `:multipart_threshold`.
+  `min(bytes, part_size * upload_concurrency)` for multipart uploads (by default at most
+  64 MiB, and 32 MiB with the default part size) or `bytes` for single-PUT uploads below
+  `:multipart_threshold`.
 - **Orphan cleanup**: if the OS process terminates abruptly (`SIGKILL`), call
   `Vortex.Storage.cleanup_staging/1` on the configured staging directory at startup. It
   removes only orphaned `.vortex-stage-*` entries that are not owned by an active upload

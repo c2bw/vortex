@@ -47,7 +47,7 @@ defmodule Vortex.R2Test do
     key = prefix <> "/multipart.vortex"
     part = 5 * 1024 * 1024
 
-    assert {:ok, %{rows: 96, bytes: bytes, staged_bytes: staged, upload_buffer_bytes: ^part}} =
+    assert {:ok, %{rows: 96, bytes: bytes, staged_bytes: staged, upload_buffer_bytes: buffer}} =
              Storage.write_stream(client, key, batches,
                schema: schema,
                compression: :none,
@@ -57,6 +57,8 @@ defmodule Vortex.R2Test do
 
     assert bytes > 2 * part
     assert staged == bytes
+    # By default, all three parts can be in memory at once.
+    assert buffer == bytes
     source = Storage.object(client, key)
 
     results =
@@ -82,7 +84,7 @@ defmodule Vortex.R2Test do
       key: key,
       bytes: bytes,
       staged_bytes: staged,
-      upload_buffer_bytes: part,
+      upload_buffer_bytes: buffer,
       payload_digest: Provider.digest(payloads),
       process_peak_rss_mib: VortexExample.E7.peak_rss_mib()
     }

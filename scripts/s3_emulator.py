@@ -245,7 +245,8 @@ def run_campaign(signals, output):
         assert [condition for _, condition, signed in race if signed] == ["*", "*"]
         assert [condition for _, condition, signed in race if not signed] == [None]
         assert any(part == 2 and "large space" in path for path, part in faults.parts)
-        assert [part for path, part in faults.parts if path.endswith("/failed-part.vortex")] == [1, 2]
+        failed = {part for path, part in faults.parts if path.endswith("/failed-part.vortex")}
+        assert 2 in failed and failed <= {1, 2}
         assert not any(path.endswith("/failed-part.vortex") for path, _, _ in faults.completions)
         assert not any(path.endswith(("/slow-part.vortex", "/owner-exit.vortex")) for path, _, _ in faults.completions)
         assert faults.expired_rejects >= 3, f"expected expired token rejections, got {faults.expired_rejects}"

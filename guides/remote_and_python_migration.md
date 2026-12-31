@@ -55,7 +55,7 @@ Requirements for HTTP endpoints:
 - Keys are used exactly as given, also those with `%`, `~` or `#`. A key with an empty, `.` or `..` part, such as `a//b.vortex`, or a control character is listed, but cannot be opened, written or deleted here.
 - Versions 0.1.0 and 0.1.1 stored some characters percent-encoded: ``% ~ # * ? | \ ^ " ` < > [ ] { }``. Such objects keep their names. `Vortex.Storage.list/3` returns them, for example `100%25.vortex` for what was written as `100%.vortex`, and they open by that name. Partition values in such names are read as they are (`a%3Ab`), so write those datasets again.
 - Writes are create-only (`If-None-Match: *`) unless `overwrite: true` is set.
-- Objects larger than `:multipart_threshold` (default 64 MiB) use multipart upload with `:part_size` (5–64 MiB, default 8 MiB).
+- Objects larger than `:multipart_threshold` (default 64 MiB) use multipart upload with `:part_size` (5–64 MiB, default 8 MiB), of which `:upload_concurrency` are sent at once (1–16, default 4).
 - `Vortex.Storage.list/3` lists objects and `Vortex.Storage.delete/3` deletes one, given its exact key. Only the `:s3` backend has them. Deleting needs the `s3:DeleteObject` permission, and a bucket with versioning normally keeps the older versions behind a delete marker.
 - Configure a bucket lifecycle rule to abort incomplete multipart uploads in case an initiation response is lost before an upload ID is returned.
 - Call `Vortex.Storage.cleanup_staging/1` at application startup on `:staging_dir` to remove any `.vortex-stage-*` orphans left by an abrupt process crash.

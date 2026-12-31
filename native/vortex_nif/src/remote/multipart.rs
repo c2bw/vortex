@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3, AwsAuthorizer};
 use object_store::client::{HttpClient, HttpRequest};
 use object_store::multipart::{MultipartStore, PartId};
@@ -30,6 +30,7 @@ use crate::{Array, atoms, local, request, stats};
 
 const MIN_PART: usize = 5 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
+const MAX_CONCURRENCY: usize = 16;
 const MAX_RESPONSE: usize = 64 * 1024;
 const WRITE_ID: &str = "vortex-write-id";
 const STAGE_PREFIX: &str = ".vortex-stage-";
@@ -158,23 +159,39 @@ impl S3 {
             slot: Some(slot),
         };
 
-        let mut remaining = bytes;
-        let mut parts = Vec::with_capacity(part_count as usize);
-        while remaining != 0 {
-            let length = remaining.min(part_size as u64) as usize;
+        // Reads one part after the other and sends several at once, so that no more parts than
+        // that are in memory. The first error drops the others, and the upload is aborted.
+        let read = stream::try_unfold((file, 0, bytes), |(mut file, index, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let length = left.min(part_size as u64) as usize;
             let mut payload = vec![0; length];
             file.read_exact(&mut payload)
                 .await
                 .map_err(|error| local::io_error(&error))?;
-            self.requests.fetch_add(1, Ordering::Relaxed);
-            let part = self
-                .client
-                .put_part(&upload.path, &upload.id, parts.len(), payload.into())
-                .await
-                .map_err(|error| store_error(&error, false).code())?;
-            parts.push(part);
-            remaining -= length as u64;
-        }
+            Ok(Some((
+                (index, payload),
+                (file, index + 1, left - length as u64),
+            )))
+        });
+        let mut parts: Vec<(usize, PartId)> = read
+            .map_ok(|(index, payload)| {
+                let upload = &upload;
+                async move {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    self.client
+                        .put_part(&upload.path, &upload.id, index, payload.into())
+                        .await
+                        .map(|part| (index, part))
+                        .map_err(|error| store_error(&error, false).code())
+                }
+            })
+            .try_buffer_unordered(options.concurrency)
+            .try_collect()
+            .await?;
+        parts.sort_unstable_by_key(|(index, _)| *index);
+        let parts = parts.into_iter().map(|(_, part)| part).collect();
 
         let result = self
             .complete(&upload, parts, options.overwrite, publishing)
@@ -455,14 +472,27 @@ struct WriteOptions {
     write_id: String,
     staging_dir: Option<PathBuf>,
     max_staging_bytes: Option<u64>,
+    /// Parts of one upload that are sent at the same time.
+    concurrency: usize,
 }
 
-type Settings = (bool, u64, usize, String, Option<String>, Option<u64>);
+type Settings = (bool, u64, usize, String, Option<String>, Option<u64>, usize);
 
 impl WriteOptions {
     fn decode(settings: Settings) -> Result<Self, Atom> {
-        let (overwrite, threshold, part_size, write_id, staging_dir, max_staging_bytes) = settings;
-        if threshold > MAX_RANGE as u64 || !(MIN_PART..=MAX_RANGE).contains(&part_size) {
+        let (
+            overwrite,
+            threshold,
+            part_size,
+            write_id,
+            staging_dir,
+            max_staging_bytes,
+            concurrency,
+        ) = settings;
+        if threshold > MAX_RANGE as u64
+            || !(MIN_PART..=MAX_RANGE).contains(&part_size)
+            || !(1..=MAX_CONCURRENCY).contains(&concurrency)
+        {
             return Err(atoms::resource_limit());
         }
         if max_staging_bytes == Some(0) {
@@ -480,6 +510,7 @@ impl WriteOptions {
             write_id,
             staging_dir,
             max_staging_bytes,
+            concurrency,
         })
     }
 }

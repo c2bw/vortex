@@ -265,12 +265,15 @@ defmodule Vortex.Storage do
 
   Writes are create-only unless `:overwrite` is true. The encoded object is
   uploaded in parts above `:multipart_threshold` (64 MiB by default).
-  `:part_size` defaults to 8 MiB and accepts 5 to 64 MiB. Pass `:staging_dir`
-  to override the client's staging directory and `:max_staging_bytes` to cap
-  local staging disk usage.
+  `:part_size` defaults to 8 MiB and accepts 5 to 64 MiB. `:upload_concurrency`
+  is the most parts of this upload that are sent at once, 1 to 16. It defaults
+  to 4, or to fewer if 4 parts exceed 64 MiB. Pass `:staging_dir` to override
+  the client's staging directory and `:max_staging_bytes` to cap local staging
+  disk usage.
 
   On success, returns `%{rows, bytes, write_id, staged_bytes, upload_buffer_bytes}`
-  separating peak local disk staging from peak upload RAM buffer size.
+  separating peak local disk staging from peak upload RAM buffer size, which
+  counts all parts that can be in memory at once.
 
   On `:commit_unknown`, the error includes a `:write_id` in its details.
   Pass that ID to `reconcile/4` before deciding whether to retry.
@@ -414,6 +417,7 @@ defmodule Vortex.Storage do
         overwrite: false,
         multipart_threshold: 64 * 1024 * 1024,
         part_size: 8 * 1024 * 1024,
+        upload_concurrency: nil,
         staging_dir: default_staging_dir,
         max_staging_bytes: nil
       )
@@ -425,6 +429,10 @@ defmodule Vortex.Storage do
       Options.uint!(opts[:multipart_threshold], :multipart_threshold, 0, 64 * 1024 * 1024)
 
     part_size = Options.uint!(opts[:part_size], :part_size, 5 * 1024 * 1024, 64 * 1024 * 1024)
+
+    # Without the option, an upload takes no more memory than a single request can.
+    concurrency = opts[:upload_concurrency] || min(4, div(64 * 1024 * 1024, part_size))
+    Options.uint!(concurrency, :upload_concurrency, 1, 16)
     staging_dir = optional_dir!(opts[:staging_dir])
 
     max_staging_bytes =
@@ -434,29 +442,29 @@ defmodule Vortex.Storage do
       end
 
     write_id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-    {opts[:timeout], {overwrite, threshold, part_size, write_id, staging_dir, max_staging_bytes}}
+
+    {opts[:timeout],
+     {overwrite, threshold, part_size, write_id, staging_dir, max_staging_bytes, concurrency}}
   end
 
-  defp publish(
-         %__MODULE__{session: session, backend: backend},
-         timeout,
-         {_overwrite, threshold, part_size, write_id, _staging_dir, _max_staging_bytes},
-         submit
-       ) do
+  # The most bytes of an upload that are in memory at once.
+  defp buffer_bytes({_, threshold, _, _, _, _, _}, bytes) when bytes <= threshold, do: bytes
+  defp buffer_bytes({_, _, part_size, _, _, _, parts}, bytes), do: min(bytes, part_size * parts)
+
+  defp publish(%__MODULE__{session: session, backend: backend}, timeout, settings, submit) do
     started = System.monotonic_time()
+    write_id = elem(settings, 3)
 
     result =
       case Request.call(:write, timeout, submit, :commit_unknown, session) do
         {:ok, {rows, bytes}} ->
-          buffer_bytes = if bytes <= threshold, do: bytes, else: min(bytes, part_size)
-
           {:ok,
            %{
              rows: rows,
              bytes: bytes,
              write_id: write_id,
              staged_bytes: bytes,
-             upload_buffer_bytes: buffer_bytes
+             upload_buffer_bytes: buffer_bytes(settings, bytes)
            }}
 
         {:error, %Error{code: :commit_unknown} = error} ->
