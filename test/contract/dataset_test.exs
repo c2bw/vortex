@@ -2,7 +2,7 @@ defmodule Vortex.DatasetTest do
   use ExUnit.Case, async: true
 
   require Vortex
-  alias Vortex.{Array, Dataset, Error, Session}
+  alias Vortex.{Array, Dataset, Error, Expr, Session}
 
   @moduletag :tmp_dir
 
@@ -15,6 +15,41 @@ defmodule Vortex.DatasetTest do
 
   defp columns(array), do: Array.to_columns!(array)
   defp code({:error, %Error{code: code}}), do: code
+
+  # A random condition and what it gives for a row: true, false or nil.
+  defp condition(depth) do
+    case if(depth == 0, do: 0, else: :rand.uniform(8)) do
+      n when n in [1, 2, 3] ->
+        {{left, l}, {right, r}} = {condition(depth - 1), condition(depth - 1)}
+        {Expr.all_of([left, right]), &both(l.(&1), r.(&1))}
+
+      n when n in [4, 5, 6] ->
+        {{left, l}, {right, r}} = {condition(depth - 1), condition(depth - 1)}
+        {Expr.any_of([left, right]), &negate(both(negate(l.(&1)), negate(r.(&1))))}
+
+      7 ->
+        {inner, value} = condition(depth - 1)
+        {Expr.negate(inner), &negate(value.(&1))}
+
+      _ ->
+        {name, value} = Enum.random(a: 1, a: 2, a: 3, b: "x", b: "y", k: 2, k: 4)
+        column = Expr.col(name)
+
+        Enum.random([
+          {Expr.eq(column, value), &(&1[name] && &1[name] == value)},
+          {Expr.gt(column, value), &(&1[name] && &1[name] > value)},
+          {Expr.is_null(column), &is_nil(&1[name])}
+        ])
+    end
+  end
+
+  defp both(false, _), do: false
+  defp both(_, false), do: false
+  defp both(nil, _), do: nil
+  defp both(_, right), do: right
+
+  defp negate(nil), do: nil
+  defp negate(value), do: not value
 
   describe "partition columns" do
     setup %{tmp_dir: dir} do
@@ -79,6 +114,66 @@ defmodule Vortex.DatasetTest do
       assert Vortex.aggregate!(none, n: :count, top: {:max, :id}) == %{n: 0, top: nil}
       assert code(Vortex.count(Vortex.filter(events, Vortex.expr(year == "x")))) == :type_mismatch
       assert code(Vortex.collect(Vortex.select(none, [:nope]))) == :invalid_expression
+    end
+
+    test "skip files for conditions that also need other columns", %{events: events, tmp_dir: dir} do
+      sources = fn query -> query |> Dataset.prune() |> elem(0) |> Enum.map(&elem(&1, 0)) end
+      [first, second, third] = Dataset.sources(events)
+      filter = &Vortex.filter(events, &1)
+
+      for {condition, files} <- [
+            {Vortex.expr((month == 1 and id > 3) or (month == 2 and id > 5)), [second, third]},
+            {Vortex.expr((month == 1 and id > 3) or (id > 5 and (month == 2 or year == 2025))),
+             [first, second, third]},
+            {Vortex.expr(id > 0 and ((month == 1 and id > 3) or month == 2)), [second, third]},
+            {Vortex.expr(year == 2026 and ((month == 1 and id > 3) or (month > 1 and id < 3))),
+             [second, third]},
+            {Vortex.expr((month == 1 and id > 3) or id > 5), [first, second, third]},
+            {Vortex.expr(not (month == 1 and id > 3)), [first, second, third]},
+            {Vortex.expr(not (month == 1 or id > 3)), [first, second, third]},
+            # The weaker condition fails for one folder, but the year still decides.
+            {Vortex.expr(year == 2026 and ((div(10, month - 12) > 1 and id > 3) or month == 2)),
+             [second, third]}
+          ],
+          do: assert(sources.(filter.(condition)) == files, inspect(condition))
+
+      File.write!(first, "damaged")
+      assert Vortex.count!(filter.(Vortex.expr((month == 1 and id > 3) or month == 2))) == 3
+
+      # Files that are left out do not hide an invalid condition.
+      wrong = Vortex.expr((year == 1999 and id > "x") or (year == 1998 and id > 3))
+      File.rm!(first)
+      valid = Dataset.open!(dir)
+      assert code(Vortex.count(Vortex.filter(valid, wrong))) == :type_mismatch
+      wrong = Vortex.expr((year == "x" and id > 1) or (year == 1998 and id > 3))
+      assert code(Vortex.count(Vortex.filter(valid, wrong))) == :type_mismatch
+      wrong = Vortex.expr((year == 1999 and nope > 1) or (year == 1998 and id > 3))
+      assert code(Vortex.count(Vortex.filter(valid, wrong))) == :invalid_expression
+    end
+
+    test "never lose a row to a skipped file", %{tmp_dir: dir} do
+      :rand.seed(:exsss, {1, 2, 3})
+      base = Path.join(dir, "logic")
+      maybe = fn values -> if :rand.uniform(5) == 1, do: nil, else: Enum.random(values) end
+
+      rows =
+        for id <- 1..120, do: %{id: id, a: maybe.(1..4), b: maybe.(["x", "y"]), k: maybe.(1..5)}
+
+      Vortex.write!(base, rows, partition_by: [:a, :b])
+      dataset = Dataset.open!(base)
+      files = length(dataset.files)
+
+      skipped =
+        for _ <- 1..400 do
+          {condition, true?} = condition(4)
+          query = Vortex.filter(dataset, condition)
+          expected = for row <- rows, true?.(row) == true, do: row.id
+
+          assert Enum.sort(columns(Vortex.collect!(query))["id"]) == expected, inspect(condition)
+          files - length(elem(Dataset.prune(query), 0))
+        end
+
+      assert Enum.count(skipped, &(&1 > 0)) > 100
     end
 
     test "can be chosen, typed or ignored", %{tmp_dir: dir} do

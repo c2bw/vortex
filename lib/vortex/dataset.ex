@@ -18,7 +18,8 @@ defmodule Vortex.Dataset do
 
   Folders named `key=value`, as in `events/year=2026/month=12/part-0.vortex`, become columns
   that come after those of the files. Values are integers when all of them are, then dates,
-  and text otherwise. A filter on these columns skips whole files without opening them.
+  and text otherwise. A filter on these columns skips whole files without opening them, also
+  when it needs other columns too, as in `(year == 2025 and id > 9) or (year == 2026 and id < 5)`.
   `Vortex.write/3` creates such folders with `:partition_by`.
 
   ## Files with different columns
@@ -536,29 +537,51 @@ defmodule Vortex.Dataset do
   defp nested(_dtype, _path), do: nil
 
   @doc false
-  # The files that a plan can match, judged by its conditions on partition columns alone, and
-  # the plan without those conditions. A plan that matches no file keeps the first one, to
-  # check the query and give the result its type, but reads no rows.
+  # The files that a plan can match, judged by what its conditions say about partition columns,
+  # and the plan without the conditions on partition columns alone. A plan that matches no file
+  # keeps the first one, to check the query and give the result its type, but reads no rows.
   def prune(%Scan{file: %__MODULE__{partitions: []} = dataset} = plan), do: {dataset.files, plan}
   def prune(%Scan{file: dataset, predicate: nil} = plan), do: {dataset.files, plan}
 
   def prune(%Scan{file: dataset} = plan) do
     names = Enum.map(dataset.partitions, &elem(&1, 0))
     {decided, rest} = plan.predicate.ast |> conditions() |> Enum.split_with(&only?(&1, names))
+    weaker = for ast <- rest, weaker = weaken(ast, names), do: weaker
 
-    with [_ | _] <- decided,
-         {:ok, kept} <- matching(dataset, join(decided)) do
-      plan = %{plan | predicate: if(rest != [], do: %Expr{ast: join(rest)})}
+    case matching(dataset, decided, weaker) do
+      {:ok, kept} ->
+        rest = if rest != [], do: %Expr{ast: join(rest)}
+        plan = if decided == [], do: plan, else: %{plan | predicate: rest}
 
-      case Enum.filter(Enum.zip(dataset.files, kept), &elem(&1, 1)) do
-        [] -> {[hd(dataset.files)], %{plan | limit: 0}}
-        files -> {Enum.map(files, &elem(&1, 0)), plan}
-      end
-    else
+        case Enum.filter(Enum.zip(dataset.files, kept), &elem(&1, 1)) do
+          [] -> {[hd(dataset.files)], %{plan | limit: 0}}
+          files -> {Enum.map(files, &elem(&1, 0)), plan}
+        end
+
       # An invalid condition is reported by the first file.
-      _ -> {dataset.files, plan}
+      _ ->
+        {dataset.files, plan}
     end
   end
+
+  # A condition on partition columns that is true wherever `ast` is, or nil. An `or` is true when
+  # one side is, so both sides must say something. Nothing else is looked into: below a `not`, a
+  # weaker condition would be a stronger one.
+  defp weaken({:and, lhs, rhs}, names) do
+    case {weaken(lhs, names), weaken(rhs, names)} do
+      {nil, rhs} -> rhs
+      {lhs, nil} -> lhs
+      {lhs, rhs} -> {:and, lhs, rhs}
+    end
+  end
+
+  defp weaken({:or, lhs, rhs}, names) do
+    with lhs when lhs != nil <- weaken(lhs, names),
+         rhs when rhs != nil <- weaken(rhs, names),
+         do: {:or, lhs, rhs}
+  end
+
+  defp weaken(ast, names), do: if(only?(ast, names) or Scan.paths(ast) == [], do: ast)
 
   defp conditions({:and, lhs, rhs}), do: conditions(lhs) ++ conditions(rhs)
   defp conditions(ast), do: [ast]
@@ -571,7 +594,17 @@ defmodule Vortex.Dataset do
     end
   end
 
-  defp matching(dataset, condition) do
+  defp matching(_dataset, [], []), do: :error
+
+  # A weaker condition can fail for some partition, as in `10 / day > 1`, where the others do not.
+  defp matching(dataset, [_ | _] = decided, [_ | _] = weaker) do
+    with {:error, _} <- matching(dataset, decided ++ weaker, []),
+         do: matching(dataset, decided, [])
+  end
+
+  defp matching(dataset, decided, weaker) do
+    condition = join(decided ++ weaker)
+
     columns =
       for {name, _} <- dataset.partitions,
           do: {name, Enum.map(dataset.files, fn {_, values} -> values[name] end)}
