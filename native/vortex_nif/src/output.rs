@@ -17,15 +17,19 @@ use vortex::array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeLis
 use vortex::array::arrays::listview::{ListViewArraySlotsExt, ListViewRebuildMode};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbinview::BinaryView;
-use vortex::array::arrays::{Chunked, Constant, Dict, PrimitiveArray, VarBinViewArray};
+use vortex::array::arrays::{
+    Chunked, Constant, DecimalArray, Dict, PrimitiveArray, VarBinViewArray,
+};
 use vortex::array::buffer::BufferHandle;
 use vortex::array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype, match_each_native_ptype,
+    ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_decimal_value_type,
+    match_each_integer_ptype, match_each_native_ptype,
 };
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::half::f16;
-use vortex::dtype::{DType, NativePType};
+use vortex::dtype::{DType, NativeDecimalType, NativePType};
 use vortex::mask::Mask;
+use vortex::scalar::DecimalValue;
 use vortex::temporal::datetime::AnyTemporal;
 
 use crate::convert::{self, MAX_DEPTH, Style};
@@ -195,6 +199,7 @@ fn is_fast_dtype(dtype: &DType) -> bool {
     match dtype {
         DType::Bool(_)
         | DType::Primitive(..)
+        | DType::Decimal(..)
         | DType::Utf8(_)
         | DType::Binary(_)
         | DType::List(..)
@@ -499,6 +504,88 @@ fn encode_string_slot<'a>(
     Ok(())
 }
 
+/// Adds a term for each value in front of `tail`, from the last value to the first.
+fn prepend_each<T: Copy>(
+    raw_env: *mut ErlNifEnv,
+    values: &[T],
+    valid: &Mask,
+    nil: ERL_NIF_TERM,
+    tail: &mut ERL_NIF_TERM,
+    mut term: impl FnMut(T) -> Result<ERL_NIF_TERM, Atom>,
+) -> Result<(), Atom> {
+    let bits = match valid {
+        Mask::Values(values) => Some(values.bit_buffer()),
+        Mask::AllTrue(_) | Mask::AllFalse(_) => None,
+    };
+    for (row, &value) in values.iter().enumerate().rev() {
+        let term = if bits.map_or(valid.all_true(), |bits| bits.value(row)) {
+            term(value)?
+        } else {
+            nil
+        };
+        *tail = unsafe { enif_make_list_cell(raw_env, term, *tail) };
+    }
+    Ok(())
+}
+
+/// Adds a term for each value to `out`.
+fn append_each<T: Copy>(
+    values: &[T],
+    valid: &Mask,
+    nil: ERL_NIF_TERM,
+    out: &mut Vec<ERL_NIF_TERM>,
+    mut term: impl FnMut(T) -> Result<ERL_NIF_TERM, Atom>,
+) -> Result<(), Atom> {
+    let bits = match valid {
+        Mask::Values(values) => Some(values.bit_buffer()),
+        Mask::AllTrue(_) | Mask::AllFalse(_) => None,
+    };
+    for (row, &value) in values.iter().enumerate() {
+        out.push(if bits.map_or(valid.all_true(), |bits| bits.value(row)) {
+            term(value)?
+        } else {
+            nil
+        });
+    }
+    Ok(())
+}
+
+/// Writes the unscaled integers of a decimal column.
+struct Unscaled<'a, D> {
+    env: Env<'a>,
+    /// The smallest and largest value that the precision allows, if `D` holds others.
+    range: Option<(D, D)>,
+}
+
+impl<'a, D: NativeDecimalType> Unscaled<'a, D>
+where
+    DecimalValue: From<D>,
+{
+    fn new(env: Env<'a>, array: &DecimalArray) -> Self {
+        let precision = usize::from(array.decimal_dtype().precision());
+        let least = D::MIN_BY_PRECISION.get(precision).copied();
+        Self {
+            env,
+            range: least.zip(D::MAX_BY_PRECISION.get(precision).copied()),
+        }
+    }
+
+    #[inline]
+    fn term(&self, value: D) -> Result<ERL_NIF_TERM, Atom> {
+        // Files are read without checking this.
+        if self
+            .range
+            .is_some_and(|(least, most)| value < least || value > most)
+        {
+            return Err(atoms::invalid_format());
+        }
+        match <i64 as vortex::dtype::BigCast>::from(value) {
+            Some(value) => Ok(unsafe { enif_make_int64(self.env.as_c_arg(), value) }),
+            None => convert::unscaled_output(self.env, &value.into()).map(|term| term.as_c_arg()),
+        }
+    }
+}
+
 /// Encodes every element of `array` straight into a BEAM list without allocating intermediate
 /// `Vec<Term>` buffers or concatenating `ChunkedArray` chunks.
 pub fn list_term<'a>(
@@ -729,6 +816,13 @@ fn prepend_array_to_list(
                 Mask::AllFalse(_) => unreachable!("handled above"),
             }
             Ok(())
+        }),
+        Canonical::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |D| {
+            let unscaled = Unscaled::<D>::new(env, &array);
+            let values = array.buffer::<D>();
+            prepend_each(raw_env, &values, &valid, raw.nil, tail, |v| {
+                unscaled.term(v)
+            })
         }),
         Canonical::VarBinView(array) => strings_to_list(env, &array, &valid, raw, budget, tail),
         Canonical::Extension(array) if convert::is_uuid(array.ext_dtype()) => {
@@ -1060,6 +1154,11 @@ fn append_raw_terms(
                 Mask::AllFalse(_) => unreachable!("handled above"),
             }
             Ok(())
+        }),
+        Canonical::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |D| {
+            let unscaled = Unscaled::<D>::new(env, &array);
+            let values = array.buffer::<D>();
+            append_each(&values, &valid, raw.nil, out, |v| unscaled.term(v))
         }),
         Canonical::VarBinView(array) => strings_into_vec(env, &array, &valid, raw, budget, out),
         Canonical::Extension(array) if convert::is_uuid(array.ext_dtype()) => {

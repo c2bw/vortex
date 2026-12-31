@@ -118,4 +118,62 @@ defmodule Vortex.DecimalTest do
              ) == 2
     end
   end
+
+  # Decimals are written from their buffers, and single values through scalars.
+  test "decimals of every width, below nulls, lists and structs", %{tmp_dir: dir} do
+    for {precision, scale} <- [{2, 1}, {4, 0}, {9, 3}, {18, 2}, {19, 2}, {38, 38}, {76, 5}] do
+      most = Integer.pow(10, precision) - 1
+      edges = [2 ** 59, 2 ** 63 - 1, 2 ** 63, 2 ** 64, 2 ** 127 - 1, 2 ** 127, 2 ** 128, 2 ** 200]
+      near = for n <- edges, n < most, m <- [n, -n, -n - 1], do: m
+      values = [0, 1, -1, nil, most, -most] ++ near
+      # Runs and few values, which a file stores in other encodings.
+      values = values ++ Enum.flat_map(values, &List.duplicate(&1, 300)) ++ values
+      type = {:decimal, precision, scale}
+
+      schema = [
+        d: {:nullable, type},
+        l: {:nullable, {:list, {:nullable, type}}},
+        s: {:struct, d: {:nullable, type}}
+      ]
+
+      columns = [
+        d: values,
+        l: Enum.map(values, &(&1 && [&1, nil, 1])),
+        s: Enum.map(values, &%{d: &1})
+      ]
+
+      path = Path.join(dir, "#{precision}.vortex")
+      Vortex.write!(path, columns, schema: schema)
+      table = Array.from_columns!(columns, schema: schema)
+
+      for table <- [table, Vortex.read!(path), Array.concat!([table, Vortex.read!(path)])] do
+        times = div(Array.length(table), length(values))
+        repeat = &Enum.concat(List.duplicate(&1, times))
+        read = Array.to_columns!(table, structs: false)
+        assert read["d"] == repeat.(values)
+        assert read["l"] == repeat.(columns[:l])
+        assert read["s"] == repeat.(Enum.map(values, &%{"d" => &1}))
+        assert Array.to_list!(table["d"], structs: false) == read["d"]
+
+        decimals = Enum.map(values, &(&1 && decimal(&1, scale)))
+        assert Array.to_columns!(table)["d"] == repeat.(decimals)
+
+        assert Array.to_rows!(table, keys: :atoms) ==
+                 repeat.(
+                   Enum.map(
+                     decimals,
+                     &%{d: &1, l: &1 && [&1, nil, decimal(1, scale)], s: %{d: &1}}
+                   )
+                 )
+
+        for row <- 0..5, do: assert(Array.at!(table["d"], row) == Enum.at(decimals, row))
+      end
+
+      # The budget counts 32 bytes for each value.
+      column = Array.from_list!(values, dtype: {:nullable, type})
+      size = length(values) * 32
+      assert {:ok, _} = Array.to_list(column, max_bytes: size)
+      assert {:error, %Error{code: :resource_limit}} = Array.to_list(column, max_bytes: size - 1)
+    end
+  end
 end

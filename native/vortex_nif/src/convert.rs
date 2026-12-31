@@ -2807,8 +2807,9 @@ pub fn unscaled_input(term: Term) -> Result<i256, Atom> {
     })
 }
 
-fn unscaled_output<'a>(env: Env<'a>, value: &DecimalValue) -> Result<Term<'a>, Atom> {
-    if let Some(value) = value.cast::<i128>() {
+pub fn unscaled_output<'a>(env: Env<'a>, value: &DecimalValue) -> Result<Term<'a>, Atom> {
+    // The encoder negates negative values, and the smallest one has more than 38 digits.
+    if let Some(value) = value.cast::<i128>().filter(|value| *value != i128::MIN) {
         return Ok(value.encode(env));
     }
     let DecimalValue::I256(value) = *value else {
