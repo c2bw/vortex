@@ -100,7 +100,8 @@ defmodule Vortex.DurabilityTest do
 
   test "a partitioned write removes a new file that could not be made durable", %{dir: dir} do
     base = Path.join(dir, "parts")
-    Native.test_fault_arm(:dir_sync)
+    # Both files are finished at the same time, and the error is that of the first.
+    for _ <- 1..2, do: Native.test_fault_arm(:dir_sync)
 
     assert {:error, %Error{code: :io, details: %{published: false}} = error} =
              Vortex.write(base, [id: [1, 2], k: [1, 2]], partition_by: :k)

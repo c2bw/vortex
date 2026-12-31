@@ -93,6 +93,9 @@ and deletes it automatically on completion, error, cancellation or owner exit.
   `min(bytes, part_size * upload_concurrency)` for multipart uploads (by default at most
   64 MiB, and 32 MiB with the default part size) or `bytes` for single-PUT uploads below
   `:multipart_threshold`.
+- **Partitioned writes** (`:partition_by`) upload up to 8 files at once. Their upload RAM
+  together is at most 64 MiB, or that of one upload if it takes more. All staged files are on
+  disk before the first is uploaded.
 - **Orphan cleanup**: if the OS process terminates abruptly (`SIGKILL`), call
   `Vortex.Storage.cleanup_staging/1` on the configured staging directory at startup. It
   removes only orphaned `.vortex-stage-*` entries that are not owned by an active upload

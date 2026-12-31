@@ -970,12 +970,12 @@ defmodule Vortex do
       to add to an existing dataset.
     * `:max_partitions` - the most files to write (256). They are all open at the same time.
 
-  No file appears before all data is written. Then they appear one after another, so a reader may
+  No file appears before all data is written. Then they appear a few at a time, so a reader may
   briefly see only some of them. When one fails:
 
     * on disk, the new files of this call are removed again. Files that `overwrite: true` has
       replaced cannot be brought back, and stay;
-    * in a storage client, the objects before it stay, because writing never deletes objects;
+    * in a storage client, the objects already written stay, because writing never deletes objects;
     * `details.remaining` of the error lists the files of this call that stayed, if any.
 
   A crash of the VM at that moment can also leave some of the files. For a dataset that must never

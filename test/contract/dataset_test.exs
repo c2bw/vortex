@@ -700,6 +700,53 @@ defmodule Vortex.DatasetTest do
       assert Vortex.sum!(Dataset.open!(copy), :id) == Enum.sum(1..20)
     end
 
+    test "writes the same files as one write per value", %{tmp_dir: dir} do
+      rows = for id <- 1..3_000, do: %{id: id, k: rem(id * 7, 100), name: "name-#{rem(id, 13)}"}
+      table = Array.from_rows!(rows)
+      expected = Enum.group_by(rows, & &1.k, &%{"id" => &1.id, "name" => &1.name})
+
+      # A session that takes one job at a time, and turns away what does not start at once.
+      {:ok, small} = Vortex.Session.new(max_active_jobs: 1, max_queued: 0)
+
+      for {name, opts} <- [{"plain", []}, {"small", [session: small]}] do
+        base = Path.join(dir, name)
+        partition = [partition_by: :k]
+        assert {:ok, summary} = Vortex.Partitions.write(base, {:array, table}, partition, opts)
+        files = base |> Path.join("*/part-0.vortex") |> Path.wildcard()
+        assert %{files: 100, rows: 3_000} = summary
+        assert summary.bytes == files |> Enum.map(&File.stat!(&1).size) |> Enum.sum()
+
+        for {k, rows} <- expected do
+          path = Path.join(base, "k=#{k}/part-0.vortex")
+          assert path |> Vortex.read!() |> Array.to_rows!() == rows
+        end
+      end
+    end
+
+    test "reports the first file that fails, whatever else fails", %{tmp_dir: dir} do
+      base = Path.join(dir, "first")
+      for k <- [23, 25, 40, 41], do: File.mkdir_p!(Path.join(base, "k=#{k}/part-0.vortex/x"))
+      Vortex.write!(base, [id: [0, 0], k: [12, 30]], partition_by: :k)
+      replaced = Path.join(base, "k=12/part-0.vortex")
+      blocked = Path.join(base, "k=23/part-0.vortex")
+
+      for _ <- 1..10 do
+        assert {:error, %Error{source: ^blocked} = error} =
+                 Vortex.write(base, [id: 10..59, k: 10..59], partition_by: :k, overwrite: true)
+
+        # The file after it is replaced only if it was started before the failure.
+        assert error.details.remaining in [
+                 [replaced],
+                 [replaced, Path.join(base, "k=30/part-0.vortex")]
+               ]
+
+        left =
+          for path <- Path.wildcard(Path.join(base, "*/*.vortex")), File.regular?(path), do: path
+
+        assert left == [replaced, Path.join(base, "k=30/part-0.vortex")]
+      end
+    end
+
     test "takes back its new files when a later one cannot be published", %{tmp_dir: dir} do
       base = Path.join(dir, "back")
 

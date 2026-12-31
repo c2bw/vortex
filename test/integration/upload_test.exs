@@ -122,4 +122,90 @@ defmodule Vortex.UploadTest do
                write(client, "large.vortex", numbers(50 * @mib), part_size: size)
     end
   end
+
+  describe "partition_by" do
+    setup %{server: server, client: client} do
+      %{
+        destination: {:object, client, "set"},
+        keys: fn -> server |> S3Server.objects() |> Map.keys() |> Enum.sort() end
+      }
+    end
+
+    test "uploads several files at once", %{server: server, client: client} = context do
+      S3Server.fault(server, &if(&1.kind == :put, do: {:wait, 50}))
+      rows = for id <- 1..2_000, do: %{"id" => id, "k" => rem(id, 40)}
+      assert :ok = Vortex.write(context.destination, Array.from_rows!(rows), partition_by: :k)
+      assert length(context.keys.()) == 40
+      assert S3Server.most(server).put in 2..8
+
+      for k <- [0, 17, 39] do
+        read = Vortex.read!(Storage.object(client, "set/k=#{k}/part-0.vortex"))
+        assert Array.to_columns!(read) == %{"id" => for(%{"id" => id, "k" => ^k} <- rows, do: id)}
+      end
+
+      assert %{storage_clients: _, active_jobs: 0} = Vortex.Runtime.stats()
+    end
+
+    test "keeps the memory of its uploads bounded", %{server: server} = context do
+      S3Server.fault(server, &if(&1.kind in [:put, :part], do: {:wait, 100}))
+      column = numbers(48 * @mib)
+
+      batch =
+        Array.from_columns!(a: column, b: column, k: Array.from_buffer!(keys(6, 48 * @mib), :i64))
+
+      for {opts, most} <- [
+            {[], 64 * @mib},
+            {[multipart_threshold: 0, part_size: @part, upload_concurrency: 8], 64 * @mib}
+          ] do
+        S3Server.reset(server)
+        opts = [partition_by: :k, compression: :none, overwrite: true] ++ opts
+        assert :ok = Vortex.write(context.destination, batch, opts)
+        assert length(context.keys.()) == 6
+        assert S3Server.most(server).bytes in (11 * @mib)..most
+      end
+    end
+
+    test "reports the first file that fails and those that stay", %{server: server} = context do
+      S3Server.fault(server, fn
+        %{kind: :put, key: "set/k=3" <> _} -> {:reply, "403 Forbidden", []}
+        %{kind: :put, key: "set/k=2" <> _} -> {:reply, "403 Forbidden", []}
+        %{kind: :put, key: "set/k=1" <> _} -> {:wait, 100}
+        _ -> nil
+      end)
+
+      assert {:error, %Error{code: :permission_denied, source: "set/k=2/part-0.vortex"} = error} =
+               Vortex.write(context.destination, [id: 1..9, k: 1..9], partition_by: :k)
+
+      assert "set/k=1/part-0.vortex" in error.details.remaining
+      assert error.details.remaining == context.keys.()
+    end
+
+    @tag :tmp_dir
+    test "stops when its owner exits", %{server: server, tmp_dir: dir} = context do
+      S3Server.fault(server, &if(&1.kind == :put, do: {:wait, 300}))
+
+      {owner, monitor} =
+        spawn_monitor(fn ->
+          opts = [partition_by: :k, staging_dir: dir]
+          Vortex.write(context.destination, [id: 1..40, k: 1..40], opts)
+        end)
+
+      assert Enum.any?(1..500, fn _ -> S3Server.most(server)[:put] || Process.sleep(10) == nil end)
+
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^monitor, _, _, :killed}
+      Process.sleep(1_000)
+      sent = length(S3Server.log(server))
+      assert sent <= 16
+      Process.sleep(400)
+      assert length(S3Server.log(server)) == sent
+      assert Vortex.Runtime.stats().active_jobs == 0
+    end
+  end
+
+  # The numbers from 0 to `count` - 1 in turn, as 64-bit integers.
+  defp keys(count, bytes),
+    do:
+      for(k <- 0..(count - 1), into: "", do: <<k::64-little>>)
+      |> :binary.copy(div(bytes, 8 * count))
 end

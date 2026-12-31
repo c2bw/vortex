@@ -350,6 +350,10 @@ defmodule Vortex.Storage do
   def close_stage(%{stage: stage}), do: Native.storage_stage_close(stage)
 
   @doc false
+  # The most bytes that `publish_stage/2` keeps in memory for a file of `bytes`.
+  def buffer_bytes(%{settings: settings}, bytes), do: upload_bytes(settings, bytes)
+
+  @doc false
   def publish_stage(%{client: client, key: key} = staged, %{rows: rows, bytes: bytes}) do
     max_staging_bytes = elem(staged.settings, 5)
     file = {staged.stage, {rows, bytes}}
@@ -448,10 +452,11 @@ defmodule Vortex.Storage do
   end
 
   # The most bytes of an upload that are in memory at once.
-  defp buffer_bytes({_, threshold, _, _, _, _, _}, bytes) when bytes <= threshold, do: bytes
-  defp buffer_bytes({_, _, part_size, _, _, _, parts}, bytes), do: min(bytes, part_size * parts)
+  defp upload_bytes({_, threshold, _, _, _, _, _}, bytes) when bytes <= threshold, do: bytes
+  defp upload_bytes({_, _, part_size, _, _, _, parts}, bytes), do: min(bytes, part_size * parts)
 
-  defp publish(%__MODULE__{session: session, backend: backend}, timeout, settings, submit) do
+  defp publish(client, timeout, settings, submit) do
+    %__MODULE__{session: session, backend: backend} = client
     started = System.monotonic_time()
     write_id = elem(settings, 3)
 
@@ -464,7 +469,7 @@ defmodule Vortex.Storage do
              bytes: bytes,
              write_id: write_id,
              staged_bytes: bytes,
-             upload_buffer_bytes: buffer_bytes(settings, bytes)
+             upload_buffer_bytes: upload_bytes(settings, bytes)
            }}
 
         {:error, %Error{code: :commit_unknown} = error} ->

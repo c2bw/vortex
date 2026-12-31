@@ -4,7 +4,7 @@ defmodule Vortex.Partitions do
   # back as columns. Every file stays open until the data ends, so rows may come in any order.
   # Raises errors, which `Vortex.write/3` returns.
 
-  alias Vortex.{Array, Dataset, DType, Error, Expr, Native, Options, Storage, Writer}
+  alias Vortex.{Array, Dataset, DType, Error, Expr, Native, Options, Request, Storage, Writer}
 
   @enforce_keys [:destination, :name, :keys, :most, :opts, :timeout, :files]
   defstruct @enforce_keys
@@ -184,47 +184,154 @@ defmodule Vortex.Partitions do
 
   defp any_size(opts), do: Keyword.put_new(opts, :max_batch_bytes, 0x7FFFFFFFFFFFFFFF)
 
-  # In a fixed order. When one file fails, those before it are taken back where possible.
+  # The most files that are finished and uploaded at the same time.
+  @window 8
+  # The most bytes that their uploads keep in memory, unless a single one takes more. A single
+  # request can take as much.
+  @upload_bytes 64 * 1024 * 1024
+
+  # Finishes the files, which does most of the compression of small ones, and uploads those for a
+  # store, several at a time. They start in a fixed order. When one fails, only files before it
+  # still go on, so that the error is always that of the first file that fails. Then the published
+  # files are taken back where possible.
   defp finish!(state) do
-    files = state.files |> :ets.tab2list() |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
-    total = %{files: 0, rows: 0, bytes: 0}
+    files = state.files |> :ets.tab2list() |> Enum.sort() |> Enum.with_index()
 
-    {published, result} =
-      Enum.reduce_while(files, {[], {:ok, total}}, fn file, {published, {:ok, total}} ->
-        file = Map.put(file, :new?, file.staged == nil and not File.exists?(file.path))
+    session =
+      case state.destination do
+        {:object, client, _prefix} -> client.session
+        _path -> state.opts[:session]
+      end
 
-        case publish(file, state.timeout) do
-          {:ok, summary} ->
-            total = %{
-              files: total.files + 1,
-              rows: total.rows + summary.rows,
-              bytes: total.bytes + summary.bytes
-            }
+    # More would only wait in the queue of the session, or be turned away.
+    window = if session, do: min(@window, session.max_active_jobs), else: @window
 
-            {:cont, {[file | published], {:ok, total}}}
+    run =
+      go(%{
+        finish: for({{_folder, file}, index} <- files, do: Map.put(file, :index, index)),
+        upload: [],
+        running: %{},
+        window: window,
+        finishing: min(window, max(Vortex.Runtime.stats().worker_threads, 2)),
+        published: [],
+        unknown: [],
+        failed: [],
+        timeout: state.timeout
+      })
 
-          {:error, %Error{details: %{published: true}}} = error ->
-            # The file is there, but may not survive a power failure.
-            {:halt, {[file | published], error}}
+    if run.failed == [] do
+      sum = fn key -> run.published |> Enum.map(& &1.summary[key]) |> Enum.sum() end
+      %{files: length(run.published), rows: sum.(:rows), bytes: sum.(:bytes)}
+    else
+      {failed, error} = Enum.min_by(run.failed, fn {file, _} -> file.index end)
+      unknown = Enum.reject(run.unknown, &(&1.index == failed.index))
+      raise take_back(error, Enum.sort_by(run.published ++ unknown, & &1.index))
+    end
+  end
 
-          error ->
-            {:halt, {published, error}}
+  defp go(run) do
+    case next(run) do
+      {step, file} ->
+        go(start(run, step, file))
+
+      nil when run.running == %{} ->
+        run
+
+      nil ->
+        {ref, result} = await(run.running)
+        {{step, file}, running} = Map.pop!(run.running, ref)
+        go(done(%{run | running: running}, step, file, result))
+    end
+  end
+
+  # What fits beside the work that is running, or `nil`.
+  defp next(run) do
+    # An atom is greater than every index.
+    failed = run.failed |> Enum.map(fn {file, _} -> file.index end) |> Enum.min(fn -> :none end)
+    running = Map.values(run.running)
+    uploads = for {:upload, file} <- running, do: file.buffer
+    free = if uploads == [], do: :all, else: @upload_bytes - Enum.sum(uploads)
+    upload = Enum.find(run.upload, &(&1.index < failed and &1.buffer <= free))
+    finish = List.first(run.finish)
+
+    cond do
+      map_size(run.running) >= run.window -> nil
+      upload -> {:upload, upload}
+      finish == nil or finish.index > failed -> nil
+      length(running) - length(uploads) >= run.finishing -> nil
+      true -> {:finish, finish}
+    end
+  end
+
+  # The process that writes the files owns them, also while a task waits for them.
+  defp start(run, step, file) do
+    {owner, timeout} = {self(), run.timeout}
+
+    file =
+      if step == :finish,
+        do: Map.put(file, :new?, file.staged == nil and not File.exists?(file.path)),
+        else: file
+
+    task =
+      Task.Supervisor.async_nolink(Vortex.RequestSupervisor, fn ->
+        Request.owned_by(owner)
+
+        case step do
+          :finish -> Writer.finish(file.writer, timeout: timeout)
+          :upload -> Storage.publish_stage(file.staged, file.summary)
         end
       end)
 
-    with {:error, error} <- result, do: raise(take_back(error, Enum.reverse(published)))
-    Error.unwrap!(result)
+    run
+    |> Map.update!(step, fn files -> Enum.reject(files, &(&1.index == file.index)) end)
+    |> put_in([:running, task.ref], {step, file})
   end
 
-  defp publish(file, timeout) do
-    with {:ok, summary} <- Writer.finish(file.writer, timeout: timeout),
-         {:ok, _} <-
-           if(file.staged, do: Storage.publish_stage(file.staged, summary), else: {:ok, nil}),
-         do: {:ok, summary},
-         else: (error -> Error.at(error, file.path))
+  defp await(running) do
+    receive do
+      {ref, result} when is_map_key(running, ref) ->
+        Process.demonitor(ref, [:flush])
+        {ref, result}
+
+      {:DOWN, ref, :process, _pid, _reason} when is_map_key(running, ref) ->
+        {ref, {:error, Error.new(:commit_unknown, :write)}}
+    end
   end
 
-  # Removes the new files on disk, and names those that stay in the error.
+  defp done(run, :finish, file, {:ok, summary}) do
+    file = Map.put(file, :summary, summary)
+
+    if file.staged do
+      file = Map.put(file, :buffer, Storage.buffer_bytes(file.staged, summary.bytes))
+      %{run | upload: Enum.sort_by([file | run.upload], & &1.index)}
+    else
+      %{run | published: [file | run.published]}
+    end
+  end
+
+  defp done(run, :upload, file, {:ok, _}), do: %{run | published: [file | run.published]}
+
+  # Turned away before it started, perhaps because of the others here. It gets another chance
+  # once one of those is done, with fewer at a time.
+  defp done(%{running: running} = run, step, file, {:error, %Error{code: :busy}})
+       when running != %{} do
+    run = Map.update!(run, step, fn files -> Enum.sort_by([file | files], & &1.index) end)
+    %{run | window: map_size(running)}
+  end
+
+  defp done(run, _step, file, {:error, error} = result) do
+    {:error, named} = Error.at(result, file.path)
+    run = %{run | failed: [{file, named} | run.failed]}
+
+    case error do
+      # The file is there, but may not survive a power failure.
+      %Error{details: %{published: true}} -> %{run | published: [file | run.published]}
+      %Error{code: :commit_unknown} -> %{run | unknown: [file | run.unknown]}
+      _ -> run
+    end
+  end
+
+  # Removes the new files on disk, and names those that stay, or may be there, in the error.
   defp take_back(error, published) do
     remaining =
       for file <- published, not (file.new? and File.rm(file.path) == :ok), do: file.path
