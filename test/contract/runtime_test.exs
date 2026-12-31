@@ -1,7 +1,7 @@
 defmodule Vortex.RuntimeTest do
   use ExUnit.Case, async: false
 
-  alias Vortex.{Array, Error, Runtime, Session, Writer}
+  alias Vortex.{Array, Error, Native, Runtime, Session, Writer}
   alias Vortex.Test.Barrier
 
   setup do
@@ -103,6 +103,45 @@ defmodule Vortex.RuntimeTest do
              Session.metrics(session)
 
     assert Process.info(self(), :message_queue_len) == {:message_queue_len, 0}
+  end
+
+  test "a query with a limit leaves no place taken when it returns", %{dir: dir} do
+    # The first two files have enough. The others take long, and start before that is known.
+    for n <- 1..12 do
+      ids = if n <= 2, do: Enum.map(1..100, &(n * 10 + &1)), else: Enum.to_list(1..100_000)
+      path = Path.join(dir, "limited/#{100 + n}.vortex")
+      File.mkdir_p!(Path.dirname(path))
+      Vortex.write!(path, id: ids, text: Enum.map(ids, &"u#{&1}"))
+    end
+
+    for {active, concurrency} <- [{4, 4}, {8, 8}, {nil, 16}] do
+      session = active && elem(Session.new(max_active_jobs: active, max_queued: 0), 1)
+
+      dataset =
+        Vortex.Dataset.open!(Path.join(dir, "limited"),
+          session: session,
+          concurrency: concurrency
+        )
+
+      slow = Vortex.filter(dataset, Vortex.Expr.matches(Vortex.Expr.col(:text), "^u[0-9]*$"))
+      limited = Vortex.limit(slow, 150)
+      {:ok, before} = Native.active_jobs()
+
+      for _ <- 1..15, run <- [&Vortex.collect!/1, &Vortex.count!/1] do
+        run.(limited)
+
+        if session do
+          assert {:ok, %{session: %{active_jobs: 0, queued_jobs: 0}}} = Session.metrics(session)
+          # Needs all places of the session.
+          assert Vortex.count!(Vortex.filter(dataset, Vortex.Expr.is_null(Vortex.Expr.col(:id)))) ==
+                   0
+        else
+          assert {:ok, ^before} = Native.active_jobs()
+        end
+      end
+    end
+
+    refute_receive _, 50
   end
 
   test "the runtime queues beyond its job cap", %{path: path} do

@@ -45,19 +45,35 @@ defmodule Vortex.Request do
     end
   end
 
+  @doc """
+  Makes `owner` the process whose exit cancels the requests of this one. Unlike a process that is
+  killed itself, this one then stays until its request has given back its places, and exits.
+  """
+  def owned_by(owner), do: Process.put(:vortex_request_owner, owner)
+
+  defp owner, do: Process.get(:vortex_request_owner, self())
+
+  # As if it had been killed with its owner: nobody waits for the result, and events about a
+  # request that did not fail would mislead.
+  defp stop_with(owner) do
+    if owner != self() and not Process.alive?(owner), do: Process.exit(self(), :kill)
+  end
+
   def call(operation, timeout, submit, fallback \\ :timeout, session \\ nil)
 
   def call(operation, :expired, _submit, fallback, _session),
     do: Error.translate({:error, fallback}, operation)
 
   def call(operation, timeout, submit, fallback, nil) do
-    result = run(operation, submit, self(), timeout, fallback)
+    owner = owner()
+    result = run(operation, submit, owner, timeout, fallback)
+    stop_with(owner)
     if result == {:error, :cancelled}, do: Vortex.Telemetry.cancelled(operation, :native)
     Error.translate(result, operation)
   end
 
   def call(operation, timeout, submit, fallback, session) do
-    owner = self()
+    owner = owner()
     deadline = deadline(timeout)
 
     # The isolated task holds the session admission until the native terminal reply arrives,
@@ -80,6 +96,7 @@ defmodule Vortex.Request do
         nil -> {:error, fallback}
       end
 
+    stop_with(owner)
     if result == {:error, :cancelled}, do: Vortex.Telemetry.cancelled(operation, :native)
     Error.translate(result, operation)
   end

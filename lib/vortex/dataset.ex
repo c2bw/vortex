@@ -677,7 +677,7 @@ defmodule Vortex.Dataset do
         case step.(one.(hd(files), plan.limit), start) do
           {:cont, state} ->
             most = most_early(plan.file, files)
-            {rest, state} = early(tl(files), most, state, one, step, fit)
+            {rest, state} = early(tl(files), most, deadline, state, one, step, fit)
             in_turn.(rest, state)
 
           {:halt, state} ->
@@ -696,7 +696,7 @@ defmodule Vortex.Dataset do
   # Runs files at the same time, each with the limit known when it starts. Returns the state and the
   # files still to run in turn: a failure with too high a limit may come from rows that are not
   # needed.
-  defp early(files, most, {:ok, left, _} = state, one, step, fit) do
+  defp early(files, most, deadline, {:ok, left, _} = state, one, step, fit) do
     current = :atomics.new(1, signed: false)
     :atomics.put(current, 1, left)
 
@@ -707,7 +707,8 @@ defmodule Vortex.Dataset do
         limit = :atomics.get(current, 1)
         {limit, one.(file, limit)}
       end,
-      2
+      first: 2,
+      deadline: deadline
     )
     |> Enum.reduce_while({files, state}, fn {limit, result}, {files, {:ok, left, _} = state} ->
       fitted =
@@ -729,11 +730,13 @@ defmodule Vortex.Dataset do
   end
 
   # How many files with a limit may run at the same time. A session that lets few requests wait
-  # would turn some away with `:busy`; one place is for running a file again.
+  # would turn some away with `:busy`. Either all have a place, or all fit in the queue: a request
+  # that gets a place leaves the queue a moment later, so the two do not add up. The runtime has
+  # places for the highest concurrency.
   defp most_early(dataset, files) do
     case session(dataset, files) do
       nil -> dataset.concurrency
-      session -> min(dataset.concurrency, session.max_active_jobs + session.max_queued - 1)
+      session -> min(dataset.concurrency, max(session.max_active_jobs, session.max_queued))
     end
   end
 

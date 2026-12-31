@@ -64,7 +64,7 @@ defmodule Vortex.WindowTest do
     seen =
       1..60
       |> Enum.to_list()
-      |> Window.stream(4, work, 2)
+      |> Window.stream(4, work, first: 2)
       |> Enum.map(fn n ->
         Process.sleep(2)
         {n, :counters.get(started, 1)}
@@ -73,7 +73,7 @@ defmodule Vortex.WindowTest do
     assert Enum.map(seen, &elem(&1, 0)) == Enum.to_list(1..60)
     for {{n, count}, most} <- Enum.zip(seen, [2, 5, 10, 11, 12]), do: assert(count in n..most)
 
-    assert 1..9 |> Enum.to_list() |> Window.stream(1, & &1, 2) |> Enum.to_list() == [
+    assert 1..9 |> Enum.to_list() |> Window.stream(1, & &1, first: 2) |> Enum.to_list() == [
              1,
              2,
              3,
@@ -117,6 +117,36 @@ defmodule Vortex.WindowTest do
     end
 
     assert [1, 2, 3, 4, 5, 6] |> Window.stream(3, work) |> Enum.take(2) == [1, 2]
+    assert_no_workers()
+  end
+
+  test "with a deadline, waits for tasks that end by themselves and stops the others" do
+    Process.flag(:trap_exit, true)
+    parent = self()
+
+    run = fn wait, slow ->
+      work = fn n ->
+        send(parent, {:worker, self()})
+        if n == 2, do: slow.()
+        n
+      end
+
+      deadline = System.monotonic_time(:millisecond) + wait
+      assert [1, 2] |> Window.stream(2, work, deadline: deadline) |> Enum.take(1) == [1]
+      deadline
+    end
+
+    # Far more time than it takes, also on a busy machine.
+    run.(60_000, fn ->
+      Process.sleep(50)
+      send(parent, :finished)
+    end)
+
+    assert_received :finished
+    assert_no_workers()
+
+    deadline = run.(100, fn -> Process.sleep(:infinity) end)
+    assert System.monotonic_time(:millisecond) >= deadline
     assert_no_workers()
   end
 

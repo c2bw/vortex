@@ -621,7 +621,7 @@ defmodule Vortex.DatasetTest do
       assert opened.(first, &Enum.to_list(Vortex.stream!(&1))) <= 3
 
       # Sessions that let no request wait turn none away.
-      for {active, queued} <- [{1, 0}, {2, 0}, {3, 0}, {1, 1}, {1, 3}] do
+      for {active, queued} <- [{1, 0}, {3, 0}, {1, 1}, {1, 3}, {2, 2}, {4, 4}] do
         {:ok, strict} = Session.new(max_active_jobs: active, max_queued: queued)
         dataset = Dataset.open!(files, concurrency: 8, session: strict)
 

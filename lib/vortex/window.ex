@@ -5,21 +5,30 @@ defmodule Vortex.Window do
   # leaves the results of all others waiting in memory. Here, at most twice as many items as may
   # run are started and not yet consumed.
 
-  defstruct [:items, :fun, :most, :window, :widest, next: 0, started: 0, running: %{}, done: %{}]
+  alias Vortex.Request
+
+  defstruct [:items, :fun, :most, :window, :widest, :deadline, :owner] ++
+              [next: 0, started: 0, running: %{}, done: %{}]
 
   @doc """
   Returns a stream of results. The function runs in linked tasks, which stop with the caller or
   when the stream ends early. An exception in one is raised when the stream gets to its item.
 
-  With `first`, only that many items start at once, and twice as many after each result, for a
-  reader that may need few of them.
+  For a reader that may need few of the items:
+
+    * `:first` - only that many start at once, and twice as many after each result;
+    * `:deadline` - when the stream ends early, it cancels the requests of the tasks and waits
+      until this time for them to give back their places. Otherwise the next request of the
+      caller could find a session or the runtime full.
   """
-  def stream(items, most, fun, first \\ nil) do
+  def stream(items, most, fun, opts \\ []) do
     Stream.resource(
       fn ->
         widest = if most == 1, do: 1, else: 2 * most
-        window = min(first || widest, widest)
-        %__MODULE__{items: items, fun: fun, most: most, window: window, widest: widest}
+        window = min(opts[:first] || widest, widest)
+        state = %__MODULE__{items: items, fun: fun, most: most, window: window, widest: widest}
+        deadline = opts[:deadline]
+        %{state | deadline: deadline, owner: deadline && spawn_link(&owner/0)}
       end,
       &next/1,
       &stop/1
@@ -40,10 +49,12 @@ defmodule Vortex.Window do
 
   defp next(%{items: [item | items], running: running, started: started} = state)
        when map_size(running) < state.most and started - state.next < state.window do
-    fun = state.fun
+    %{fun: fun, owner: owner} = state
 
     task =
       Task.async(fn ->
+        if owner, do: Request.owned_by(owner)
+
         try do
           {:done, fun.(item)}
         rescue
@@ -85,15 +96,28 @@ defmodule Vortex.Window do
     end
   end
 
-  defp stop(%{running: running}) do
-    for {_ref, {_index, pid}} <- running do
-      unlink(pid)
-      Process.exit(pid, :kill)
+  # Lives as long as the stream and does nothing.
+  defp owner, do: receive(do: (:never -> :ok))
+
+  defp stop(%{running: running, owner: owner, deadline: deadline}) do
+    for {_ref, {_index, pid}} <- running, do: unlink(pid)
+
+    if owner do
+      unlink(owner)
+      Process.exit(owner, :kill)
+    else
+      for {_ref, {_index, pid}} <- running, do: Process.exit(pid, :kill)
     end
 
-    for {ref, _} <- running do
+    for {ref, {_index, pid}} <- running do
+      left = if owner, do: max(deadline - System.monotonic_time(:millisecond), 0), else: :infinity
+
       receive do
         {:DOWN, ^ref, :process, _pid, _reason} -> :ok
+      after
+        left ->
+          Process.exit(pid, :kill)
+          receive do: ({:DOWN, ^ref, :process, _pid, _reason} -> :ok)
       end
 
       # The result of a task that was done before it was stopped.
