@@ -122,8 +122,9 @@ defmodule Vortex.Session do
   def validate!(%__MODULE__{} = session), do: session
   def validate!(_), do: raise(ArgumentError, "expected a Vortex.Session or nil for :session")
 
-  # An operation takes more than one job at a time only where this many requests may wait. In a
-  # smaller queue, its jobs could take the place of a request that then is turned away.
+  # An operation takes more than one job at a time only where this many requests may wait. With a
+  # smaller queue, requests are to start or fail soon, not to wait for jobs that only make another
+  # one faster.
   @spare 16
 
   @doc false
@@ -134,7 +135,8 @@ defmodule Vortex.Session do
 
   @doc false
   # Whether an operation with `running` jobs may take another one only to be faster: when a place
-  # is free and nobody waits for it.
+  # is free and nobody waits for it. Requests that come later may have to wait for that job, but
+  # it is an extra one, which takes no place in the queue. See `Vortex.Request.owned_by/2`.
   def room?(session, running) do
     {:ok, {queued, _most, _workers}} = Native.runtime_limits()
     {:ok, active} = Native.active_jobs()
@@ -153,7 +155,8 @@ defmodule Vortex.Session do
   @doc false
   # Admits a request made by the calling process on behalf of `owner`, waiting up to
   # `timeout` ms. Returns a release function, or an error code. A wait leaves its reply in
-  # the calling process, so only the isolated request task may call this.
+  # the calling process, so only the isolated request task may call this. An extra request,
+  # with `{owner, :extra}` as its owner, does not count toward `:max_queued`.
   def admit(nil, _owner, _timeout), do: {:ok, fn -> :ok end}
 
   def admit(%__MODULE__{state: state, limiter: limiter}, owner, timeout) do

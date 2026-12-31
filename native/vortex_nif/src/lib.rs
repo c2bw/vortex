@@ -76,7 +76,7 @@ mod atoms {
         __struct__, time_zone, true_ = "true", false_ = "false", calendar, year, month, day, hour, minute, second, microsecond, utc_offset, std_offset, sign, coef, exp,
         iso = "Elixir.Calendar.ISO", date_module = "Elixir.Date", time_module = "Elixir.Time",
         naive_module = "Elixir.NaiveDateTime", datetime_module = "Elixir.DateTime", decimal_module = "Elixir.Decimal",
-        queue_expired, permit, queued, dtype_mismatch, reason, name, rows, metadata, segments, segment_count, segment_bytes, footer_bytes, statistics, layout, edition, unavailable, busy, cancelled, timeout, internal, invalid_format, io, sent, range,
+        queue_expired, extra, permit, queued, dtype_mismatch, reason, name, rows, metadata, segments, segment_count, segment_bytes, footer_bytes, statistics, layout, edition, unavailable, busy, cancelled, timeout, internal, invalid_format, io, sent, range,
     }
 }
 

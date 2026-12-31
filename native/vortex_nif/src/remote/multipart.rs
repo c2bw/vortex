@@ -745,7 +745,7 @@ fn storage_publish_stage(
     key: String,
     staged: (ResourceArc<Stage>, (u64, u64)),
     settings: Settings,
-    owner: LocalPid,
+    owner: request::Owner,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let (stage, summary) = staged;

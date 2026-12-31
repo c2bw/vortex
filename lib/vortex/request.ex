@@ -48,10 +48,21 @@ defmodule Vortex.Request do
   @doc """
   Makes `owner` the process whose exit cancels the requests of this one. Unlike a process that is
   killed itself, this one then stays until its request has given back its places, and exits.
+
+  With `extra: true`, its requests only make an operation faster. They then do not count toward the
+  requests that may wait, so that no other request is turned away because of them. Only finishing
+  a writer and publishing a staged file can be extra requests.
   """
-  def owned_by(owner), do: Process.put(:vortex_request_owner, owner)
+  def owned_by(owner, opts \\ []) do
+    Process.put(:vortex_request_owner, owner)
+    Process.put(:vortex_request_extra, Keyword.get(opts, :extra, false))
+  end
 
   defp owner, do: Process.get(:vortex_request_owner, self())
+
+  # The owner as native code takes it.
+  defp native(owner),
+    do: if(Process.get(:vortex_request_extra, false), do: {owner, :extra}, else: owner)
 
   # As if it had been killed with its owner: nobody waits for the result, and events about a
   # request that did not fail would mislead.
@@ -66,7 +77,7 @@ defmodule Vortex.Request do
 
   def call(operation, timeout, submit, fallback, nil) do
     owner = owner()
-    result = run(operation, submit, owner, timeout, fallback)
+    result = run(operation, submit, native(owner), timeout, fallback)
     stop_with(owner)
     if result == {:error, :cancelled}, do: Vortex.Telemetry.cancelled(operation, :native)
     Error.translate(result, operation)
@@ -74,15 +85,16 @@ defmodule Vortex.Request do
 
   def call(operation, timeout, submit, fallback, session) do
     owner = owner()
+    native = native(owner)
     deadline = deadline(timeout)
 
     # The isolated task holds the session admission until the native terminal reply arrives,
     # so work stays accounted to its session even after the caller exits.
     task =
       Task.Supervisor.async_nolink(Vortex.RequestSupervisor, fn ->
-        with {:ok, release} <- admit(operation, session, owner, timeout) do
+        with {:ok, release} <- admit(operation, session, native, timeout) do
           try do
-            run(operation, submit, owner, remaining(deadline), fallback)
+            run(operation, submit, native, remaining(deadline), fallback)
           after
             release.()
           end

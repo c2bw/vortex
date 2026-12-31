@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use rustler::sys::{ErlNifEnv, enif_alloc_env, enif_free_env, enif_send};
-use rustler::{Atom, Encoder, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
+use rustler::{
+    Atom, Decoder, Encoder, Env, LocalPid, Monitor, NifResult, Resource, ResourceArc, Term,
+};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use vortex::session::VortexSession;
@@ -162,6 +164,32 @@ impl Watch {
     }
 }
 
+/// The process whose exit cancels a request: a pid, or `{pid, :extra}` for a request that only
+/// makes an operation faster, whose places are not counted. See `StaticPlaces`.
+pub struct Owner {
+    pub pid: LocalPid,
+    extra: bool,
+}
+
+impl From<LocalPid> for Owner {
+    fn from(pid: LocalPid) -> Self {
+        Self { pid, extra: false }
+    }
+}
+
+impl<'a> Decoder<'a> for Owner {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Ok(pid) = term.decode::<LocalPid>() {
+            return Ok(pid.into());
+        }
+        let (pid, extra): (LocalPid, Atom) = term.decode()?;
+        if extra != atoms::extra() {
+            return Err(rustler::Error::BadArg);
+        }
+        Ok(Self { pid, extra: true })
+    }
+}
+
 const CAPACITY: usize = 16;
 /// Default cap on worker threads. `:worker_threads` can raise it.
 const DEFAULT_MAX_WORKERS: usize = 8;
@@ -181,8 +209,12 @@ pub struct Executor {
 /// request runs a little later. If it gave up a place in a queue only then, a request in between
 /// would find the queue full and be turned away without need. So each request has one place from
 /// its start to its end, and the number of waiting ones follows from the permits in use.
+///
+/// Extra requests are counted apart, without a bound: while they run, others may have to wait for
+/// a permit, but none is turned away because of them. An operation has only a few at a time.
 struct StaticPlaces {
     taken: AtomicUsize,
+    extra: AtomicUsize,
     most: usize,
 }
 
@@ -197,8 +229,16 @@ fn take_place(taken: &AtomicUsize, most: usize) -> bool {
 }
 
 impl StaticPlaces {
-    fn take(&'static self) -> Option<StaticPlace> {
+    fn take(&'static self, extra: bool) -> Option<StaticPlace> {
+        if extra {
+            self.extra.fetch_add(1, Ordering::AcqRel);
+            return Some(StaticPlace(&self.extra));
+        }
         take_place(&self.taken, self.most).then_some(StaticPlace(&self.taken))
+    }
+
+    fn all(&self) -> usize {
+        self.taken.load(Ordering::Relaxed) + self.extra.load(Ordering::Relaxed)
     }
 }
 
@@ -221,8 +261,8 @@ enum StaticAdmission {
 }
 
 impl StaticAdmission {
-    fn request(executor: &'static Executor) -> Option<Self> {
-        let _place = executor.places.take()?;
+    fn request(executor: &'static Executor, extra: bool) -> Option<Self> {
+        let _place = executor.places.take(extra)?;
         Some(match executor.permits.try_acquire() {
             Ok(_permit) => Self::Admitted(StaticAdmitted { _permit, _place }),
             Err(_) => Self::Queued(&executor.permits, _place),
@@ -243,6 +283,7 @@ impl StaticAdmission {
 /// Bounds the requests that run or wait, for a per-session `Limiter`. See `StaticPlaces`.
 struct Places {
     taken: Arc<AtomicUsize>,
+    extra: Arc<AtomicUsize>,
     most: usize,
 }
 
@@ -252,12 +293,21 @@ impl Places {
     fn new(most: usize) -> Self {
         Self {
             taken: Arc::default(),
+            extra: Arc::default(),
             most,
         }
     }
 
-    fn take(&self) -> Option<Place> {
+    fn take(&self, extra: bool) -> Option<Place> {
+        if extra {
+            self.extra.fetch_add(1, Ordering::AcqRel);
+            return Some(Place(self.extra.clone()));
+        }
         take_place(&self.taken, self.most).then(|| Place(self.taken.clone()))
+    }
+
+    fn all(&self) -> usize {
+        self.taken.load(Ordering::Relaxed) + self.extra.load(Ordering::Relaxed)
     }
 }
 
@@ -280,8 +330,8 @@ enum Admission {
 }
 
 impl Admission {
-    fn request(permits: &Arc<Semaphore>, places: &Places) -> Option<Self> {
-        let _place = places.take()?;
+    fn request(permits: &Arc<Semaphore>, places: &Places, extra: bool) -> Option<Self> {
+        let _place = places.take(extra)?;
         Some(match permits.clone().try_acquire_owned() {
             Ok(_permit) => Self::Admitted(Admitted { _permit, _place }),
             Err(_) => Self::Queued(permits.clone(), _place),
@@ -402,6 +452,7 @@ pub fn load(_env: Env, info: rustler::Term) -> bool {
             permits: Semaphore::new(CAPACITY),
             places: StaticPlaces {
                 taken: AtomicUsize::new(0),
+                extra: AtomicUsize::new(0),
                 most: CAPACITY + max_queued,
             },
             workers,
@@ -560,7 +611,7 @@ impl Resource for Job {
 
 pub fn submit<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     operation: F,
 ) -> Result<ResourceArc<Job>, Atom>
@@ -573,7 +624,7 @@ where
 
 pub fn submit_with<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     prepare: impl FnOnce() -> F,
 ) -> Result<ResourceArc<Job>, Atom>
@@ -586,7 +637,7 @@ where
 
 pub fn submit_cancellable<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     operation: impl FnOnce(CancelFlag) -> F,
 ) -> Result<ResourceArc<Job>, Atom>
@@ -602,7 +653,7 @@ where
 /// Submits work that has long steps between its awaits, and checks its deadline itself.
 pub fn submit_watched<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     operation: impl FnOnce(Watch) -> F,
 ) -> Result<ResourceArc<Job>, Atom>
@@ -620,7 +671,7 @@ where
 
 pub fn submit_publication<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     operation: impl FnOnce(Arc<AtomicBool>) -> F,
 ) -> Result<ResourceArc<Job>, Atom>
@@ -636,7 +687,7 @@ where
 
 fn submit_operation<T, F>(
     env: Env,
-    owner: LocalPid,
+    owner: impl Into<Owner>,
     timeout_ms: u64,
     publishing: Option<Arc<AtomicBool>>,
     prepare: impl FnOnce(&ResourceArc<Job>) -> F,
@@ -646,7 +697,8 @@ where
     F: Future<Output = Result<T, Atom>> + Send + 'static,
 {
     let executor = executor()?;
-    let admission = StaticAdmission::request(executor).ok_or_else(|| {
+    let owner = owner.into();
+    let admission = StaticAdmission::request(executor, owner.extra).ok_or_else(|| {
         stats::BUSY_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         atoms::busy()
     })?;
@@ -658,7 +710,7 @@ where
         cancelled: Notify::new(),
     });
     let owner_monitor = job
-        .monitor(Some(env), &owner)
+        .monitor(Some(env), &owner.pid)
         .ok_or_else(atoms::cancelled)?;
     let task_job = job.clone();
     let operation = prepare(&job);
@@ -797,7 +849,7 @@ fn active_jobs() -> Result<usize, Atom> {
 #[rustler::nif]
 fn runtime_limits() -> Result<(usize, usize, usize), Atom> {
     let executor = executor()?;
-    let taken = executor.places.taken.load(Ordering::Relaxed);
+    let taken = executor.places.all();
     let running = CAPACITY - executor.permits.available_permits();
     Ok((
         taken.saturating_sub(running),
@@ -840,7 +892,7 @@ fn limiter_new(capacity: usize, max_queued: usize) -> ResourceArc<Limiter> {
 /// Returns `{active, queued}`.
 #[rustler::nif]
 fn limiter_stats(limiter: ResourceArc<Limiter>) -> (usize, usize) {
-    let taken = limiter.places.taken.load(Ordering::Relaxed);
+    let taken = limiter.places.all();
     let running = limiter
         .capacity
         .saturating_sub(limiter.permits.available_permits());
@@ -853,12 +905,12 @@ fn limiter_stats(limiter: ResourceArc<Limiter>) -> (usize, usize) {
 fn limiter_acquire(
     env: Env,
     limiter: ResourceArc<Limiter>,
-    owner: LocalPid,
+    owner: Owner,
     timeout: u64,
 ) -> Result<(Atom, Option<ResourceArc<Permit>>), Atom> {
     let executor = executor()?;
-    let admission =
-        Admission::request(&limiter.permits, &limiter.places).ok_or_else(atoms::busy)?;
+    let admission = Admission::request(&limiter.permits, &limiter.places, owner.extra)
+        .ok_or_else(atoms::busy)?;
     if let Admission::Admitted(permit) = admission {
         return Ok((atoms::permit(), Some(Permit::new(permit))));
     }
@@ -870,7 +922,7 @@ fn limiter_acquire(
         cancelled: Notify::new(),
     });
     let monitor = job
-        .monitor(Some(env), &owner)
+        .monitor(Some(env), &owner.pid)
         .ok_or_else(atoms::cancelled)?;
     let reply = env.pid();
     executor.runtime.spawn(async move {
@@ -910,14 +962,14 @@ mod tests {
     #[test]
     fn requests_that_run_or_wait_are_bounded() {
         let (permits, places) = (Arc::new(Semaphore::new(1)), Places::new(2));
-        let running = Admission::request(&permits, &places);
+        let running = Admission::request(&permits, &places, false);
         assert!(matches!(running, Some(Admission::Admitted(_))));
-        let waiting = Admission::request(&permits, &places);
+        let waiting = Admission::request(&permits, &places, false);
         assert!(matches!(waiting, Some(Admission::Queued(..))));
-        assert!(Admission::request(&permits, &places).is_none());
+        assert!(Admission::request(&permits, &places, false).is_none());
         // One that gives up leaves its place.
         drop(waiting);
-        assert!(Admission::request(&permits, &places).is_some());
+        assert!(Admission::request(&permits, &places, false).is_some());
         drop(running);
         assert_eq!(places.taken.load(Ordering::Relaxed), 0);
         assert_eq!(permits.available_permits(), 1);
@@ -926,15 +978,37 @@ mod tests {
     #[test]
     fn a_place_is_free_before_the_next_request_wakes_up() {
         let (permits, places) = (Arc::new(Semaphore::new(1)), Places::new(2));
-        let running = Admission::request(&permits, &places);
-        let mut next = Box::pin(Admission::request(&permits, &places).unwrap().wait());
+        let running = Admission::request(&permits, &places, false);
+        let mut next = Box::pin(Admission::request(&permits, &places, false).unwrap().wait());
         assert!(next.as_mut().now_or_never().is_none());
 
         // The permit goes to `next`, whose task has not run since. Nobody waits any more.
         drop(running);
         assert_eq!(permits.available_permits(), 0);
-        let last = Admission::request(&permits, &places);
+        let last = Admission::request(&permits, &places, false);
         assert!(matches!(last, Some(Admission::Queued(..))));
         assert!(matches!(next.now_or_never(), Some(Ok(_))));
+    }
+
+    #[test]
+    fn extra_requests_take_no_place_of_others() {
+        let (permits, places) = (Arc::new(Semaphore::new(2)), Places::new(3));
+        let extra = Admission::request(&permits, &places, true);
+        assert!(matches!(extra, Some(Admission::Admitted(_))));
+        let others: Vec<_> = (0..4)
+            .map(|_| Admission::request(&permits, &places, false))
+            .collect();
+        assert!(matches!(others[0], Some(Admission::Admitted(_))));
+        assert!(matches!(others[1], Some(Admission::Queued(..))));
+        assert!(matches!(others[2], Some(Admission::Queued(..))));
+        assert!(others[3].is_none());
+        // Nor does the end of one make room for more.
+        assert_eq!(places.all(), 4);
+        drop(extra);
+        assert_eq!(places.all(), 3);
+        assert!(Admission::request(&permits, &places, false).is_none());
+        drop(others);
+        assert_eq!(places.all(), 0);
+        assert_eq!(permits.available_permits(), 2);
     }
 }

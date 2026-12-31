@@ -79,6 +79,49 @@ defmodule Vortex.RuntimeTest do
     end
   end
 
+  test "G4 a partitioned write turns away no request", %{path: path, dir: dir} do
+    # The writer and its readers fill all places. What it runs beside its first job has none.
+    {:ok, session} = Session.new(max_active_jobs: 4, max_queued: 16)
+    file = Vortex.open!(path, session: session)
+    table = Array.from_columns!(id: 1..4_000, k: Enum.map(1..4_000, &rem(&1, 40)))
+    opts = [partition_by: :k, overwrite: true, durability: :none, session: session]
+
+    writer =
+      Task.async(fn -> for _ <- 1..6, do: Vortex.write(Path.join(dir, "k"), table, opts) end)
+
+    rounds =
+      Stream.repeatedly(fn ->
+        1..19 |> Enum.map(fn _ -> Task.async(fn -> Vortex.take(file, [1]) end) end)
+      end)
+      |> Stream.map(&Task.await_many(&1, 60_000))
+      |> Enum.reduce_while([], fn results, all ->
+        failed = Enum.reject(results, &match?({:ok, _}, &1))
+        {if(Process.alive?(writer.pid), do: :cont, else: :halt), failed ++ all}
+      end)
+
+    assert rounds == []
+    assert Enum.uniq(Task.await(writer, 60_000)) == [:ok]
+
+    assert {:ok, %{session: %{active_jobs: 0, queued_jobs: 0, busy_rejections: 0}}} =
+             Session.metrics(session)
+  end
+
+  test "extra requests take a job but no place in the queue" do
+    limiter = Native.limiter_new(2, 1)
+    ask = &Native.limiter_acquire(limiter, &1, 5_000)
+    assert {:ok, {:permit, extra}} = ask.({self(), :extra})
+    assert {:ok, {:permit, first}} = ask.(self())
+    assert {:ok, {:queued, nil}} = ask.(self())
+    assert {:ok, {:queued, nil}} = ask.(self())
+    assert {:error, :busy} = ask.(self())
+    assert Native.limiter_stats(limiter) == {2, 2}
+    Native.permit_release(extra)
+    assert_receive {:vortex_reply, ^limiter, {:ok, next}}
+    assert Native.limiter_stats(limiter) == {2, 1}
+    assert {:error, :busy} = ask.(self())
+    for permit <- [first, next], do: Native.permit_release(permit)
+  end
+
   test "G4 a caller killed mid-request releases its session slot", %{path: path} do
     {:ok, session} = Session.new(max_active_jobs: 1)
     file = Vortex.open!(path, session: session)

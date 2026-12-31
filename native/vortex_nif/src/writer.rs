@@ -292,10 +292,10 @@ fn writer_append(
 fn writer_finish(
     env: Env,
     writer: ResourceArc<Writer>,
-    owner: LocalPid,
+    owner: request::Owner,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
-    writer.check_owner(owner)?;
+    writer.check_owner(owner.pid)?;
     request::submit(env, owner, timeout, async move {
         if let Some(Summary(rows, bytes)) = writer.committed()? {
             return Ok((rows, bytes));

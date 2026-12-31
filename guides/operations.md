@@ -2,7 +2,7 @@
 
 Arrays are immutable ERTS resources. They can be sent between processes in the same VM and retain their backing buffers. Use file bytes or IPC bytes for communication across nodes. Drain consumers and restart the VM when updating the native library.
 
-The default request deadline is 30 seconds. The native runtime runs at most 16 requests at once; more requests wait in arrival order until their deadline and then return a typed busy error without having started. `Vortex.Runtime` documents `:worker_threads` and `:max_queued_jobs`; use `max_queued: 0` on a session, or `max_queued_jobs: 0` for the whole VM, to fail fast instead of waiting. Sorting a large table in memory takes its caller and up to one thread less than `:worker_threads`, a limit that all callers share. A dataset opened with a session reads its files under that session's limits; with `max_queued: 0`, keep its `:concurrency` at or below the session's `max_active_jobs`, or some reads return `:busy`. A cursor has one owner and one read in flight. Its batch size is an upper row bound and its byte budget is an upstream estimate. Native buffers, upstream read-ahead and shared slices may contribute to RSS beyond the returned batch size.
+The default request deadline is 30 seconds. The native runtime runs at most 16 requests at once; more requests wait in arrival order until their deadline and then return a typed busy error without having started. `Vortex.Runtime` documents `:worker_threads` and `:max_queued_jobs`; use `max_queued: 0` on a session, or `max_queued_jobs: 0` for the whole VM, to fail fast instead of waiting. Sorting a large table in memory takes its caller and up to one thread less than `:worker_threads`, and merging the groups of several files takes its caller and up to 7 threads. All callers share these helping threads, and work alone while none is free. A dataset opened with a session reads its files under that session's limits; with `max_queued: 0`, keep its `:concurrency` at or below the session's `max_active_jobs`, or some reads return `:busy`. A cursor has one owner and one read in flight. Its batch size is an upper row bound and its byte budget is an upstream estimate. Native buffers, upstream read-ahead and shared slices may contribute to RSS beyond the returned batch size.
 
 Subscribe to open, scan, write and compute telemetry. Convert monotonic durations with `System.convert_time_unit(duration, :native, :microsecond)`. Local writes report bytes written and scans report returned rows and estimated buffer bytes. Remote clients expose cumulative requests and bytes fetched through `Vortex.Storage.stats/1`.
 
@@ -103,7 +103,9 @@ and deletes it automatically on completion, error, cancellation or owner exit.
   `:multipart_threshold` one by one. Their upload RAM together is at most 64 MiB, or that of one
   upload if it takes more. All staged files are on disk before the first is uploaded. A write
   takes more than one job at a time only while a job is free and nobody waits, and never where
-  `:max_queued` of its session or `:max_queued_jobs` is below 16.
+  `:max_queued` of its session or `:max_queued_jobs` is below 16. The jobs after the first count
+  toward the limits of running jobs, but not toward those of waiting requests, so other requests
+  may wait for them but are not turned away.
 - **Slow connections**: uploads of one client that run at the same time slow each other down. The
   client's `:request_timeout` counts the time of each one only by its share, so an upload that
   fits alone also fits beside others. When the store hangs, they therefore fail only after

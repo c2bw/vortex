@@ -208,8 +208,9 @@ defmodule Vortex.Partitions do
   # still go on, so that the error is always that of the first file that fails. Then the published
   # files are taken back where possible.
   #
-  # A write can always go on with one job at a time. It takes more only where that cannot turn
-  # away other requests, such as those of another write.
+  # A write can always go on with one job at a time. The others only make it faster, so that they
+  # start only while nobody waits, and do not count among the requests that may wait: they never
+  # turn away another request, such as one of another write.
   defp finish!(state) do
     files = state.files |> :ets.tab2list() |> Enum.sort() |> Enum.with_index()
 
@@ -309,6 +310,7 @@ defmodule Vortex.Partitions do
   # The process that writes the files owns them, also while a task waits for them.
   defp start(run, step, file) do
     {owner, timeout} = {self(), timeout(run, step, file)}
+    extra = run.running != %{}
     file = Map.put_new(file, :until, Request.deadline(run.timeout))
 
     file =
@@ -318,7 +320,7 @@ defmodule Vortex.Partitions do
 
     task =
       Task.Supervisor.async_nolink(Vortex.RequestSupervisor, fn ->
-        Request.owned_by(owner)
+        Request.owned_by(owner, extra: extra)
 
         case step do
           :finish -> Writer.finish(file.writer, timeout: min(timeout, 3_600_000))
@@ -361,16 +363,17 @@ defmodule Vortex.Partitions do
 
   defp done(run, :upload, file, {:ok, _}), do: %{run | published: [file | run.published]}
 
-  # Turned away before it started, perhaps because of the others here. It gets another chance
-  # once one of those is done, with fewer at a time.
+  # Turned away before it started, perhaps because its deadline passed while the others here had
+  # the jobs. It gets another chance once one of those is done, with fewer at a time.
   defp done(%{running: running} = run, step, file, {:error, %Error{code: :busy}})
        when running != %{} do
     %{requeue(run, step, file) | window: map_size(running)}
   end
 
   defp done(run, step, file, {:error, error} = result) do
-    # Alone, it was turned away by others, perhaps by jobs that they took to be faster. Those end
-    # soon. In a small queue there are none, and it fails at once like any other request.
+    # Alone, it was turned away as others filled the queue, perhaps after its own place there was
+    # given back between two jobs. The queue of many seldom stays full. In a small one, it fails at
+    # once like any other request.
     if error.code == :busy and not is_map_key(error.details, :queued) and
          Session.spare?(run.session) and Request.remaining(file.until) != :expired do
       Process.sleep(10)
