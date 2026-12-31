@@ -464,6 +464,62 @@ defmodule Vortex.StorageTest do
     assert await_active_jobs(0)
   end
 
+  describe "a query that is cancelled while it reads a dictionary" do
+    setup do
+      hosts = for i <- 0..19_999, do: "host-#{rem(i * 7, 501)}"
+      bytes = Array.to_binary!(Array.from_columns!([{"host", hosts}]))
+      server = RangeServer.start(bytes)
+      on_exit(fn -> RangeServer.stop(server) end)
+      {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
+      file = Vortex.open!(Storage.object(client, "hosts.vortex"))
+
+      read = fn ->
+        file |> Vortex.row_range(9_000, 3) |> Vortex.collect!() |> Array.to_columns!()
+      end
+
+      # Every request waits until the test lets it go.
+      RangeServer.fault(server, {:barrier, self(), :held})
+      {reader, monitor} = spawn_monitor(read)
+      assert_receive {:held, :arrived, first, _}, 2_000
+      handlers = [first | held(100)]
+      Process.exit(reader, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^reader, :killed}, 2_000
+      assert await_active_jobs(0)
+
+      expected = %{"host" => Enum.slice(hosts, 9_000, 3)}
+      %{server: server, read: read, handlers: handlers, expected: expected}
+    end
+
+    test "leaves it to the next one", context do
+      RangeServer.fault(context.server, nil)
+      next = Task.async(context.read)
+      Process.sleep(50)
+      for handler <- context.handlers, do: send(handler, :release)
+      assert Task.await(next) == context.expected
+
+      # What was read stays, so only the codes are read again.
+      RangeServer.clear_requests(context.server)
+      assert context.read.() == context.expected
+      assert length(RangeServer.request_log(context.server)) <= 1
+    end
+
+    test "does not leave its failure behind", context do
+      RangeServer.fault(context.server, :server_error)
+      for handler <- context.handlers, do: Process.exit(handler, :kill)
+      Process.sleep(1_500)
+      RangeServer.fault(context.server, nil)
+      assert context.read.() == context.expected
+    end
+  end
+
+  defp held(wait) do
+    receive do
+      {:held, :arrived, handler, _} -> [handler | held(wait)]
+    after
+      wait -> []
+    end
+  end
+
   test "a scan merges nearby segments, reads ahead and never reads a segment twice" do
     rows = 40_000
     names = for i <- 1..8, do: "c#{i}"

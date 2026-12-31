@@ -30,6 +30,7 @@ mod remote;
 mod request;
 mod scan;
 pub mod selection;
+mod shared_reads;
 mod sparse;
 mod stats;
 mod structs;

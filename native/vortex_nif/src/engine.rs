@@ -53,6 +53,7 @@ pub async fn open_path(session: &VortexSession, path: &Path) -> VortexResult<Vor
     session
         .open_options()
         .without_segment_cache()
+        .with_layout_reader_cache()
         .open_path(path)
         .await
 }
@@ -64,6 +65,7 @@ pub fn open_buffer(
     session
         .open_options()
         .without_segment_cache()
+        .with_layout_reader_cache()
         .open_buffer(bytes)
 }
 

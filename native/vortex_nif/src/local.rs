@@ -9,11 +9,13 @@ use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::VortexReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileReadAt;
+use vortex::session::VortexSession;
 
+use crate::shared_reads::{CountedReader, CountedSegments, Reads, Slot};
 use crate::{atoms, convert, engine, request, stats};
 
 pub struct File {
-    inner: Mutex<Option<Arc<VortexFile>>>,
+    inner: Arc<Slot>,
     /// Reads the bytes of the file itself, for what the query engine does not read.
     reader: Mutex<Option<Arc<dyn VortexReadAt>>>,
     dtype: vortex::dtype::DType,
@@ -44,8 +46,10 @@ impl Encoder for EncodedFile {
 }
 
 impl File {
+    /// `reads` counts what `inner` reads.
     pub fn new(
         inner: VortexFile,
+        reads: &Reads,
         reader: Arc<dyn VortexReadAt>,
         take_splits: Option<usize>,
     ) -> ResourceArc<Self> {
@@ -55,7 +59,7 @@ impl File {
             split_bytes: OnceLock::new(),
             take_splits,
             _tracked: stats::Tracked::new(stats::Kind::File),
-            inner: Mutex::new(Some(Arc::new(inner))),
+            inner: reads.share(inner),
             reader: Mutex::new(Some(reader)),
         })
     }
@@ -131,18 +135,41 @@ fn file_open_path(
         let session = &request::executor()?.session;
         let reader: Arc<dyn VortexReadAt> =
             Arc::new(FileReadAt::open(Path::new(&path), session.handle()).map_err(read_error)?);
+        let reads = Arc::new(Reads::default());
+        let counted = CountedReader {
+            inner: reader.clone(),
+            reads: reads.clone(),
+        };
         let file = session
             .open_options()
             .without_segment_cache()
-            .open(reader.clone())
+            .open(Arc::new(counted))
             .await
             .map_err(read_error)?;
         Ok(EncodedFile(File::new(
             file,
+            &reads,
             reader,
             Some(engine::LOCAL_TAKE_SPLITS),
         )))
     })
+}
+
+fn open_bytes(session: &VortexSession, bytes: ByteBuffer) -> Result<EncodedFile, Atom> {
+    let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
+    let reads = Arc::new(Reads::default());
+    let counted = CountedSegments {
+        inner: file.segment_source(),
+        segments: file.footer().segment_map().clone(),
+        reads: reads.clone(),
+    };
+    let file = file.with_segment_source(Arc::new(counted));
+    Ok(EncodedFile(File::new(
+        file,
+        &reads,
+        Arc::new(bytes),
+        Some(engine::LOCAL_TAKE_SPLITS),
+    )))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -159,12 +186,7 @@ fn file_open_buffer(
         let bytes = ByteBuffer::from(bytes.as_slice().to_vec());
         async move {
             let session = &request::executor()?.session;
-            let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
-            Ok(EncodedFile(File::new(
-                file,
-                Arc::new(bytes),
-                Some(engine::LOCAL_TAKE_SPLITS),
-            )))
+            open_bytes(session, bytes)
         }
     })
 }
@@ -177,12 +199,7 @@ fn file_open_buffer_sync(bytes: Binary<'_>) -> Result<EncodedFile, Atom> {
         }
         let session = &request::executor()?.session;
         let bytes = ByteBuffer::copy_from(bytes.as_slice());
-        let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
-        Ok(EncodedFile(File::new(
-            file,
-            Arc::new(bytes),
-            Some(engine::LOCAL_TAKE_SPLITS),
-        )))
+        open_bytes(session, bytes)
     })
 }
 

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use futures::future::{BoxFuture, Fuse, Shared, WeakShared};
 use futures::{FutureExt, StreamExt};
@@ -23,6 +23,7 @@ use reqwest::header::{
 use reqwest::{Client, StatusCode, Url};
 use rustler::{Atom, Encoder, Env, LocalPid, Resource, ResourceArc, Term};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex::error::{VortexError, VortexResult};
@@ -30,6 +31,7 @@ use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
 use vortex::io::VortexReadAt;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 
+use crate::shared_reads::Reads;
 use crate::{atoms, local, request, stats};
 
 mod multipart;
@@ -45,6 +47,8 @@ const TAIL: u64 = 65_535;
 const MAX_MERGED: u64 = 1024 * 1024;
 /// Most bytes that merging may add to one request without a reader waiting for them.
 const MAX_SPECULATIVE: u64 = 64 * 1024;
+/// A failure older than this met no reader that was waiting for the data.
+const STALE_FAILURE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -493,14 +497,18 @@ fn file_open_object(
             .await
             .map_err(local::read_error)?;
         let footer = opened.footer().clone();
+        let reads = Arc::new(Reads::default());
         let source = Arc::new(RemoteSegmentSource {
+            reads: reads.clone(),
             reader: reader.clone(),
             segments: footer.segment_map().clone(),
             pending: Arc::default(),
         });
         drop(opened);
         let file = VortexFile::new(footer, source, session.clone());
-        Ok(local::EncodedFile(local::File::new(file, reader, None)))
+        Ok(local::EncodedFile(local::File::new(
+            file, &reads, reader, None,
+        )))
     })
 }
 
@@ -529,7 +537,13 @@ struct RemoteReader {
 /// that nobody waits for yet, because one more round trip costs more than those bytes. Each
 /// read holds the shared request only while it is alive, so the request is cancelled when its
 /// last reader goes away.
+///
+/// The queries on a file share the readers of its dictionaries and zone maps, which stay when the
+/// query that started them is cancelled, and nobody may ask them again for long. A request
+/// therefore runs by itself, or it would keep its place among the requests of the client. If it
+/// has failed by the time somebody asks, there is a new one.
 struct RemoteSegmentSource {
+    reads: Arc<Reads>,
     reader: Arc<RemoteReader>,
     segments: Arc<[SegmentSpec]>,
     pending: Arc<PendingReads>,
@@ -556,6 +570,41 @@ struct PendingRead {
 struct Flight {
     key: RangeKey,
     data: SharedRange,
+    task: Arc<FlightTask>,
+}
+
+/// Runs a request for as long as anything refers to it.
+struct FlightTask {
+    task: JoinHandle<()>,
+    ended: Arc<OnceLock<Instant>>,
+}
+
+impl Flight {
+    fn start(key: RangeKey, data: impl Future<Output = RangeResult> + Send + 'static) -> Self {
+        let data = data.boxed().fuse().shared();
+        let ended = Arc::new(OnceLock::new());
+        let task = tokio::spawn({
+            let (data, ended) = (data.clone(), ended.clone());
+            async move {
+                let _ = data.await;
+                let _ = ended.set(Instant::now());
+            }
+        });
+        let task = Arc::new(FlightTask { task, ended });
+        Self { key, data, task }
+    }
+
+    /// Whether it ended so long ago that its readers were not waiting for it.
+    fn is_stale(&self) -> bool {
+        let ended = self.task.ended.get();
+        ended.is_some_and(|ended| ended.elapsed() > STALE_FAILURE)
+    }
+}
+
+impl Drop for FlightTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Keeps a read registered for as long as its future exists.
@@ -617,6 +666,14 @@ impl PendingReads {
         }
         Some(flight)
     }
+
+    /// Takes a read out of its request, so that it gets another.
+    fn forget(&self, id: (u64, u64)) {
+        let mut state = self.lock();
+        let flight = state.reads.get_mut(&id).and_then(|read| read.flight.take());
+        drop(state);
+        drop(flight);
+    }
 }
 
 impl PendingState {
@@ -670,6 +727,7 @@ impl SegmentSource for RemoteSegmentSource {
         let Some(key) = self.reader.key(spec.offset, spec.length as usize) else {
             return failed(Failure::Limit);
         };
+        self.reads.add(u64::from(spec.length));
         let alignment = spec.alignment;
         let reader = self.reader.clone();
         let read = self.pending.register(key.start, key.end);
@@ -688,19 +746,24 @@ impl SegmentSource for RemoteSegmentSource {
                     0 => MAX_MERGED,
                     limit => limit.min(MAX_MERGED),
                 };
-                let flight = read
-                    .pending
-                    .flight(read.id, max_bytes, |range| {
-                        let key = RangeKey {
-                            start: range.start,
-                            end: range.end,
-                            ..key.clone()
-                        };
-                        let data = client.clone().load(key.clone()).boxed().fuse().shared();
-                        Flight { key, data }
-                    })
-                    .ok_or_else(|| VortexError::external(Failure::Temporary))?;
-                let data = flight.data.await.map_err(VortexError::external)?;
+                let (flight, data) = loop {
+                    let flight = read
+                        .pending
+                        .flight(read.id, max_bytes, |range| {
+                            let key = RangeKey {
+                                start: range.start,
+                                end: range.end,
+                                ..key.clone()
+                            };
+                            Flight::start(key.clone(), client.clone().load(key))
+                        })
+                        .ok_or_else(|| VortexError::external(Failure::Temporary))?;
+                    match flight.data.clone().await {
+                        Ok(data) => break (flight, data),
+                        Err(_) if flight.is_stale() => read.pending.forget(read.id),
+                        Err(failure) => return Err(VortexError::external(failure)),
+                    }
+                };
                 flight.key.part(&data, &key)
             };
             Ok(aligned(data, alignment))
