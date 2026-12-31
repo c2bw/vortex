@@ -730,13 +730,12 @@ defmodule Vortex.Dataset do
   end
 
   # How many files with a limit may run at the same time. A session that lets few requests wait
-  # would turn some away with `:busy`. Either all have a place, or all fit in the queue: a request
-  # that gets a place leaves the queue a moment later, so the two do not add up. The runtime has
-  # places for the highest concurrency.
+  # would turn some away with `:busy`. As many as may run and as may wait there have a place. The
+  # runtime has places for the highest concurrency.
   defp most_early(dataset, files) do
     case session(dataset, files) do
       nil -> dataset.concurrency
-      session -> min(dataset.concurrency, max(session.max_active_jobs, session.max_queued))
+      session -> min(dataset.concurrency, session.max_active_jobs + session.max_queued)
     end
   end
 
