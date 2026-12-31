@@ -12,7 +12,7 @@ use rustler::sys::{
 };
 use rustler::{Atom, Env, LocalPid, Monitor, Resource, ResourceArc, Term};
 use tokio::sync::{Notify, Semaphore, mpsc};
-use vortex::array::stream::SendableArrayStream;
+use vortex::array::stream::{ArrayStreamAdapter, ArrayStreamExt, SendableArrayStream};
 use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
 use vortex::dtype::Nullability;
 use vortex::error::VortexResult;
@@ -225,10 +225,29 @@ impl Plan {
         count_only: bool,
         max_splits_in_flight: Option<usize>,
     ) -> Result<SendableArrayStream, Atom> {
-        self.stream_of(file, self.range.as_ref(), count_only, max_splits_in_flight)
+        // A lease outlives the close of its file, whose readers are gone then.
+        let (Ok(readers), None, false) = (self.file.readers(), self.limit, count_only) else {
+            return self.stream_of(file, self.range.as_ref(), count_only, max_splits_in_flight);
+        };
+        // Like upstream, except that a split does not fail for the reads of another query.
+        let most = max_splits_in_flight.unwrap_or_else(engine::most_splits);
+        let ahead = Ahead {
+            first: most,
+            most,
+            known: usize::MAX,
+        };
+        let filter = self.filter.as_ref();
+        let projection = self.projection.clone();
+        let splits = Splits::new(&readers, filter, projection, self.rows(file), ahead, Ok);
+        let splits = futures::stream::unfold(splits, |mut splits| async move {
+            splits.next().await.map(|batch| (batch, splits))
+        });
+        let stream = ArrayStreamAdapter::new(self.dtype().clone(), splits);
+        Ok(ArrayStreamExt::boxed(stream))
     }
 
-    /// Like `stream`, for `range` instead of the range of the plan.
+    /// Like `stream`, for `range` instead of the range of the plan, and with the readers of
+    /// `file`, which are not shared with other queries.
     pub fn stream_of(
         &self,
         file: &VortexFile,
@@ -236,11 +255,7 @@ impl Plan {
         count_only: bool,
         max_splits_in_flight: Option<usize>,
     ) -> Result<SendableArrayStream, Atom> {
-        // A lease outlives the close of its file, whose readers are gone then.
-        let reader = match self.file.readers() {
-            Ok(readers) => readers.get(),
-            Err(_) => file.layout_reader(),
-        };
+        let reader = file.layout_reader();
         let nothing = count_only.then(|| {
             let fields = std::iter::empty::<(String, BoundExpression)>();
             bound_pack(fields, Nullability::NonNullable)

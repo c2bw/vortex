@@ -23,7 +23,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{Failure, MAX_RANGE, Storage, Store, check_key, object_path, store_error};
+use super::{Changing, Failure, MAX_RANGE, Storage, Store, check_key, object_path, store_error};
 use crate::hooks::{self, Fault};
 use crate::policy::{self, Policy};
 use crate::{Array, atoms, local, request, stats};
@@ -595,6 +595,7 @@ fn storage_write(
     let path = object_path(&key).map_err(Failure::code)?;
     let options = WriteOptions::decode(settings)?;
     let policy = Policy::decode(policy)?;
+    let changing = Changing(storage.get()?.origin(&key.as_str().into()));
     request::submit_publication(env, owner, timeout, |publishing| async move {
         let write_options = policy.options(array.0.dtype())?;
         let staging_dir = options.staging_dir.clone();
@@ -624,6 +625,7 @@ fn storage_write(
         file.seek(SeekFrom::Start(0))
             .await
             .map_err(|error| local::io_error(&error))?;
+        let _changing = changing;
         client
             .publish(path, file, bytes, options, &publishing)
             .await?;
@@ -760,6 +762,7 @@ fn storage_publish_stage(
         .map_err(|_| atoms::internal())?
         .clone()
         .ok_or_else(atoms::closed)?;
+    let changing = Changing(storage.get()?.origin(&key.as_str().into()));
     request::submit_publication(env, owner, timeout, |publishing| async move {
         let file = File::open(directory.path().join("object.vortex"))
             .await
@@ -773,6 +776,7 @@ fn storage_publish_stage(
         {
             return Err(atoms::invalid_format());
         }
+        let _changing = changing;
         client
             .publish(path, file, summary.1, options, &publishing)
             .await?;
@@ -815,6 +819,7 @@ fn storage_delete(
     check_key(&key)?;
     let path = object_path(&key).map_err(Failure::code)?;
     request::submit(env, owner, timeout, async move {
+        let _changing = Changing(remote.origin(&key.as_str().into()));
         client.delete(&path).await.map_err(Failure::code)?;
         // The same bytes written again may get the same ETag, which would match these ranges.
         if let Ok(mut cache) = remote.cache.lock() {

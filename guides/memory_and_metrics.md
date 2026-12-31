@@ -11,7 +11,7 @@ Vortex keeps columnar buffers in Rust native memory, exposed to Elixir as immuta
 - **Direct column extraction**: `Vortex.Array.to_columns/2` encodes selected children directly into column lists without materializing an intermediate list of row maps. Prefer it over `to_rows/2` for wide tables.
 - **Strings on the BEAM heap**: equal strings that are close together in a column usually share one term. A string longer than 64 bytes may be part of a block of up to 1 KiB, which it keeps alive; use `:binary.copy/1` before storing a few of many such strings for long.
 - **Timestamps on the BEAM heap**: a `DateTime` takes about 21 words. One that is far from those before it in its column takes about 35, since it does not share the names of its fields. For many of them, `structs: false` gives integers instead.
-- **Open files**: an open file keeps the dictionaries and zone maps that queries on it have read, so later queries do not read and decode them again. That took up to 4 MB per file in our measurements of ordinary files, and 25 MB with dictionaries of 30,000 long texts each. They are dropped each time about 16 MiB have been read from the file, and when it is closed. A query that runs keeps what it still needs.
+- **Open files**: an open file keeps the dictionaries and zone maps that queries on it have read, so later queries do not read and decode them again. All open files of the VM together keep up to 64 MiB, and one file up to 16 MiB; beyond that, those of the file that was not queried for the longest time go first. These sizes are estimates from the bytes read, three times as much for files with text, as its size after decoding is not known; `Vortex.Runtime.stats().reader_bytes` has the current sum. They are also dropped when a read fails, when the file is closed, and when its object is deleted or overwritten through the same storage client. Files of a client with `cache_bytes: 0` keep none, so every query notices when the object has changed. A query that runs keeps what it still needs beside that.
 - **Bounded streaming**: `Vortex.stream!/2` defaults to `prefetch: 0` (pull-on-demand). Increasing `:batch_size` or `:prefetch` trades higher peak native memory for throughput.
 - **S3 upload staging**: peak local disk equals the full encoded object (`staged_bytes`, bounded by `:max_staging_bytes`); peak upload RAM is bounded separately (`upload_buffer_bytes`): the object for a single request, or the parts sent at once, `:part_size` times `:upload_concurrency`, for multipart.
 
@@ -27,6 +27,7 @@ Returns a map spanning all sessions in the VM:
 | `:prefetch_workers` / `:prefetch_capacity` | count | Active prefetch tasks and fixed cap (`16`) |
 | `:files`, `:arrays`, `:plans`, `:cursors`, `:writers`, `:storage_clients`, `:jobs`, `:stages` | count | Live ERTS native resources (decremented on resource drop/GC) |
 | `:array_bytes` | bytes | Sum of upstream `nbytes` estimates of live arrays (shared buffers may be counted more than once; lazy file-backed arrays may report `0` until executed) |
+| `:reader_bytes` | bytes | Estimate of what open files keep of dictionaries and zone maps for later queries, at most 64 MiB |
 | `:pending_cleanup` | count | Destructor work currently queued on blocking threads |
 | `:cancellations`, `:timeouts`, `:busy_rejections` | count | Cumulative terminal runtime counters |
 

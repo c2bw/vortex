@@ -9,19 +9,19 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
+use futures::{FutureExt, StreamExt};
 use vortex::array::ArrayRef;
 use vortex::error::VortexResult;
 use vortex::expr::BoundExpression;
 use vortex::io::runtime::{Handle, Task};
 use vortex::io::session::RuntimeSessionExt;
-use vortex::layout::LayoutReaderRef;
-use vortex::layout::scan::repeated_scan::{RepeatedScan, ScanTasks};
+use vortex::layout::scan::repeated_scan::RepeatedScan;
 use vortex::layout::scan::scan_builder::{ScanBuilder, referenced_field_masks};
 use vortex::layout::scan::split_by::SplitBy;
 
-use crate::shared_reads::Readers;
+use crate::shared_reads::{Lease, Readers};
 
 /// How far a scan goes ahead of its consumer, in splits.
 #[derive(Clone, Copy, Debug)]
@@ -38,50 +38,94 @@ pub struct Ahead {
 
 type Map<T> = Arc<dyn Fn(ArrayRef) -> VortexResult<T> + Send + Sync>;
 
-/// What is read, and by which readers.
-struct Plan<T> {
+type Split<T> = BoxFuture<'static, VortexResult<Option<T>>>;
+
+/// What is read.
+struct Query<T> {
     readers: Arc<Readers>,
     filter: Option<BoundExpression>,
     projection: BoundExpression,
     range: Range<u64>,
     map: Map<T>,
+}
+
+impl<T: Send + 'static> Query<T> {
+    fn scan(&self, lease: &Lease, bounds: Arc<[u64]>) -> VortexResult<RepeatedScan<T>> {
+        let map = self.map.clone();
+        let session = self.readers.file().session().clone();
+        ScanBuilder::new(session, lease.reader().clone())
+            .with_projection(self.projection.clone())
+            .with_some_filter(self.filter.clone())
+            .with_row_range(self.range.clone())
+            .with_natural_splits(bounds)
+            .map(move |rows| map(rows))
+            .prepare()
+    }
+
+    /// Reads one split with readers of its own.
+    async fn alone(&self, rows: Range<u64>) -> VortexResult<Option<T>> {
+        let split = {
+            let lease = Readers::alone(self.readers.file().clone()).get()?;
+            let bounds = [rows.start, rows.end];
+            let mut splits = self.scan(&lease, bounds.into())?.execute(Some(rows))?;
+            splits.pop()
+        };
+        match split {
+            Some(split) => split.await,
+            None => Ok(None),
+        }
+    }
+}
+
+/// Which splits are read, and by which readers.
+struct Plan<T> {
+    query: Arc<Query<T>>,
     /// Where splits start and end.
     bounds: Arc<[u64]>,
-    scan: Option<(LayoutReaderRef, RepeatedScan<T>)>,
+    lease: Option<Lease>,
+    scan: Option<RepeatedScan<T>>,
 }
 
 impl<T: Send + 'static> Plan<T> {
     /// Finds the splits. This and `build` walk the layout, which can take long in a wide file.
     fn split(&mut self) -> VortexResult<()> {
-        let fields = referenced_field_masks(&self.projection, self.filter.as_ref())?;
-        let reader = self.readers.get()?;
+        let query = &self.query;
+        let fields = referenced_field_masks(&query.projection, query.filter.as_ref())?;
+        let lease = query.readers.get()?;
         self.bounds = SplitBy::default()
-            .splits(reader.as_ref(), &self.range, &fields)?
+            .splits(lease.reader().as_ref(), &query.range, &fields)?
             .into();
+        self.lease = Some(lease);
         Ok(())
     }
 
-    fn build(&mut self, splits: Range<usize>) -> VortexResult<ScanTasks<T>> {
+    fn build(&mut self, splits: Range<usize>) -> VortexResult<Vec<Split<T>>> {
         let rows = self.bounds[splits.start]..self.bounds[splits.end];
-        let reader = self.readers.get()?;
+        let old = self.lease.take();
+        let lease = self.query.readers.renew(old.clone())?;
         // The old readers keep the dictionaries of all blocks so far.
-        if !matches!(&self.scan, Some((old, _)) if Arc::ptr_eq(old, &reader)) {
-            self.scan = None;
-            let map = self.map.clone();
-            let session = self.readers.file().session().clone();
-            let scan = ScanBuilder::new(session, reader.clone())
-                .with_projection(self.projection.clone())
-                .with_some_filter(self.filter.clone())
-                .with_row_range(self.range.clone())
-                .with_natural_splits(self.bounds.clone())
-                .map(move |rows| map(rows))
-                .prepare()?;
-            self.scan = Some((reader, scan));
-        }
-        match &self.scan {
-            Some((_, scan)) => scan.execute(Some(rows)),
-            None => Ok(Vec::new()),
-        }
+        let scan = match self.scan.take() {
+            Some(scan) if old.is_some_and(|old| old.is(&lease)) => scan,
+            _ => self.query.scan(&lease, self.bounds.clone())?,
+        };
+        let tasks = scan.execute(Some(rows))?;
+        self.scan = Some(scan);
+        self.lease = Some(lease.clone());
+        let bounds = self.bounds[splits.start..=splits.end].windows(2);
+        let bounds = bounds.map(|bounds| bounds[0]..bounds[1]);
+        // There are no tasks at all if the filter rules out the file.
+        let splits = tasks.into_iter().zip(bounds).map(|(split, rows)| {
+            let watch = lease.watch();
+            let query = self.query.clone();
+            async move {
+                match split.await {
+                    Err(_) if watch.may_fail_for_others() => query.alone(rows).await,
+                    result => result,
+                }
+            }
+            .boxed()
+        });
+        Ok(splits.collect())
     }
 }
 
@@ -97,7 +141,7 @@ pub struct Splits<T: Send + 'static> {
     /// of a filtered scan grow. Otherwise they are as small as they can be.
     filtered: bool,
     group: usize,
-    waiting: VecDeque<<ScanTasks<T> as IntoIterator>::Item>,
+    waiting: VecDeque<Split<T>>,
     running: FuturesOrdered<Task<VortexResult<Option<T>>>>,
     now: usize,
     most: usize,
@@ -114,18 +158,23 @@ impl<T: Send + 'static> Splits<T> {
         ahead: Ahead,
         map: impl Fn(ArrayRef) -> VortexResult<T> + Send + Sync + 'static,
     ) -> Self {
-        let plan = Plan {
+        let empty = range.is_empty();
+        let query = Query {
             readers: readers.clone(),
             filter: filter.cloned(),
             projection,
             map: Arc::new(map),
+            range,
+        };
+        let plan = Plan {
+            query: Arc::new(query),
             bounds: Arc::default(),
+            lease: None,
             scan: None,
-            range: range.clone(),
         };
         Self {
             handle: readers.file().session().handle(),
-            plan: (!range.is_empty()).then(|| Box::new(plan)),
+            plan: (!empty).then(|| Box::new(plan)),
             count: None,
             built: 0,
             filtered: filter.is_some(),
@@ -186,10 +235,10 @@ impl<T: Send + 'static> Splits<T> {
             // At least one stays known: neighbors often share a block, which is read once if both
             // ask for it by the time it is there.
             let known = self.known.max(self.now);
-            if self.waiting.len() < free + known.div_ceil(2)
+            if self.waiting.len() < free.saturating_add(known.div_ceil(2))
                 && let Some(mut plan) = self.plan.take()
             {
-                let mut wanted = free + known - self.waiting.len();
+                let mut wanted = free.saturating_add(known) - self.waiting.len();
                 if self.filtered {
                     wanted = wanted.max(self.group.saturating_mul(2));
                 }

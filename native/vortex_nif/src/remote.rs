@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures::future::{BoxFuture, Fuse, Shared, WeakShared};
 use futures::{FutureExt, StreamExt};
@@ -31,7 +31,7 @@ use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
 use vortex::io::VortexReadAt;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 
-use crate::shared_reads::Reads;
+use crate::shared_reads::{Failures, Origin, Readers, forget};
 use crate::{atoms, local, request, stats};
 
 mod multipart;
@@ -47,8 +47,6 @@ const TAIL: u64 = 65_535;
 const MAX_MERGED: u64 = 1024 * 1024;
 /// Most bytes that merging may add to one request without a reader waiting for them.
 const MAX_SPECULATIVE: u64 = 64 * 1024;
-/// A failure older than this met no reader that was waiting for the data.
-const STALE_FAILURE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -170,6 +168,16 @@ struct Remote {
     range_slots: Semaphore,
     /// The server gives no ranges that count from the end of an object.
     no_suffix: AtomicBool,
+}
+
+/// Lets go of what open files hold of an object once a request that changes it has ended, even if
+/// nobody waited for its answer.
+struct Changing(Origin);
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        forget(&self.0);
+    }
 }
 
 struct Storage(
@@ -497,17 +505,26 @@ fn file_open_object(
             .await
             .map_err(local::read_error)?;
         let footer = opened.footer().clone();
-        let reads = Arc::new(Reads::default());
+        let failures = Failures::default();
         let source = Arc::new(RemoteSegmentSource {
-            reads: reads.clone(),
+            failures: failures.clone(),
             reader: reader.clone(),
             segments: footer.segment_map().clone(),
             pending: Arc::default(),
         });
         drop(opened);
         let file = VortexFile::new(footer, source, session.clone());
+        // Without a cache, every query asks the server, which tells it if the object has changed.
+        let keep = reader.client.cache_bytes > 0;
+        let origin = reader.client.origin(&reader.object);
+        let readers = if keep {
+            Readers::kept(file, Some(origin))
+        } else {
+            Readers::alone(Arc::new(file))
+        };
+        failures.watch(&readers);
         Ok(local::EncodedFile(local::File::new(
-            file, &reads, reader, None,
+            readers, keep, reader, None,
         )))
     })
 }
@@ -540,10 +557,9 @@ struct RemoteReader {
 ///
 /// The queries on a file share the readers of its dictionaries and zone maps, which stay when the
 /// query that started them is cancelled, and nobody may ask them again for long. A request
-/// therefore runs by itself, or it would keep its place among the requests of the client. If it
-/// has failed by the time somebody asks, there is a new one.
+/// therefore runs by itself, or it would keep its place among the requests of the client.
 struct RemoteSegmentSource {
-    reads: Arc<Reads>,
+    failures: Failures,
     reader: Arc<RemoteReader>,
     segments: Arc<[SegmentSpec]>,
     pending: Arc<PendingReads>,
@@ -570,40 +586,25 @@ struct PendingRead {
 struct Flight {
     key: RangeKey,
     data: SharedRange,
+    #[allow(dead_code)]
     task: Arc<FlightTask>,
 }
 
 /// Runs a request for as long as anything refers to it.
-struct FlightTask {
-    task: JoinHandle<()>,
-    ended: Arc<OnceLock<Instant>>,
-}
+struct FlightTask(JoinHandle<()>);
 
 impl Flight {
     fn start(key: RangeKey, data: impl Future<Output = RangeResult> + Send + 'static) -> Self {
         let data = data.boxed().fuse().shared();
-        let ended = Arc::new(OnceLock::new());
-        let task = tokio::spawn({
-            let (data, ended) = (data.clone(), ended.clone());
-            async move {
-                let _ = data.await;
-                let _ = ended.set(Instant::now());
-            }
-        });
-        let task = Arc::new(FlightTask { task, ended });
+        let task = tokio::spawn(data.clone().map(drop));
+        let task = Arc::new(FlightTask(task));
         Self { key, data, task }
-    }
-
-    /// Whether it ended so long ago that its readers were not waiting for it.
-    fn is_stale(&self) -> bool {
-        let ended = self.task.ended.get();
-        ended.is_some_and(|ended| ended.elapsed() > STALE_FAILURE)
     }
 }
 
 impl Drop for FlightTask {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
@@ -666,14 +667,6 @@ impl PendingReads {
         }
         Some(flight)
     }
-
-    /// Takes a read out of its request, so that it gets another.
-    fn forget(&self, id: (u64, u64)) {
-        let mut state = self.lock();
-        let flight = state.reads.get_mut(&id).and_then(|read| read.flight.take());
-        drop(state);
-        drop(flight);
-    }
 }
 
 impl PendingState {
@@ -727,9 +720,9 @@ impl SegmentSource for RemoteSegmentSource {
         let Some(key) = self.reader.key(spec.offset, spec.length as usize) else {
             return failed(Failure::Limit);
         };
-        self.reads.add(u64::from(spec.length));
         let alignment = spec.alignment;
         let reader = self.reader.clone();
+        let failures = self.failures.clone();
         let read = self.pending.register(key.start, key.end);
         async move {
             let client = &reader.client;
@@ -746,24 +739,26 @@ impl SegmentSource for RemoteSegmentSource {
                     0 => MAX_MERGED,
                     limit => limit.min(MAX_MERGED),
                 };
-                let (flight, data) = loop {
-                    let flight = read
-                        .pending
-                        .flight(read.id, max_bytes, |range| {
-                            let key = RangeKey {
-                                start: range.start,
-                                end: range.end,
-                                ..key.clone()
-                            };
-                            Flight::start(key.clone(), client.clone().load(key))
+                let flight = read
+                    .pending
+                    .flight(read.id, max_bytes, |range| {
+                        let key = RangeKey {
+                            start: range.start,
+                            end: range.end,
+                            ..key.clone()
+                        };
+                        let data = client.clone().load(key.clone());
+                        Flight::start(key, async move {
+                            let data = data.await;
+                            if data.is_err() {
+                                failures.add();
+                            }
+                            data
                         })
-                        .ok_or_else(|| VortexError::external(Failure::Temporary))?;
-                    match flight.data.clone().await {
-                        Ok(data) => break (flight, data),
-                        Err(_) if flight.is_stale() => read.pending.forget(read.id),
-                        Err(failure) => return Err(VortexError::external(failure)),
-                    }
-                };
+                    })
+                    .ok_or_else(|| VortexError::external(Failure::Temporary))?;
+                let data = flight.data.clone().await;
+                let data = data.map_err(VortexError::external)?;
                 flight.key.part(&data, &key)
             };
             Ok(aligned(data, alignment))
@@ -859,6 +854,13 @@ impl VortexReadAt for TailReader {
 }
 
 impl Remote {
+    fn origin(self: &Arc<Self>, object: &Arc<str>) -> Origin {
+        Origin {
+            client: Arc::as_ptr(self) as usize,
+            object: object.clone(),
+        }
+    }
+
     /// Finds out which object a key has now, and reads its end with the same request where the
     /// server can do that and the cache does not have it.
     async fn open(&self, object: &str) -> Result<(Identity, Option<ByteBuffer>), Failure> {
@@ -979,7 +981,11 @@ impl Remote {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(range.part(data, &key));
             }
-            cache.flights.retain(|_, flight| flight.upgrade().is_some());
+            // Readers that nobody uses may still hold on to a request that has failed.
+            cache.flights.retain(|_, flight| {
+                let flight = flight.upgrade();
+                flight.is_some_and(|flight| !matches!(flight.peek(), Some(Err(_))))
+            });
             let flight = cache
                 .flights
                 .iter()

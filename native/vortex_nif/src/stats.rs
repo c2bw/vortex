@@ -34,6 +34,7 @@ mod stat_atoms {
         jobs,
         stages,
         array_bytes,
+        reader_bytes,
         pending_cleanup,
         cancellations,
         timeouts,
@@ -157,6 +158,10 @@ fn runtime_stats(env: Env<'_>) -> Term<'_> {
         (
             stat_atoms::array_bytes().encode(env),
             ARRAY_BYTES.load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            stat_atoms::reader_bytes().encode(env),
+            crate::shared_reads::held_bytes().encode(env),
         ),
         (
             stat_atoms::pending_cleanup().encode(env),

@@ -35,6 +35,8 @@ defmodule Vortex.Runtime do
     * `:array_bytes` - sum of physical size estimates of live arrays; buffers shared
       between arrays (a slice and its parent) may be counted more than once, and lazy
       file-backed arrays report the size known when they were created, which may be 0;
+    * `:reader_bytes` - estimate of what open files keep of dictionaries and statistics for
+      later queries, at most 64 MiB;
     * `:pending_cleanup` - destructor work deferred to a blocking thread;
     * `:cancellations`, `:timeouts`, `:busy_rejections` - cumulative outcome counts.
   """

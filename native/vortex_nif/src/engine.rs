@@ -28,7 +28,7 @@ use crate::compact::{
     compact, compact_cut, compact_sparse_with_bytes, decodes_within, is_sparse_with_bytes,
 };
 use crate::selection::Selection;
-use crate::shared_reads::Readers;
+use crate::shared_reads::{Readers, Watch};
 use crate::splits::{Ahead, Splits};
 
 #[derive(Debug)]
@@ -387,7 +387,7 @@ pub async fn scan_collect(
     limit: Option<u64>,
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
-    let readers = Readers::new(Arc::new(file.clone()));
+    let readers = Readers::alone(Arc::new(file.clone()));
     scan_collect_with_nbytes(&readers, filter, projection, range, limit, limits)
         .await
         .map(|(array, _)| array)
@@ -413,11 +413,20 @@ pub async fn scan_collect_with_nbytes(
         return Ok((empty, 0));
     }
     if filter.is_none() && (range.is_some() || limit.is_some()) {
-        let reader = readers.get().map_err(EngineError::Vortex)?;
-        let stream = scan_stream(file, reader, None, projection, range, limit, None)?;
-        let range = range.cloned().unwrap_or(0..file.row_count());
-        let wanted = (range.end - range.start).min(limit.unwrap_or(u64::MAX));
-        return collect_cut_stream(stream, file, (range.start, wanted), limits.0, limits.1).await;
+        let rows = range.cloned().unwrap_or(0..file.row_count());
+        let wanted = (rows.end - rows.start).min(limit.unwrap_or(u64::MAX));
+        let mut attempts = Attempts::new(readers);
+        loop {
+            let reader = attempts.reader()?;
+            let result = async {
+                let stream = scan_stream(file, reader, None, projection, range, limit, None)?;
+                collect_cut_stream(stream, file, (rows.start, wanted), limits.0, limits.1).await
+            }
+            .await;
+            if attempts.is_final(&result) {
+                return result;
+            }
+        }
     }
     if let (Some(filter), Some(limit)) = (filter, limit) {
         let range = range.cloned().unwrap_or(0..file.row_count());
@@ -442,36 +451,80 @@ pub async fn scan_collect_with_nbytes(
         });
         return collect_sized_stream(stream, dtype, limits.0, limits.1).await;
     }
-    let reader = readers.get().map_err(EngineError::Vortex)?;
-    let mut builder = ScanBuilder::new(file.session().clone(), reader)
-        .with_projection(projection.clone())
-        .with_some_filter(filter.cloned());
-    if let Some(range) = range {
-        builder = builder.with_row_range(range.clone());
+    let mut attempts = Attempts::new(readers);
+    loop {
+        let reader = attempts.reader()?;
+        let result = async {
+            let mut builder = ScanBuilder::new(file.session().clone(), reader)
+                .with_projection(projection.clone())
+                .with_some_filter(filter.cloned());
+            if let Some(range) = range {
+                builder = builder.with_row_range(range.clone());
+            }
+            let session = filter.map(|_| file.session().clone());
+            let stream = builder
+                .map(move |batch| match &session {
+                    Some(session) => compact_sparse_with_bytes(session, batch),
+                    None => {
+                        let bytes = batch.nbytes();
+                        Ok((batch, bytes))
+                    }
+                })
+                .into_stream()
+                .map_err(EngineError::Vortex)?;
+            collect_sized_stream(stream, dtype.clone(), limits.0, limits.1).await
+        }
+        .await;
+        if attempts.is_final(&result) {
+            return result;
+        }
     }
-    if filter.is_some() {
-        let session = file.session().clone();
-        let stream = builder
-            .map(move |batch| compact_sparse_with_bytes(&session, batch))
-            .into_stream()
-            .map_err(EngineError::Vortex)?;
-        collect_sized_stream(stream, dtype, limits.0, limits.1).await
-    } else {
-        let stream = builder
-            .map(|batch| {
-                let bytes = batch.nbytes();
-                Ok((batch, bytes))
-            })
-            .into_stream()
-            .map_err(EngineError::Vortex)?;
-        collect_sized_stream(stream, dtype, limits.0, limits.1).await
+}
+
+/// Runs a query with the readers of a file. If it fails, and that may come from a read that
+/// another query has started, it runs again with its own readers.
+struct Attempts<'a> {
+    readers: &'a Arc<Readers>,
+    watch: Option<Watch>,
+    last: bool,
+}
+
+impl<'a> Attempts<'a> {
+    fn new(readers: &'a Arc<Readers>) -> Self {
+        Self {
+            readers,
+            watch: None,
+            last: false,
+        }
     }
+
+    fn reader(&mut self) -> Result<LayoutReaderRef, EngineError> {
+        let lease = if self.last {
+            Readers::alone(self.readers.file().clone()).get()
+        } else {
+            self.readers.get()
+        };
+        let lease = lease.map_err(EngineError::Vortex)?;
+        self.watch = Some(lease.watch());
+        Ok(lease.reader().clone())
+    }
+
+    fn is_final<T>(&mut self, result: &Result<T, EngineError>) -> bool {
+        let failed = matches!(result, Err(EngineError::Vortex(_)));
+        let others = self.watch.as_ref().is_some_and(Watch::may_fail_for_others);
+        !failed || !others || std::mem::replace(&mut self.last, true)
+    }
+}
+
+/// The splits that upstream decodes at a time.
+pub fn most_splits() -> usize {
+    4 * std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 /// The splits of a scan that ends at a limit which its filter may reach soon, or never. Few start
 /// at first, and in the end as many as in a scan without a limit.
 fn ahead_to_limit(limit: u64) -> Ahead {
-    let most = 4 * std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let most = most_splits();
     // It takes at least this many.
     let first = usize::try_from(limit.div_ceil(DEFAULT_MAX_SPLIT_ROWS)).unwrap_or(usize::MAX);
     Ahead {
@@ -533,7 +586,7 @@ pub async fn scan_count(
     range: Option<&Range<u64>>,
     limit: Option<u64>,
 ) -> Result<u64, EngineError> {
-    let readers = Readers::new(Arc::new(file.clone()));
+    let readers = Readers::alone(Arc::new(file.clone()));
     count_rows(&readers, filter, range, limit).await
 }
 
@@ -570,26 +623,35 @@ pub async fn count_rows(
         }
         return Ok(rows.min(limit));
     }
-    let reader = readers.get().map_err(EngineError::Vortex)?;
-    let mut builder = ScanBuilder::new(file.session().clone(), reader)
-        .with_projection(empty_pack)
-        .with_some_filter(filter.cloned())
-        .with_ordered(false);
-    if let Some(range) = range {
-        builder = builder.with_row_range(range.clone());
+    let mut attempts = Attempts::new(readers);
+    loop {
+        let reader = attempts.reader()?;
+        let result = async {
+            let mut builder = ScanBuilder::new(file.session().clone(), reader)
+                .with_projection(empty_pack.clone())
+                .with_some_filter(filter.cloned())
+                .with_ordered(false);
+            if let Some(range) = range {
+                builder = builder.with_row_range(range.clone());
+            }
+            let stream = builder
+                .map(|batch| Ok(batch.len() as u64))
+                .into_stream()
+                .map_err(EngineError::Vortex)?;
+            let mut stream = std::pin::pin!(stream);
+            let mut rows = 0u64;
+            while let Some(count) = stream.next().await {
+                rows = rows
+                    .checked_add(count.map_err(EngineError::Vortex)?)
+                    .ok_or(EngineError::Overflow)?;
+            }
+            Ok(rows)
+        }
+        .await;
+        if attempts.is_final(&result) {
+            return result;
+        }
     }
-    let stream = builder
-        .map(|batch| Ok(batch.len() as u64))
-        .into_stream()
-        .map_err(EngineError::Vortex)?;
-    let mut stream = std::pin::pin!(stream);
-    let mut rows = 0u64;
-    while let Some(count) = stream.next().await {
-        rows = rows
-            .checked_add(count.map_err(EngineError::Vortex)?)
-            .ok_or(EngineError::Overflow)?;
-    }
-    Ok(rows)
 }
 
 /// The take of the `file_take` NIF from a local file, for Layer B.
@@ -619,7 +681,7 @@ pub async fn file_take_with_cancel(
 ) -> Result<ArrayRef, EngineError> {
     file_take_with_cancel_with_nbytes(
         session,
-        &Readers::new(Arc::new(file.clone())),
+        &Readers::alone(Arc::new(file.clone())),
         selection,
         limits,
         max_splits_in_flight,
@@ -633,7 +695,7 @@ pub async fn file_take_with_cancel(
 /// the exact retained `nbytes()` of the restored array.
 pub async fn file_take_with_cancel_with_nbytes(
     session: &VortexSession,
-    readers: &Readers,
+    readers: &Arc<Readers>,
     selection: &Selection,
     limits: (u64, u64),
     max_splits_in_flight: Option<usize>,
@@ -648,9 +710,18 @@ pub async fn file_take_with_cancel_with_nbytes(
     }
     let rows = selection.sorted.clone();
     let all = BoundExpression::new_root(dtype);
-    let reader = readers.get().map_err(EngineError::Vortex)?;
-    let (unique, unique_bytes) =
-        read_rows(session, reader, all, rows, limits, max_splits_in_flight).await?;
+    let mut attempts = Attempts::new(readers);
+    let (unique, unique_bytes) = loop {
+        let reader = attempts.reader()?;
+        let result = async {
+            let (all, rows) = (all.clone(), rows.clone());
+            read_rows(session, reader, all, rows, limits, max_splits_in_flight).await
+        }
+        .await;
+        if attempts.is_final(&result) {
+            break result?;
+        }
+    };
     selection.restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, cancelled)
 }
 

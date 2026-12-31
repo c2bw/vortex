@@ -11,11 +11,13 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileReadAt;
 use vortex::session::VortexSession;
 
-use crate::shared_reads::{CountedReader, CountedSegments, Readers, Reads};
+use crate::shared_reads::{Failures, Readers, WatchedReader};
 use crate::{atoms, convert, engine, request, stats};
 
 pub struct File {
     inner: Mutex<Option<Arc<Readers>>>,
+    /// Whether queries share their readers.
+    keep: bool,
     /// Reads the bytes of the file itself, for what the query engine does not read.
     reader: Mutex<Option<Arc<dyn VortexReadAt>>>,
     dtype: vortex::dtype::DType,
@@ -46,30 +48,40 @@ impl Encoder for EncodedFile {
 }
 
 impl File {
-    /// `reads` counts what `inner` reads.
+    /// Without `keep`, each query reads all it needs, and so notices that the file has changed.
     pub fn new(
-        inner: VortexFile,
-        reads: &Reads,
+        readers: Arc<Readers>,
+        keep: bool,
         reader: Arc<dyn VortexReadAt>,
         take_splits: Option<usize>,
     ) -> ResourceArc<Self> {
         ResourceArc::new(Self {
-            dtype: inner.dtype().clone(),
-            rows: inner.row_count(),
+            dtype: readers.file().dtype().clone(),
+            rows: readers.file().row_count(),
             split_bytes: OnceLock::new(),
             take_splits,
             _tracked: stats::Tracked::new(stats::Kind::File),
-            inner: Mutex::new(Some(reads.share(inner))),
+            inner: Mutex::new(Some(readers)),
+            keep,
             reader: Mutex::new(Some(reader)),
         })
     }
 
     pub fn lease(&self) -> Result<Arc<VortexFile>, Atom> {
-        self.readers().map(|readers| readers.file().clone())
+        self.shared().map(|readers| readers.file().clone())
     }
 
-    /// The file with the readers that its queries share.
+    /// The file with the readers for a query.
     pub fn readers(&self) -> Result<Arc<Readers>, Atom> {
+        let shared = self.shared()?;
+        Ok(if self.keep {
+            shared
+        } else {
+            Readers::alone(shared.file().clone())
+        })
+    }
+
+    fn shared(&self) -> Result<Arc<Readers>, Atom> {
         self.inner
             .lock()
             .map_err(|_| atoms::internal())?
@@ -144,20 +156,22 @@ fn file_open_path(
         let session = &request::executor()?.session;
         let reader: Arc<dyn VortexReadAt> =
             Arc::new(FileReadAt::open(Path::new(&path), session.handle()).map_err(read_error)?);
-        let reads = Arc::new(Reads::default());
-        let counted = CountedReader {
+        let failures = Failures::default();
+        let watched = WatchedReader {
             inner: reader.clone(),
-            reads: reads.clone(),
+            failures: failures.clone(),
         };
         let file = session
             .open_options()
             .without_segment_cache()
-            .open(Arc::new(counted))
+            .open(Arc::new(watched))
             .await
             .map_err(read_error)?;
+        let readers = Readers::kept(file, None);
+        failures.watch(&readers);
         Ok(EncodedFile(File::new(
-            file,
-            &reads,
+            readers,
+            true,
             reader,
             Some(engine::LOCAL_TAKE_SPLITS),
         )))
@@ -166,16 +180,9 @@ fn file_open_path(
 
 fn open_bytes(session: &VortexSession, bytes: ByteBuffer) -> Result<EncodedFile, Atom> {
     let file = engine::open_buffer(session, bytes.clone()).map_err(read_error)?;
-    let reads = Arc::new(Reads::default());
-    let counted = CountedSegments {
-        inner: file.segment_source(),
-        segments: file.footer().segment_map().clone(),
-        reads: reads.clone(),
-    };
-    let file = file.with_segment_source(Arc::new(counted));
     Ok(EncodedFile(File::new(
-        file,
-        &reads,
+        Readers::kept(file, None),
+        true,
         Arc::new(bytes),
         Some(engine::LOCAL_TAKE_SPLITS),
     )))
@@ -238,8 +245,11 @@ fn file_info(env: Env<'_>, file: ResourceArc<File>) -> (u64, Term<'_>) {
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn file_close(file: ResourceArc<File>) -> Result<Atom, Atom> {
-    let lease = file.inner.lock().map_err(|_| atoms::internal())?.take();
-    drop(lease);
+    let readers = file.inner.lock().map_err(|_| atoms::internal())?.take();
+    if let Some(readers) = readers {
+        // Queries that still run have the file, but need not keep what others have read.
+        readers.let_go();
+    }
     let reader = file.reader.lock().map_err(|_| atoms::internal())?.take();
     drop(reader);
     Ok(atoms::ok())
