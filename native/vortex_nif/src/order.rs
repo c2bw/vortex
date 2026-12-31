@@ -24,8 +24,8 @@ use vortex::array::scalar_fn::builtin::operators::{CompareMode, CompareOperator,
 use vortex::array::scalar_fn::builtin::pack::Pack;
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute, match_each_integer_ptype,
-    match_each_signed_integer_ptype, match_each_unsigned_integer_ptype,
+    AnyCanonical, ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
+    match_each_integer_ptype, match_each_signed_integer_ptype, match_each_unsigned_integer_ptype,
 };
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::half::f16;
@@ -40,7 +40,10 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact, compact_gathered, compact_slice, compact_sparse, decodes_within, grows_much};
+use crate::compact::{
+    compact, compact_gathered, compact_slice, compact_sparse, compact_validity, decoded_bytes,
+    decodes_within,
+};
 use crate::crew::Crew;
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_float, from_signed};
 use crate::hooks::{self, Fault};
@@ -142,7 +145,12 @@ fn sort(
     }
     // The keys are no longer needed, and the gathered rows take memory.
     drop(columns);
-    gather(array, rows.into_array(), session, &crew)
+    let rows = rows.into_array();
+    if leaves(array.dtype()) > GATHERED_COLUMNS {
+        let array = unchunked(array, &mut ctx).map_err(read_error)?;
+        return pick_rows(&array, rows, session);
+    }
+    gather(array, rows, session, &crew)
 }
 
 fn pick_rows(
@@ -805,6 +813,38 @@ fn merge_runs(columns: &[Column], descending: &[bool], all: &[u32]) -> Option<Ve
     Some(rows)
 }
 
+/// Decodes the chunked columns of a table. To take rows in any order out of many chunks takes
+/// several times longer than out of one.
+fn unchunked(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let array = if array.is::<Chunked>() {
+        array.clone().execute::<Canonical>(ctx)?.into_array()
+    } else {
+        array.clone()
+    };
+    let Some(table) = array.as_opt::<Struct>() else {
+        return Ok(array);
+    };
+    if !table
+        .iter_unmasked_fields()
+        .any(|field| field.is::<Chunked>())
+    {
+        return Ok(array);
+    }
+    let fields = table
+        .iter_unmasked_fields()
+        .map(|field| match field.is::<Chunked>() {
+            true => Ok(field.clone().execute::<Canonical>(ctx)?.into_array()),
+            false => Ok(field.clone()),
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let validity = array.validity()?;
+    let names = table.names().clone();
+    StructArray::try_new(names, fields, array.len(), validity).map(IntoArray::into_array)
+}
+
+/// Columns up to which a sort puts the rows in place. For wider tables that takes longer than the
+/// sort itself, for nothing if little of the result is used.
+const GATHERED_COLUMNS: usize = 16;
 /// Values below which one thread gathers all columns.
 const GATHERED_ALONE: usize = 262_144;
 /// Texts below which each is quick to read wherever it is.
@@ -840,10 +880,30 @@ fn gather(
         false => crew,
     };
     let mut gathered: Vec<Option<ArrayRef>> = vec![None; columns.len()];
-    let work = columns.into_iter().zip(&mut gathered).collect();
-    crew.each(work, |(column, gathered)| {
+    // Decided here, so that it does not depend on which thread is first.
+    let mut growth = Growth::of(array);
+    let work: Vec<_> = columns
+        .into_iter()
+        .zip(&mut gathered)
+        .map(|(column, gathered)| (growth.planned(&column), column, gathered))
+        .collect();
+    let growth = growth;
+    crew.each(work, |(planned, column, gathered)| {
         let mut ctx = session.create_execution_ctx();
-        *gathered = Some(gather_column(&column, &rows, &mut ctx).map_err(read_error)?);
+        *gathered = Some(match planned {
+            Some(planned) => {
+                let placed = gather_column(&column, &rows, &mut ctx).map_err(read_error)?;
+                // Text and lists can take more than their number of rows tells.
+                match growth.allows(placed.nbytes(), planned) {
+                    true => placed,
+                    false => pick_rows(&column, rows.clone(), session)?,
+                }
+            }
+            None => {
+                let column = unchunked(&column, &mut ctx).map_err(read_error)?;
+                pick_rows(&column, rows.clone(), session)?
+            }
+        });
         Ok(())
     })?;
     let mut columns = Vec::with_capacity(gathered.len());
@@ -853,11 +913,78 @@ fn gather(
     let Some(table) = table else {
         return columns.pop().ok_or_else(atoms::internal);
     };
-    let validity = array.validity().and_then(|validity| validity.take(&rows));
+    let validity = array
+        .validity()
+        .and_then(|validity| validity.take(&rows))
+        .and_then(|validity| compact_validity(validity, &mut ctx));
     let validity = validity.map_err(read_error)?;
     StructArray::try_new(table.names().clone(), columns, rows.len(), validity)
         .map(IntoArray::into_array)
         .map_err(read_error)
+}
+
+/// How much more memory the columns of a table may take in place than they do encoded. Few bytes
+/// can stand for many values, and such columns are then better left as they are.
+struct Growth(AtomicU64);
+
+impl Growth {
+    /// Always allowed, however few bytes the table is in.
+    const LEAST: u64 = 64 * 1024 * 1024;
+
+    fn of(table: &ArrayRef) -> Self {
+        Self(AtomicU64::new(Self::LEAST.max(3 * table.nbytes())))
+    }
+
+    /// The bytes that a column may take, of which this table then has less left. Returns `None`
+    /// if it has too little.
+    fn planned(&mut self, column: &ArrayRef) -> Option<u64> {
+        let encoded = column.nbytes();
+        let placed = encoded.max(placed_bytes(column));
+        self.allows(placed, encoded).then_some(placed)
+    }
+
+    fn allows(&self, bytes: u64, planned: u64) -> bool {
+        let more = bytes.saturating_sub(planned);
+        let take = |left: u64| left.checked_sub(more);
+        let taken = self
+            .0
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, take);
+        taken.is_ok()
+    }
+}
+
+/// The least bytes that `gather_column` needs for the values of a column.
+fn placed_bytes(column: &ArrayRef) -> u64 {
+    if column.is::<Constant>() {
+        return 0;
+    }
+    if let Some(dictionary) = dictionary(column) {
+        return placed_bytes(dictionary.codes()) + dictionary.values().nbytes();
+    }
+    if let Some(extension) = column.as_opt::<Extension>() {
+        return placed_bytes(extension.storage_array());
+    }
+    if let Some(table) = column.as_opt::<Struct>() {
+        return table.iter_unmasked_fields().map(placed_bytes).sum();
+    }
+    decoded_bytes(column)
+}
+
+/// The number of columns, counting those within columns.
+fn leaves(dtype: &DType) -> usize {
+    match dtype {
+        DType::Struct(fields, _) => fields.fields().map(|field| leaves(&field)).sum(),
+        DType::Extension(extension) => leaves(extension.storage_dtype()),
+        _ => 1,
+    }
+}
+
+/// `array` as a dictionary, whose values are worth keeping. With as many values as rows, it is an
+/// earlier `take`.
+fn dictionary(array: &ArrayRef) -> Option<ArrayView<'_, Dict>> {
+    array
+        .as_opt::<Dict>()
+        .filter(|dictionary| dictionary.values().len() < array.len())
 }
 
 /// Copies the text of many rows in their order, a range of rows on each thread. Until then, only
@@ -930,6 +1057,77 @@ fn gather_text(array: ArrayRef, crew: &Crew, ctx: &mut ExecutionCtx) -> Result<A
     Ok(text.into_array())
 }
 
+/// Rows, and bytes of them, that a writer puts in place at once.
+const WRITTEN_ROWS: usize = 65_536;
+const WRITTEN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The ranges of rows in which to write a table whose columns are the rows of others in another
+/// order, as those of a wide sorted table are. The writer reads its input several times, and would
+/// gather the same rows each time. Returns `None` if the table can be written as it is.
+pub fn scattered_ranges(table: &ArrayRef) -> Option<Vec<Range<usize>>> {
+    let rows = table.len();
+    if !is_scattered(table, rows) {
+        return None;
+    }
+    let row = decoded_bytes(table).div_ceil(rows.max(1) as u64).max(1);
+    let most = usize::try_from(WRITTEN_BYTES / row).unwrap_or(WRITTEN_ROWS);
+    let step = most.clamp(8192, WRITTEN_ROWS);
+    let ranges = (0..rows).step_by(step);
+    Some(ranges.map(|row| row..rows.min(row + step)).collect())
+}
+
+/// Whether `array`, a column of a table with this many rows, picks them out of decoded values. A
+/// dictionary has fewer values.
+fn is_scattered(array: &ArrayRef, rows: usize) -> bool {
+    if let Some(picked) = array.as_opt::<Dict>() {
+        return picked.values().len() >= rows && picked.values().is::<AnyCanonical>();
+    }
+    if let Some(extension) = array.as_opt::<Extension>() {
+        return is_scattered(extension.storage_array(), rows);
+    }
+    array.as_opt::<Struct>().is_some_and(|table| {
+        table
+            .iter_unmasked_fields()
+            .any(|field| is_scattered(field, rows))
+    })
+}
+
+/// The rows of a range from `scattered_ranges`, with the scattered columns in place.
+pub fn placed_range(
+    table: &ArrayRef,
+    range: Range<usize>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let part = crate::nesting::slice(table, range)?;
+    let part = part.execute::<Canonical>(ctx)?.into_array();
+    place_scattered(&part, table.len(), ctx)
+}
+
+fn place_scattered(
+    array: &ArrayRef,
+    rows: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if !is_scattered(array, rows) {
+        return Ok(array.clone());
+    }
+    if let Some(extension) = array.as_opt::<Extension>() {
+        let storage = place_scattered(extension.storage_array(), rows, ctx)?;
+        let dtype = extension.ext_dtype().clone();
+        return Ok(ExtensionArray::try_new(dtype, storage)?.into_array());
+    }
+    if let Some(table) = array.as_opt::<Struct>() {
+        let fields = table
+            .iter_unmasked_fields()
+            .map(|field| place_scattered(field, rows, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let names = table.names().clone();
+        return StructArray::try_new(names, fields, array.len(), array.validity()?)
+            .map(IntoArray::into_array);
+    }
+    Ok(array.clone().execute::<Canonical>(ctx)?.into_array())
+}
+
 /// Whether the columns or values of `array` are not at hand until it is decoded.
 fn in_parts(array: &ArrayRef) -> bool {
     array.is::<Chunked>() || (matches!(array.dtype(), DType::Struct(..)) && !array.is::<Struct>())
@@ -948,10 +1146,7 @@ fn gather_column(
         let values = values.clone().execute::<Canonical>(ctx)?.into_array();
         return gather_column(&values, rows, ctx);
     }
-    // With as many values as rows, it is no dictionary but an earlier `take`.
-    if let Some(dictionary) = values.as_opt::<Dict>()
-        && dictionary.values().len() < values.len()
-    {
+    if let Some(dictionary) = dictionary(values) {
         let codes = gather_column(dictionary.codes(), rows, ctx)?;
         return Ok(DictArray::try_new(codes, dictionary.values().clone())?.into_array());
     }
@@ -965,16 +1160,12 @@ fn gather_column(
             .iter_unmasked_fields()
             .map(|field| gather_column(field, rows, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        let validity = values.validity()?.take(rows)?;
+        let validity = compact_validity(values.validity()?.take(rows)?, ctx)?;
         let names = table.names().clone();
         return StructArray::try_new(names, fields, rows.len(), validity)
             .map(IntoArray::into_array);
     }
     let gathered = values.take(rows.clone())?;
-    // Few bytes can stand for many values, which are then better left as they are.
-    if grows_much(values) {
-        return Ok(gathered);
-    }
     compact_gathered(gathered.execute::<Canonical>(ctx)?, ctx)
 }
 

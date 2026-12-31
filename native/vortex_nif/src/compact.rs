@@ -35,8 +35,6 @@ use vortex::session::VortexSession;
 const MIN_RETAINED_BYTES: u64 = 16 * 1024;
 /// A compacted copy replaces the original only if it retains at most 1/N of the bytes.
 const MIN_REDUCTION: u64 = 2;
-/// Decoded values may take this much, however few bytes they were in.
-const MAX_GROWN_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum slack bytes before detaching an oversized backing allocation.
 const MIN_OVERSIZED_SLACK_BYTES: usize = 4096;
 
@@ -173,9 +171,29 @@ pub(crate) fn decodes_within(array: &ArrayRef, bytes: u64) -> bool {
     min_canonical_bytes(array.dtype()).saturating_mul(array.len() as u64) / 4 <= bytes
 }
 
-/// Whether `array` takes far more memory once decoded, and enough of it to matter.
-pub(crate) fn grows_much(array: &ArrayRef) -> bool {
-    !decodes_within(array, array.nbytes().max(MAX_GROWN_BYTES / 4))
+/// The bytes of the rows of `array` once decoded, without those of text and lists beside the views.
+pub(crate) fn decoded_bytes(array: &ArrayRef) -> u64 {
+    fn row(dtype: &DType) -> u64 {
+        match dtype {
+            // The bound for compaction counts one byte, as a file may store narrower values.
+            DType::Decimal(decimal, _) => match decimal.precision() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=9 => 4,
+                10..=18 => 8,
+                19..=38 => 16,
+                _ => 32,
+            },
+            DType::FixedSizeList(child, size, _) => row(child).saturating_mul(u64::from(*size)),
+            DType::Struct(fields, _) => fields
+                .fields()
+                .map(|field| row(&field))
+                .fold(0, u64::saturating_add),
+            DType::Extension(ext) => row(ext.storage_dtype()),
+            other => min_canonical_bytes(other),
+        }
+    }
+    row(array.dtype()).saturating_mul(array.len() as u64)
 }
 
 /// Canonicalizes `array` and copies its values into buffers that hold nothing else.
@@ -493,9 +511,17 @@ fn compact_strings(array: VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResu
 pub fn compact_gathered(array: Canonical, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     match array {
         Canonical::Bool(_) | Canonical::Primitive(_) | Canonical::Decimal(_) => {
-            Ok(array.into_array())
+            compact_inner(array.into_array(), ctx, true)
         }
         Canonical::VarBinView(array) => {
+            let VarBinViewDataParts {
+                dtype,
+                buffers,
+                views,
+                validity,
+            } = array.into_data_parts();
+            let validity = compact_validity(validity, ctx)?;
+            let array = VarBinViewArray::new_handle(views, buffers, dtype, validity);
             let stored: u64 = array
                 .data_buffers()
                 .iter()
@@ -509,6 +535,29 @@ pub fn compact_gathered(array: Canonical, ctx: &mut ExecutionCtx) -> VortexResul
             }
             compact_strings(array, ctx)
         }
+        Canonical::List(array) => {
+            let ListViewDataParts {
+                elements,
+                offsets,
+                sizes,
+                validity,
+                ..
+            } = array.into_data_parts();
+            let (offsets, sizes) = (compact(offsets, ctx)?, compact(sizes, ctx)?);
+            let validity = compact_validity(validity, ctx)?;
+            let array = ListViewArray::try_new(elements, offsets, sizes, validity, ctx)?;
+            let session = ctx.session().clone();
+            compact_sparse(&session, array.into_array())
+        }
+        Canonical::FixedSizeList(array) => {
+            let (size, len) = (array.list_size(), array.len());
+            let FixedSizeListDataParts {
+                elements, validity, ..
+            } = array.into_data_parts();
+            let elements = compact_gathered(elements.execute::<Canonical>(ctx)?, ctx)?;
+            let validity = compact_validity(validity, ctx)?;
+            Ok(FixedSizeListArray::try_new(elements, size, validity, len)?.into_array())
+        }
         other => {
             let session = ctx.session().clone();
             compact_sparse(&session, other.into_array())
@@ -516,7 +565,11 @@ pub fn compact_gathered(array: Canonical, ctx: &mut ExecutionCtx) -> VortexResul
     }
 }
 
-fn compact_validity(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+/// Decodes the validity, so that it keeps nothing else alive.
+pub(crate) fn compact_validity(
+    validity: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Validity> {
     Ok(match validity {
         Validity::Array(array) => Validity::Array(compact(array, ctx)?),
         other => other,

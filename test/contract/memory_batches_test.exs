@@ -270,6 +270,75 @@ defmodule Vortex.MemoryBatchesTest do
     end
   end
 
+  test "a sorted table takes little more memory than its columns, however well they compress" do
+    count = 400_000
+    {:ok, key} = Array.from_buffer(:crypto.strong_rand_bytes(count * 8), :i64)
+    row = Array.compress!(Array.from_list!(Enum.to_list(1..count), dtype: :i64))
+    assert row.nbytes < 1_000_000
+
+    # Alone, each of these columns would take 3.2 MB in place.
+    for columns <- [15, 100] do
+      table = Array.from_columns!([{"k", key} | for(i <- 1..columns, do: {"c#{i}", row})])
+      sorted = Array.sort!(table, "k")
+      assert sorted.nbytes < 70_000_000
+      assert Array.is_sorted!(sorted, "k")
+      rows = Array.to_list!(Array.child!(sorted, "c#{columns}"))
+      assert rows == Array.to_list!(Array.child!(sorted, "c1"))
+      assert Enum.sort(rows) == Enum.to_list(1..count)
+    end
+
+    # Fifteen wide ones are over the limit of a table, though none is alone.
+    runs = for n <- 1..count, do: Decimal.new(div(n, 5_000))
+    wide = Array.from_list!(runs, dtype: {:decimal, 60, 0})
+    wide = Array.compress!(wide)
+    assert wide.nbytes < 1_000_000
+    table = Array.from_columns!([{"k", key} | for(i <- 1..15, do: {"c#{i}", wide})])
+    assert Array.sort!(table, "k").nbytes < 100_000_000
+  end
+
+  test "sort puts the rows of up to 16 columns in place, and a write those of any", %{
+    tmp_dir: dir
+  } do
+    count = 70_000
+    numbers = Enum.map(1..count, &rem(&1 * 7_919, count))
+    nullable = Enum.map(numbers, &if(rem(&1, 5) > 0, do: &1))
+    text = Enum.map(numbers, &if(rem(&1, 5) > 0, do: "a longer text #{&1}"))
+    at = Enum.map(numbers, &DateTime.add(~U[2026-12-21 00:00:00Z], &1))
+    same = Enum.map(numbers, &"city #{rem(&1, 9)}")
+
+    encoding = fn table, name -> Array.encoding(Array.child!(table, name)) end
+
+    for columns <- [15, 16, 17, 40] do
+      others = for i <- 5..(columns - 1)//1, do: {"c#{i}", numbers}
+      own = [{"k", numbers}, {"n", nullable}, {"t", text}, {"at", at}]
+      nested = Array.from_columns!(others)
+
+      # A nested table counts with its columns.
+      tables = [
+        flat: own ++ [{"d", same}] ++ others,
+        nested: own ++ [{"d", same}, {"in", nested}]
+      ]
+
+      for {name, table} <- tables do
+        table = Array.from_columns!(table)
+        path = Path.join(dir, "#{name}-#{columns}.vortex")
+        sorted = Array.sort!(table, "k")
+        expected = if columns > 16, do: "vortex.dict", else: "vortex.primitive"
+        assert encoding.(sorted, "k") == expected
+        if columns <= 16, do: assert(Array.child!(sorted, "n").nbytes < count * 9)
+
+        assert :ok = Vortex.write(path, sorted)
+        columns = Array.to_columns!(sorted, max_bytes: 1_000_000_000)
+        assert columns["k"] == Enum.sort(numbers)
+
+        assert columns["t"] ==
+                 Enum.map(0..(count - 1), &if(rem(&1, 5) > 0, do: "a longer text #{&1}"))
+
+        assert Array.to_columns!(Vortex.read!(path), max_bytes: 1_000_000_000) == columns
+      end
+    end
+  end
+
   test "search_sorted agrees with a count of the rows before" do
     ints = Enum.sort(for _ <- 1..500, do: :rand.uniform(200) * 2)
     floats = [:neg_infinity, -1.5, -0.0, 0.0, 2.0, :infinity]
