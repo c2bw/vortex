@@ -443,14 +443,22 @@ defmodule Vortex.DType do
     defp unquote(name)(_values, _nullable), do: :error
   end
 
-  # Dates of one column that are kept while it is converted, about 11 years of them.
-  @kept_dates 4096
+  @doc false
+  # The structs that the native library copies to make others. Being literals, they have the
+  # fields of the versions that this was compiled with, and share the memory of the names.
+  def templates do
+    {~D[1970-01-01], ~T[00:00:00], ~N[1970-01-01 00:00:00], ~U[1970-01-01 00:00:00Z],
+     %Decimal{sign: 1, coef: 0, exp: 0}}
+  end
 
   @doc false
   # Replaces stored values with calendar structs and Decimals, wherever a dtype has an exact one.
   # Nanoseconds and durations have none and stay integers. The native library writes UUIDs as text.
+  #
+  # The native library does the same for lists and tables, with the rules of `converter/1`. This is
+  # for single values, and for lists with a value that has no struct, to say so.
   def structs({:ok, values}, dtype, operation) do
-    case column_converter(dtype) do
+    case converter(dtype) do
       nil -> {:ok, values}
       convert -> {:ok, convert.(values)}
     end
@@ -461,14 +469,6 @@ defmodule Vortex.DType do
   end
 
   def structs(error, _dtype, _operation), do: error
-
-  # Converts all values of a column. The lists inside one may be too short to keep dates for.
-  defp column_converter({:list, {:nullable, dtype}}), do: column_converter({:list, dtype})
-
-  defp column_converter({:list, {:date, :days}}),
-    do: present(&dates(&1, %{}, @kept_dates, []))
-
-  defp column_converter(dtype), do: converter(dtype)
 
   # The function that converts one value, or nil when the dtype has nothing to convert.
   defp converter({:nullable, dtype}), do: converter(dtype)
@@ -486,24 +486,6 @@ defmodule Vortex.DType do
             %{row | name => convert.(Map.fetch!(row, name))}
           end)
         end)
-    end
-  end
-
-  # Columns by name, of which a read may have selected only some.
-  defp converter({:columns, fields}) do
-    case for {name, dtype} <- fields, convert = column_converter(dtype), do: {name, convert} do
-      [] ->
-        nil
-
-      converters ->
-        fn columns ->
-          Enum.reduce(converters, columns, fn {name, convert}, acc ->
-            case acc do
-              %{^name => values} -> %{acc | name => convert.(values)}
-              _ -> acc
-            end
-          end)
-        end
     end
   end
 
@@ -607,25 +589,6 @@ defmodule Vortex.DType do
 
     {year, month, day, div(second, 3600), div(rem(second, 3600), 60), rem(second, 60),
      count - seconds * per_second}
-  end
-
-  # Most dates of a column repeat, so some are kept, and shared by all rows that have them. Each
-  # one found gives a credit for one that is not. Without credit, they are no longer looked up.
-  defp dates([], _kept, _credit, dates), do: :lists.reverse(dates)
-  defp dates([nil | rest], kept, credit, dates), do: dates(rest, kept, credit, [nil | dates])
-
-  defp dates([days | rest], kept, 0, dates), do: dates(rest, kept, 0, [date(days) | dates])
-
-  defp dates([days | rest], kept, credit, dates) do
-    case kept do
-      %{^days => date} ->
-        dates(rest, kept, credit + 1, [date | dates])
-
-      _ ->
-        date = date(days)
-        kept = if map_size(kept) < @kept_dates, do: Map.put(kept, days, date), else: kept
-        dates(rest, kept, credit - 1, [date | dates])
-    end
   end
 
   defp date(days) when days in -3_652_059..2_932_896, do: Date.add(~D[1970-01-01], days)

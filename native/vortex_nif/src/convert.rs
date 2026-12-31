@@ -2694,7 +2694,7 @@ pub fn scalar_output<'a>(
     Ok(match scalar.value() {
         None => atoms::nil().encode(env),
         Some(ScalarValue::Bool(value)) => value.encode(env),
-        Some(ScalarValue::Decimal(value)) => unscaled_output(env, value)?,
+        Some(ScalarValue::Decimal(value)) => unscaled_output(env, value, false)?,
 
         Some(ScalarValue::Primitive(value)) => match *value {
             PValue::U8(v) => v.to_term(env),
@@ -2807,21 +2807,27 @@ pub fn unscaled_input(term: Term) -> Result<i256, Atom> {
     })
 }
 
-pub fn unscaled_output<'a>(env: Env<'a>, value: &DecimalValue) -> Result<Term<'a>, Atom> {
+/// The unscaled integer of a decimal, or its magnitude.
+pub fn unscaled_output<'a>(
+    env: Env<'a>,
+    value: &DecimalValue,
+    magnitude: bool,
+) -> Result<Term<'a>, Atom> {
     // The encoder negates negative values, and the smallest one has more than 38 digits.
     if let Some(value) = value.cast::<i128>().filter(|value| *value != i128::MIN) {
+        let value = if magnitude { value.abs() } else { value };
         return Ok(value.encode(env));
     }
     let DecimalValue::I256(value) = *value else {
         return Err(atoms::internal());
     };
     let value: i256 = value.into();
-    let sign = if value.is_negative() { 1u8 } else { 0u8 };
-    let absolute = if sign == 1 {
+    let absolute = if value.is_negative() {
         value.wrapping_neg()
     } else {
         value
     };
+    let sign = (value.is_negative() && !magnitude) as u8;
     let digits = absolute.to_le_bytes();
     let mut term = [0; 36];
     term[..4].copy_from_slice(&[131, 110, 32, sign]);

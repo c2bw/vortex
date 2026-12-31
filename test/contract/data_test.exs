@@ -397,6 +397,148 @@ defmodule Vortex.DataTest do
     assert {:error, :schema_mismatch} = Vortex.Native.array_infer_rows([%{a: 1} | :tail])
   end
 
+  # Structs are made natively, and compared here with those of Elixir's own functions.
+  test "dates, times and decimals are the same in columns, rows and nested values" do
+    :rand.seed(:exsss, {1, 2, 3})
+    epoch = ~D[1970-01-01]
+    # The precision of the parts of a second for each unit.
+    clocks = [seconds: {:second, 1}, ms: {:millisecond, 1_000}, us: {:microsecond, 1_000_000}]
+    many = &Enum.map(1..300, fn _ -> :rand.uniform(&1) end)
+    near = Enum.flat_map(1..100, &[&1, &1, 61 * &1, 86_400 * &1])
+
+    dates = [0, -1, -3_652_059, 2_932_896] ++ many.(2_000_000) ++ Enum.to_list(1..100)
+    decimals = [0, -1, 2 ** 63, -(2 ** 63), 2 ** 64, 10 ** 38 - 1, 1 - 10 ** 38] ++ near
+
+    cases =
+      [
+        {{:date, :days}, dates, &Date.add(epoch, &1)},
+        {{:date, :ms}, Enum.map(dates, &(&1 * 86_400_000)),
+         &Date.add(epoch, div(&1, 86_400_000))},
+        {{:decimal, 38, 2}, decimals,
+         &%Decimal{sign: if(&1 < 0, do: -1, else: 1), coef: abs(&1), exp: -2}},
+        # So far apart that no struct is close to another.
+        {{:timestamp, :us, "UTC"}, Enum.flat_map(1..6, fn _ -> many.(2 * 10 ** 15) end),
+         &DateTime.from_unix!(&1, :microsecond)},
+        {{:decimal, 5, -3}, [7, -7], &%Decimal{sign: div(&1, 7), coef: 7, exp: 3}},
+        {{:time, :ns}, near, & &1},
+        {{:timestamp, :ns, "UTC"}, near, & &1},
+        {{:duration, :us}, near, & &1}
+      ] ++
+        Enum.flat_map(clocks, fn {unit, {name, per_second}} ->
+          day = 86_400 * per_second
+          years = -377_705_116_800 * per_second
+          counts = near ++ many.(per_second) ++ many.(50 * 365 * day)
+
+          counts =
+            counts ++ Enum.map(counts, &(-&1)) ++ [0, years, 253_402_300_800 * per_second - 1]
+
+          [
+            {{:time, unit}, [0, day - 1] ++ many.(day - 1) ++ Enum.filter(near, &(&1 < day)),
+             fn count ->
+               time = DateTime.to_time(DateTime.from_unix!(count, name))
+               Map.update!(time, :microsecond, & &1)
+             end},
+            {{:timestamp, unit, nil}, counts, &DateTime.to_naive(DateTime.from_unix!(&1, name))},
+            {{:timestamp, unit, "UTC"}, counts, &DateTime.from_unix!(&1, name)},
+            {{:timestamp, unit, "Europe/Paris"}, counts, &DateTime.from_unix!(&1, name)}
+          ]
+        end)
+
+    for {type, stored, make} <- cases do
+      stored = Enum.intersperse(stored, nil) ++ stored
+      made = Enum.map(stored, &(&1 && make.(&1)))
+      type = {:nullable, type}
+
+      nested = fn values ->
+        for v <- values,
+            do: %{v: v, l: v && [v, nil, v], f: [v, v], s: %{"in" => v}, r: [%{x: v}]}
+      end
+
+      schema = [
+        v: type,
+        l: {:nullable, {:list, type}},
+        f: {:fixed_size_list, type, 2},
+        s: {:struct, in: type},
+        r: {:list, {:struct, x: type}}
+      ]
+
+      table = Array.from_rows!(nested.(stored), schema: schema)
+      budget = [max_bytes: 100_000_000]
+      column = Array.to_list!(table[:v], budget)
+      # Every field, and the terms without conversions between numbers.
+      assert Enum.all?(Enum.zip(column, made), fn {a, b} -> a === b end), inspect(type)
+      assert Array.to_list!(table[:v], [structs: false] ++ budget) == stored
+
+      strings = Enum.map(nested.(made), &Map.new(&1, fn {k, v} -> {"#{k}", text_keys(v)} end))
+      assert Array.to_rows!(table, budget) === strings
+      columns = Map.new(~w(v l f s r), fn name -> {name, Enum.map(strings, & &1[name])} end)
+      assert Array.to_columns!(table, budget) === columns
+
+      if match?({:nullable, {:date, _}}, type) do
+        atoms = Array.to_rows!(table, [keys: :atoms] ++ budget)
+        assert Enum.map(atoms, & &1.r) === Enum.map(made, &[%{x: &1}])
+      end
+
+      # Structs take as much of the budget as stored values.
+      few = Array.slice!(table, 0, 9)
+
+      fits = fn opts, bytes ->
+        match?({:ok, _}, Array.to_rows(few, [max_bytes: bytes] ++ opts))
+      end
+
+      least = Enum.find(1..20_000//16, &fits.([structs: false], &1))
+      assert fits.([], least) and not fits.([], least - 16)
+    end
+  end
+
+  defp text_keys(list) when is_list(list), do: Enum.map(list, &text_keys/1)
+  defp text_keys(%{x: value}), do: %{"x" => value}
+  defp text_keys(value), do: value
+
+  test "a value without an exact struct is an error wherever it is visible" do
+    for {type, bad, code} <- [
+          {{:date, :days}, 2_932_897, :overflow},
+          {{:date, :days}, -3_652_060, :overflow},
+          {{:date, :ms}, 86_400_001, :invalid_cast},
+          {{:date, :ms}, 2_932_897 * 86_400_000, :overflow},
+          {{:timestamp, :seconds, "UTC"}, 253_402_300_800, :overflow},
+          {{:timestamp, :us, nil}, -2 ** 63, :overflow},
+          {{:timestamp, :ms, nil}, 2 ** 63 - 1, :overflow}
+        ] do
+      rows = [%{id: 1, v: 0, l: [0], s: %{v: 0}}, %{id: 2, v: bad, l: [0, bad], s: %{v: bad}}]
+      schema = [id: :i64, v: type, l: {:list, type}, s: {:struct, v: type}]
+      table = Array.from_rows!(rows, schema: schema)
+
+      for {operation, result} <- [
+            to_rows: Array.to_rows(table),
+            to_columns: Array.to_columns(table),
+            to_columns: Array.to_columns(table, columns: ["l"]),
+            to_list: Array.to_list(table[:v]),
+            to_list: Array.to_list(table[:l]),
+            to_list: Array.to_list(table[:s])
+          ] do
+        assert {:error, %Error{code: ^code, details: details} = error} = result
+        assert details.hint =~ "structs: false"
+        assert error.operation == if(operation == :to_rows, do: :to_list, else: operation)
+      end
+
+      assert Array.to_rows!(table, structs: false, keys: :atoms) == rows
+      assert {:ok, %{"id" => [1, 2]}} = Array.to_columns(table, columns: [:id])
+
+      # Behind a null, the value is not read.
+      hidden = Array.from_list!([true, false])
+
+      masked =
+        Array.evaluate!(
+          Array.from_columns!(k: hidden, s: table[:s]),
+          Vortex.expr(if_else(k, s, nil))
+        )
+
+      zero = %{"v" => hd(Array.to_list!(table[:v] |> Array.slice!(0, 1)))}
+      assert Array.to_list!(masked) == [zero, nil]
+    end
+  end
+
   test "dates are the same however often they repeat" do
     first = -3_652_059
     last = 2_932_896

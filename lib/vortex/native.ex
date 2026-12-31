@@ -74,9 +74,9 @@ defmodule Vortex.Native do
 
   def array_info(_array), do: :erlang.nif_error(:nif_not_loaded)
   def array_at(_array, _index, _budget, _uuid_text), do: :erlang.nif_error(:nif_not_loaded)
-  def array_values(_array, _limits, _uuid_text, _keys), do: :erlang.nif_error(:nif_not_loaded)
+  def array_values(_array, _limits, _structs, _keys), do: :erlang.nif_error(:nif_not_loaded)
 
-  def array_columns(_array, _columns, _limits, _uuid_text),
+  def array_columns(_array, _columns, _limits, _structs),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def writer_open(_path, _schema, _settings), do: :erlang.nif_error(:nif_not_loaded)

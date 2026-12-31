@@ -27,7 +27,7 @@ use vortex::array::{
 };
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::half::f16;
-use vortex::dtype::{DType, NativeDecimalType, NativePType};
+use vortex::dtype::{DType, NativeDecimalType, NativePType, PType};
 use vortex::mask::Mask;
 use vortex::scalar::DecimalValue;
 use vortex::temporal::datetime::AnyTemporal;
@@ -35,6 +35,7 @@ use vortex::temporal::datetime::AnyTemporal;
 use crate::convert::{self, MAX_DEPTH, Style};
 use crate::group::{Cells, Column};
 use crate::local::read_error;
+use crate::structs::{Decimals, Templates, Temporal};
 use crate::{atoms, engine};
 
 /// What `convert::scalar_output` charges for one value.
@@ -53,6 +54,7 @@ const STRING_WINDOW: usize = 128;
 #[derive(Clone, Copy)]
 struct RawAtoms<'s> {
     style: &'s Style,
+    structs: Option<&'s Templates>,
     nil: ERL_NIF_TERM,
     true_: ERL_NIF_TERM,
     false_: ERL_NIF_TERM,
@@ -63,9 +65,10 @@ struct RawAtoms<'s> {
 
 impl<'s> RawAtoms<'s> {
     #[inline]
-    fn get(style: &'s Style) -> Self {
+    fn get(style: &'s Style, structs: Option<&'s Templates>) -> Self {
         Self {
             style,
+            structs,
             nil: atoms::nil().as_c_arg(),
             true_: rustler::types::atom::true_().as_c_arg(),
             false_: rustler::types::atom::false_().as_c_arg(),
@@ -550,9 +553,10 @@ fn append_each<T: Copy>(
     Ok(())
 }
 
-/// Writes the unscaled integers of a decimal column.
+/// Writes the unscaled integers of a decimal column, or its Decimals.
 struct Unscaled<'a, D> {
     env: Env<'a>,
+    structs: Option<Decimals<'a>>,
     /// The smallest and largest value that the precision allows, if `D` holds others.
     range: Option<(D, D)>,
 }
@@ -561,13 +565,18 @@ impl<'a, D: NativeDecimalType> Unscaled<'a, D>
 where
     DecimalValue: From<D>,
 {
-    fn new(env: Env<'a>, array: &DecimalArray) -> Self {
+    fn new(env: Env<'a>, array: &DecimalArray, raw: &RawAtoms) -> Result<Self, Atom> {
         let precision = usize::from(array.decimal_dtype().precision());
         let least = D::MIN_BY_PRECISION.get(precision).copied();
-        Self {
+        let scale = array.decimal_dtype().scale();
+        let structs = raw
+            .structs
+            .map(|templates| Decimals::new(env, templates, scale));
+        Ok(Self {
             env,
+            structs: structs.transpose()?,
             range: least.zip(D::MAX_BY_PRECISION.get(precision).copied()),
-        }
+        })
     }
 
     #[inline]
@@ -579,21 +588,54 @@ where
         {
             return Err(atoms::invalid_format());
         }
-        match <i64 as vortex::dtype::BigCast>::from(value) {
-            Some(value) => Ok(unsafe { enif_make_int64(self.env.as_c_arg(), value) }),
-            None => convert::unscaled_output(self.env, &value.into()).map(|term| term.as_c_arg()),
-        }
+        let raw_env = self.env.as_c_arg();
+        let small = <i64 as vortex::dtype::BigCast>::from(value);
+        let wide = |magnitude| {
+            convert::unscaled_output(self.env, &value.into(), magnitude).map(|term| term.as_c_arg())
+        };
+        let Some(structs) = &self.structs else {
+            return match small {
+                Some(value) => Ok(unsafe { enif_make_int64(raw_env, value) }),
+                None => wide(false),
+            };
+        };
+        let magnitude = match small {
+            Some(value) => unsafe { enif_make_uint64(raw_env, value.unsigned_abs()) },
+            None => wide(true)?,
+        };
+        structs.term(value < D::default(), magnitude)
     }
+}
+
+/// The integers of a temporal column, of 32 or 64 bits. Charges for them, which are values below the extension.
+fn stored_integers(
+    storage: &ArrayRef,
+    budget: &mut usize,
+    depth: usize,
+    ctx: &mut ExecutionCtx,
+) -> Result<PrimitiveArray, Atom> {
+    if depth >= MAX_DEPTH {
+        return Err(atoms::resource_limit());
+    }
+    charge(budget, storage.len() * TERM_BYTES)?;
+    storage
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(read_error)
 }
 
 /// Encodes every element of `array` straight into a BEAM list without allocating intermediate
 /// `Vec<Term>` buffers or concatenating `ChunkedArray` chunks.
+///
+/// With `structs`, dates, times and decimals become copies of them. This fails with `inexact` for
+/// a value that has no exact struct, even if it is below a null that hides it.
 pub fn list_term<'a>(
     env: Env<'a>,
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
     budget: &mut usize,
     style: &Style,
+    structs: Option<&Templates>,
 ) -> Result<Term<'a>, Atom> {
     let len = array.len();
     if len == 0 {
@@ -605,7 +647,7 @@ pub fn list_term<'a>(
     if minimum > *budget {
         return Err(atoms::resource_limit());
     }
-    let raw = RawAtoms::get(style);
+    let raw = RawAtoms::get(style, structs);
     if let Some(list) = repeated_list(env, array, &raw, budget, ctx)? {
         return Ok(list);
     }
@@ -818,7 +860,7 @@ fn prepend_array_to_list(
             Ok(())
         }),
         Canonical::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |D| {
-            let unscaled = Unscaled::<D>::new(env, &array);
+            let unscaled = Unscaled::<D>::new(env, &array, raw)?;
             let values = array.buffer::<D>();
             prepend_each(raw_env, &values, &valid, raw.nil, tail, |v| {
                 unscaled.term(v)
@@ -864,15 +906,36 @@ fn prepend_array_to_list(
             }
             Ok(())
         }
-        Canonical::Extension(array) => prepend_array_to_list(
-            env,
-            array.storage_array(),
-            raw,
-            budget,
-            depth + 1,
-            ctx,
-            tail,
-        ),
+        Canonical::Extension(array) => {
+            let temporal = match raw.structs {
+                Some(templates) => Temporal::new(env, templates, array.ext_dtype(), len)?,
+                None => None,
+            };
+            let storage = array.storage_array();
+            let Some(mut temporal) = temporal else {
+                return prepend_array_to_list(env, storage, raw, budget, depth + 1, ctx, tail);
+            };
+            let counts = stored_integers(storage, budget, depth + 1, ctx)?;
+            if counts.ptype() == PType::I32 {
+                prepend_each(
+                    raw_env,
+                    counts.as_slice::<i32>(),
+                    &valid,
+                    raw.nil,
+                    tail,
+                    |v| temporal.term(v.into()),
+                )
+            } else {
+                prepend_each(
+                    raw_env,
+                    counts.as_slice::<i64>(),
+                    &valid,
+                    raw.nil,
+                    tail,
+                    |v| temporal.term(v),
+                )
+            }
+        }
         Canonical::Struct(array) => {
             let ncols = array.names().len();
             let mut keys = Vec::with_capacity(ncols);
@@ -1156,7 +1219,7 @@ fn append_raw_terms(
             Ok(())
         }),
         Canonical::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |D| {
-            let unscaled = Unscaled::<D>::new(env, &array);
+            let unscaled = Unscaled::<D>::new(env, &array, raw)?;
             let values = array.buffer::<D>();
             append_each(&values, &valid, raw.nil, out, |v| unscaled.term(v))
         }),
@@ -1197,7 +1260,24 @@ fn append_raw_terms(
             Ok(())
         }
         Canonical::Extension(array) => {
-            append_raw_terms(env, array.storage_array(), raw, budget, depth + 1, ctx, out)
+            let temporal = match raw.structs {
+                Some(templates) => Temporal::new(env, templates, array.ext_dtype(), len)?,
+                None => None,
+            };
+            let storage = array.storage_array();
+            let Some(mut temporal) = temporal else {
+                return append_raw_terms(env, storage, raw, budget, depth + 1, ctx, out);
+            };
+            let counts = stored_integers(storage, budget, depth + 1, ctx)?;
+            if counts.ptype() == PType::I32 {
+                append_each(counts.as_slice::<i32>(), &valid, raw.nil, out, |v| {
+                    temporal.term(v.into())
+                })
+            } else {
+                append_each(counts.as_slice::<i64>(), &valid, raw.nil, out, |v| {
+                    temporal.term(v)
+                })
+            }
         }
         Canonical::Struct(array) => {
             let ncols = array.names().len();

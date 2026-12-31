@@ -32,6 +32,7 @@ mod scan;
 pub mod selection;
 mod sparse;
 mod stats;
+mod structs;
 mod sums;
 mod text;
 mod writer;

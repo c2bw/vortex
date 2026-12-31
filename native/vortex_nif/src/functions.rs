@@ -950,7 +950,7 @@ impl<F: Fn(i64) -> VortexResult<Span>> Offsets<F> {
 
 /// Year, month and day of a day count from 1970-01-01 in the proleptic Gregorian calendar.
 #[inline]
-fn civil(days: i64) -> (i64, i64, i64) {
+pub fn civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::convert::Style;
 use crate::request::{caught, guarded};
+use crate::structs::Templates;
 use rustler::{Atom, Encoder, Env, ResourceArc, Term};
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
@@ -212,38 +213,61 @@ fn array_values(
     env: Env<'_>,
     array: ResourceArc<Array>,
     limits: (usize, usize),
-    uuid_text: bool,
+    structs: Option<Templates>,
     keys: HashMap<String, Atom>,
-) -> Result<Term<'_>, Atom> {
+) -> Result<(Term<'_>, bool), Atom> {
     caught(|| {
         if array.0.len() > limits.0 || array.0.len() > limits.1 / 32 {
             return Err(atoms::resource_limit());
         }
         let mut budget = limits.1;
         let mut ctx = request::executor()?.session.create_execution_ctx();
-        let style = Style { uuid_text, keys };
-        values(env, &array.0, &style, &mut budget, &mut ctx)
+        let style = Style {
+            uuid_text: structs.is_some(),
+            keys,
+        };
+        values(
+            env,
+            &array.0,
+            &style,
+            structs.as_ref(),
+            &mut budget,
+            &mut ctx,
+        )
     })
 }
 
-/// Encodes each element of `array` into a BEAM list, charging `budget` for every term.
+/// Encodes each element of `array` into a BEAM list, charging `budget` for every term. Also says
+/// whether dates, times and decimals are structs. If not, Elixir has to make them.
 fn values<'a>(
     env: Env<'a>,
     array: &ArrayRef,
     style: &Style,
+    structs: Option<&Templates>,
     budget: &mut usize,
     ctx: &mut ExecutionCtx,
-) -> Result<Term<'a>, Atom> {
+) -> Result<(Term<'a>, bool), Atom> {
     let array = resolve_lazy(array, ctx)?;
-    let mut remaining = *budget;
-    match crate::output::list_term(env, &array, ctx, &mut remaining, style) {
-        Ok(list) => {
+    let mut encode = |structs: Option<&Templates>| {
+        let mut remaining = *budget;
+        let list = crate::output::list_term(env, &array, ctx, &mut remaining, style, structs)?;
+        Ok((list, remaining))
+    };
+    let mut made = structs.is_some();
+    let mut result = encode(structs);
+    if made && result.as_ref().is_err_and(|code| *code == atoms::inexact()) {
+        // Elixir skips such a value if it is below a null, and says what is wrong if not.
+        made = false;
+        result = encode(None);
+    }
+    match result {
+        Ok((list, remaining)) => {
             *budget = remaining;
-            Ok(list)
+            Ok((list, made))
         }
         // The columnar pass also charges values below null parents, so the exact pass decides.
         Err(code) if code == atoms::resource_limit() => {
-            crate::output::probe_list(env, &array, style, budget, 0, ctx)
+            crate::output::probe_list(env, &array, style, budget, 0, ctx).map(|list| (list, false))
         }
         Err(code) => Err(code),
     }
@@ -258,7 +282,7 @@ fn array_columns<'a>(
     array: ResourceArc<Array>,
     selected: Option<Vec<String>>,
     limits: (usize, usize),
-    uuid_text: bool,
+    structs: Option<Templates>,
 ) -> Result<Term<'a>, Atom> {
     caught(|| {
         let fields = engine::schema_fields(array.0.dtype()).ok_or_else(atoms::unsupported_type)?;
@@ -287,14 +311,15 @@ fn array_columns<'a>(
         let mut budget = limits.1;
         let mut ctx = request::executor()?.session.create_execution_ctx();
         let style = Style {
-            uuid_text,
+            uuid_text: structs.is_some(),
             ..Style::default()
         };
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
             let child = field(&array.0, &name)?;
-            let encoded = values(env, &child, &style, &mut budget, &mut ctx)?;
-            columns.push((name, encoded));
+            let (encoded, made) =
+                values(env, &child, &style, structs.as_ref(), &mut budget, &mut ctx)?;
+            columns.push((name, encoded, made));
         }
         Ok(columns.encode(env))
     })

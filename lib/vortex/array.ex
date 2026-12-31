@@ -590,10 +590,23 @@ defmodule Vortex.Array do
   defp to_terms(array, dtype, keys, opts) do
     {limits, opts} = Options.limits!(opts, structs: true)
 
-    Native.array_values(array.reference, limits, opts[:structs] != false, keys)
+    Native.array_values(array.reference, limits, templates(opts), keys)
     |> Error.translate(:to_list)
     |> Error.limited(limits, array.length)
-    |> structs({:list, dtype}, opts, :to_list)
+    |> case do
+      {:ok, {values, true}} -> {:ok, values}
+      {:ok, {values, false}} -> structs({:ok, values}, {:list, dtype}, opts, :to_list)
+      error -> error
+    end
+  end
+
+  # What the native library copies to make structs, or nil for stored values.
+  defp templates(opts) do
+    case opts[:structs] do
+      false -> nil
+      true -> DType.templates()
+      _ -> raise ArgumentError, ":structs must be a boolean"
+    end
   end
 
   @doc "Copies an array into BEAM terms or raises a typed error."
@@ -655,16 +668,14 @@ defmodule Vortex.Array do
 
     case DType.fields(dtype(array)) do
       dtype_fields when is_list(dtype_fields) ->
-        with {:ok, pairs} <-
-               Native.array_columns(array.reference, columns, limits, opts[:structs] != false)
+        with {:ok, columns} <-
+               Native.array_columns(array.reference, columns, limits, templates(opts))
                |> Error.translate(:to_columns)
                |> Error.limited(limits, array.length) do
-          if opts[:structs] == false do
-            {:ok, Map.new(pairs)}
-          else
-            fields = for {name, dtype} <- dtype_fields, do: {name, {:list, dtype}}
-            structs({:ok, Map.new(pairs)}, {:columns, fields}, opts, :to_columns)
-          end
+          stored = for {name, _values, false} <- columns, into: MapSet.new(), do: name
+          columns = Map.new(columns, fn {name, values, _made} -> {name, values} end)
+          fields = for {name, dtype} <- dtype_fields, name in stored, do: {name, {:list, dtype}}
+          structs({:ok, columns}, {:struct, fields}, opts, :to_columns)
         end
 
       _ ->
