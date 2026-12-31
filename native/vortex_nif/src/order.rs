@@ -44,7 +44,7 @@ use vortex::session::VortexSession;
 
 use crate::compact::{
     compact, compact_gathered, compact_slice, compact_sparse, compact_validity, decoded_bytes,
-    decodes_within,
+    decodes_within, referenced_by,
 };
 use crate::crew::Crew;
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_float, from_signed};
@@ -1004,13 +1004,7 @@ fn gather_text(array: ArrayRef, crew: &Crew, ctx: &mut ExecutionCtx) -> Result<A
         .and_then(|validity| validity.execute_mask(rows, ctx))
         .map_err(read_error)?;
     let stored: u64 = text.data_buffers().iter().map(|b| b.len() as u64).sum();
-    let referenced: u64 = text
-        .views()
-        .iter()
-        .enumerate()
-        .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
-        .map(|(_, view)| u64::from(view.len()))
-        .sum();
+    let referenced = referenced_by(text.views(), &valid);
     // Rows that share their text, as those of a dictionary do, would take more memory. The
     // positions in a view have 32 bits.
     if referenced > stored.min(u64::from(u32::MAX)) || referenced > LONG_TEXT * rows as u64 {

@@ -16,7 +16,7 @@ use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::struct_::StructDataParts;
 use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
-use vortex::array::arrays::varbinview::VarBinViewDataParts;
+use vortex::array::arrays::varbinview::{BinaryView, VarBinViewDataParts};
 use vortex::array::arrays::{
     BoolArray, Constant, DecimalArray, Dict, ExtensionArray, FixedSizeListArray, List, ListView,
     ListViewArray, PrimitiveArray, StructArray, VarBin, VarBinArray, VarBinView, VarBinViewArray,
@@ -30,6 +30,7 @@ use vortex::encodings::fsst::{FSST, FSSTArrayExt, FSSTArraySlotsExt};
 use vortex::encodings::sequence::Sequence;
 use vortex::encodings::zstd::Zstd;
 use vortex::error::VortexResult;
+use vortex::mask::Mask;
 use vortex::session::VortexSession;
 
 /// Results smaller than this are returned as they are.
@@ -115,11 +116,7 @@ pub(crate) fn compact_cut(
     Ok(smaller.then_some((compacted, bytes)))
 }
 
-/// Whether compaction can release enough memory to be worth trying.
-pub fn is_sparse(array: &ArrayRef) -> bool {
-    is_sparse_with_bytes(array, array.nbytes())
-}
-
+/// Whether compaction can release enough of the `retained` bytes to be worth trying.
 #[inline]
 pub(crate) fn is_sparse_with_bytes(array: &ArrayRef, retained: u64) -> bool {
     retained >= MIN_RETAINED_BYTES
@@ -447,13 +444,16 @@ fn referenced(text: &VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResult<u6
         .as_ref()
         .validity()?
         .execute_mask(text.as_ref().len(), ctx)?;
-    Ok(text
-        .views()
-        .iter()
-        .enumerate()
+    Ok(referenced_by(text.views(), &valid))
+}
+
+/// `referenced` of the `valid` ones of some views.
+pub fn referenced_by(views: &[BinaryView], valid: &Mask) -> u64 {
+    let views = views.iter().enumerate();
+    views
         .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
         .map(|(_, view)| u64::from(view.len()))
-        .sum())
+        .sum()
 }
 
 /// Rows that repeat values, such as those of a dictionary, share payloads. Writing every payload
