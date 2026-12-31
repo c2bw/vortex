@@ -2735,7 +2735,13 @@ impl Aggregate {
             }
             return Ok(0);
         }
-        let column = columns[*input].as_ref().ok_or_else(atoms::internal)?;
+        let Some(column) = &columns[*input] else {
+            let array = arrays.get(*input).ok_or_else(atoms::internal)?;
+            return match (text_dictionaries(array), groups) {
+                (Some(parts), None) => self.update_dictionaries(*input, parts, &chosen, ctx),
+                _ => Err(atoms::internal()),
+            };
+        };
         let valid = &(&column.valid & &chosen);
         match &mut self.state {
             State::Integers(accs) => match groups {
@@ -2961,6 +2967,41 @@ impl Aggregate {
             State::Count(_) | State::Picked(_) | State::SharedSamples(_) => {
                 return Err(atoms::internal());
             }
+        }
+        Ok(held)
+    }
+
+    /// Adds a batch of text without keys, of which each part may have a dictionary. Neither
+    /// extremes nor distinct values depend on how often a value is there.
+    fn update_dictionaries(
+        &mut self,
+        input: usize,
+        parts: Vec<ArrayRef>,
+        chosen: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<i64, Atom> {
+        let mut columns: Vec<Option<Column>> = (0..=input).map(|_| None).collect();
+        let (mut held, mut start) = (0, 0);
+        for part in parts {
+            let rows = chosen.slice(start..start + part.len());
+            start += part.len();
+            let (column, rows) = match dictionary(&part) {
+                Some(dict) => {
+                    let used = used_values(&dict, Some(&rows), ctx)?;
+                    (Column::read(dict.values().clone(), ctx)?, used)
+                }
+                None => (Column::read(part, ctx)?, rows),
+            };
+            columns[input] = Some(column);
+            let inputs = Inputs {
+                columns: &columns,
+                arrays: &[],
+                masks: &[],
+                distinct: Some(&rows),
+                compacted: &[],
+                rows: rows.len(),
+            };
+            held += self.update(inputs, None, ctx)?;
         }
         Ok(held)
     }
@@ -4365,12 +4406,12 @@ impl Groups {
         let mut filters: Vec<usize> = self.aggregates.iter().filter_map(|a| a.filter).collect();
         filters.sort_unstable();
         filters.dedup();
-        // Sums of floats are only merged if there is nothing else, as they always were.
+        // Sums of floats are only merged if there are no texts and the like, as they always were.
         let integer = matches!(self.index, Index::Fixed(ref index) if index.dense_eligible)
-            && self
-                .aggregates
-                .iter()
-                .all(|aggregate| is_o1_order_insensitive(&aggregate.state));
+            && self.aggregates.iter().all(|aggregate| {
+                is_o1_order_insensitive(&aggregate.state)
+                    && !matches!(aggregate.state, State::Bytes(_))
+            });
         Needs {
             keys: self.keys,
             columns,
@@ -4801,6 +4842,10 @@ impl Needs {
             return Ok(prepared);
         }
         for &input in &self.columns {
+            // Without keys, only the values of dictionaries are read.
+            if self.keys == 0 && text_dictionaries(&prepared.arrays[input]).is_some() {
+                continue;
+            }
             columns[input] = Some(Column::read(prepared.arrays[input].clone(), ctx)?);
         }
         for &filter in &self.filters {
@@ -5140,15 +5185,37 @@ fn is_o1_order_insensitive(state: &State) -> bool {
             | State::Decimals(..)
             | State::Fixed(_)
             | State::Wide(_)
+            | State::Bytes(_)
             | State::Moments(_)
     )
 }
 
-/// The dictionary of a column of text or bytes, if there is one that is not longer than the column.
-fn dictionary<'a>(array: &'a ArrayRef, spec: &DistinctTaskSpec) -> Option<ArrayView<'a, Dict>> {
-    array.as_opt::<Dict>().filter(|dict| {
-        matches!(spec.target, SharedDistinct::Bytes(_)) && dict.values().len() <= array.len()
-    })
+/// The dictionary of a column, if there is one that is not longer than the column.
+fn dictionary(array: &ArrayRef) -> Option<ArrayView<'_, Dict>> {
+    let dict = array.as_opt::<Dict>();
+    dict.filter(|dict| dict.values().len() <= array.len())
+}
+
+/// The same for a column that a distinct count reads, if it is worth reading for its type.
+fn distinct_dictionary<'a>(
+    array: &'a ArrayRef,
+    spec: &DistinctTaskSpec,
+) -> Option<ArrayView<'a, Dict>> {
+    dictionary(array).filter(|_| matches!(spec.target, SharedDistinct::Bytes(_)))
+}
+
+/// The parts of a column of text or bytes, if any of them has a dictionary.
+fn text_dictionaries(array: &ArrayRef) -> Option<Vec<ArrayRef>> {
+    if !matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        return None;
+    }
+    if dictionary(array).is_some() {
+        return Some(vec![array.clone()]);
+    }
+    let chunked = array.as_opt::<Chunked>()?;
+    let chunks = ChunkedArraySlotsExt::chunks(chunked);
+    let coded = chunks.iter().any(|chunk| dictionary(chunk).is_some());
+    coded.then(|| chunks.iter().map(|chunk| (*chunk).clone()).collect())
 }
 
 /// The values of a dictionary that some of the `chosen` rows have.
@@ -5384,7 +5451,7 @@ fn scan_group(
                                     arrays.iter().map(|_| None).collect();
                                 for spec in distinct_specs.iter() {
                                     if columns[spec.input].is_none()
-                                        && dictionary(&arrays[spec.input], spec).is_none()
+                                        && distinct_dictionary(&arrays[spec.input], spec).is_none()
                                     {
                                         columns[spec.input] = Some(Column::read(
                                             arrays[spec.input].clone(),
@@ -5396,6 +5463,7 @@ fn scan_group(
                                     if tmpl.needs_column
                                         && let Some((input, _)) = &tmpl.input
                                         && columns[*input].is_none()
+                                        && text_dictionaries(&arrays[*input]).is_none()
                                     {
                                         columns[*input] =
                                             Some(Column::read(arrays[*input].clone(), &mut ctx)?);
@@ -5427,7 +5495,7 @@ fn scan_group(
                                     let array = &arrays[spec.input];
                                     let values;
                                     let (column, valid) = if let Some(dict) =
-                                        dictionary(array, spec)
+                                        distinct_dictionary(array, spec)
                                     {
                                         let used = used_values(&dict, chosen, &mut ctx)?;
                                         values = Column::read(dict.values().clone(), &mut ctx)?;

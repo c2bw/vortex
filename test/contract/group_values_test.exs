@@ -245,4 +245,116 @@ defmodule Vortex.GroupValuesTest do
       end
     end
   end
+
+  describe "text with dictionaries" do
+    test "gives the same extremes and distinct counts", %{tmp_dir: dir} do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      rows =
+        for id <- 0..8_999 do
+          # The extremes of `text` are in rows without `on`, or few of the others.
+          text = Enum.random([nil, "", "b", "kind #{div(id, 3_000)}", "a longer text, kind é"])
+          text = if id in [5, 6_011], do: "zzz #{id}", else: text
+
+          %{
+            id: id,
+            on: Enum.random([true, false, nil]) && id not in [5, 6_011],
+            text: text,
+            bytes: text && text <> <<255>>,
+            mixed: if(id < 3_000, do: text, else: "unique text with the number #{id}"),
+            never: nil,
+            val: id / 8
+          }
+        end
+
+      text = {:nullable, :utf8}
+
+      schema = [
+        id: :i64,
+        on: {:nullable, :bool},
+        text: text,
+        bytes: {:nullable, :binary},
+        mixed: text,
+        never: text,
+        val: :f64
+      ]
+
+      table = Array.from_rows!(rows, schema: schema)
+      file = open(table, dir, chunk_rows: 3_000)
+      read = Vortex.collect!(file)
+      # Without a dictionary somewhere, this would test nothing.
+      assert inspect(Array.tree(read), limit: :infinity) =~ "dict"
+      on = [where: Vortex.expr(on)]
+
+      for source <- [file, dataset(table, dir), read, table, Array.slice!(read, 2_500, 6_000)] do
+        kept =
+          if match?(%Array{length: 6_000}, source),
+            do: Enum.slice(rows, 2_500, 6_000),
+            else: rows
+
+        aggregate =
+          if is_struct(source, Array), do: &Array.aggregate!/2, else: &Vortex.aggregate!/2
+
+        for column <- [:text, :bytes, :mixed, :never], beside <- [[], [first: {:first, :id}]] do
+          values = for row <- kept, value = row[column], do: value
+          chosen = for row <- kept, row.on, value = row[column], do: value
+          least = &Enum.min(&1, fn -> nil end)
+          most = &Enum.max(&1, fn -> nil end)
+
+          asked = [
+            min: {:min, column},
+            max: {:max, column},
+            distinct: {:count_distinct, column},
+            min_on: {:min, column, on},
+            max_on: {:max, column, on},
+            distinct_on: {:count_distinct, column, on},
+            count: {:count, column},
+            sum: {:sum, :val}
+          ]
+
+          wanted = %{
+            min: least.(values),
+            max: most.(values),
+            distinct: values |> Enum.uniq() |> length(),
+            min_on: least.(chosen),
+            max_on: most.(chosen),
+            distinct_on: chosen |> Enum.uniq() |> length(),
+            count: length(values),
+            sum: kept |> Enum.map(& &1.val) |> Enum.sum()
+          }
+
+          found = source |> aggregate.(asked ++ beside) |> Map.delete(:first)
+          assert found == wanted
+
+          for {name, spec} <- Keyword.drop(asked, [:sum]) do
+            assert aggregate.(source, [{name, spec}]) == %{name => wanted[name]}
+          end
+        end
+
+        groups = Enum.group_by(kept, & &1.on)
+
+        by =
+          if is_struct(source, Array), do: &Array.group_by!/3, else: &Vortex.group_by!/3
+
+        found = source |> by.(:on, low: {:min, :mixed}, high: {:max, :mixed}) |> Array.to_rows!()
+
+        for %{"on" => value, "low" => low, "high" => high} <- found do
+          texts = for row <- groups[value], row.mixed, do: row.mixed
+          assert {low, high} == {Enum.min(texts), Enum.max(texts)}
+        end
+      end
+    end
+
+    test "still keeps long extremes and distinct values within :max_bytes", %{tmp_dir: dir} do
+      texts = for row <- 1..4_000, do: String.duplicate("#{rem(row, 5)}", 10_000)
+      file = open(Array.from_columns!(t: texts), dir)
+
+      assert %{t: "4" <> _} = Vortex.aggregate!(file, [t: {:max, :t}], max_bytes: 20_000)
+
+      for operation <- [:max, :count_distinct] do
+        assert {:error, %Error{code: :resource_limit}} =
+                 Vortex.aggregate(file, [t: {operation, :t}], max_bytes: 5_000)
+      end
+    end
+  end
 end
