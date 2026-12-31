@@ -250,6 +250,16 @@ defmodule Vortex.Telemetry do
   end
 
   @doc false
+  # For several requests at once, whose counts cannot be told apart. Take what `transfers/1` returns
+  # before the first, and pass it on from one `transferred/4` to the next, so that every request is
+  # counted once, though perhaps with another one that ran beside it.
+  def transfers(client), do: if(has_handlers?(@transfer_event), do: snapshot(client))
+
+  @doc false
+  def transferred(client, operation, before, outcome),
+    do: emit_transfer(client, operation, before, outcome)
+
+  @doc false
   def admission_rejected(operation, scope) when scope in [:session, :runtime] do
     if has_handlers?(@admission_rejected_event) do
       :telemetry.execute(
@@ -332,12 +342,12 @@ defmodule Vortex.Telemetry do
     end
   end
 
-  defp emit_transfer(_client, _operation, nil, _outcome), do: :ok
+  defp emit_transfer(_client, _operation, nil, _outcome), do: nil
 
   defp emit_transfer(client, operation, before, outcome) do
     case snapshot(client) do
       nil ->
-        :ok
+        nil
 
       after_stats ->
         attempts = max(after_stats.requests - before.requests, 0)
@@ -352,7 +362,7 @@ defmodule Vortex.Telemetry do
           )
         end
 
-        :ok
+        after_stats
     end
   end
 

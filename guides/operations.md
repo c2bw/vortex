@@ -95,9 +95,14 @@ and deletes it automatically on completion, error, cancellation or owner exit.
   `min(bytes, part_size * upload_concurrency)` for multipart uploads (by default at most
   64 MiB, and 32 MiB with the default part size) or `bytes` for single-PUT uploads below
   `:multipart_threshold`.
-- **Partitioned writes** (`:partition_by`) upload up to 8 files at once. Their upload RAM
-  together is at most 64 MiB, or that of one upload if it takes more. All staged files are on
-  disk before the first is uploaded.
+- **Partitioned writes** (`:partition_by`) upload up to 8 files at once, and files above
+  `:multipart_threshold` one by one. Their upload RAM together is at most 64 MiB, or that of one
+  upload if it takes more. All staged files are on disk before the first is uploaded. A write
+  takes more than one job at a time only while a job is free and nobody waits, and never where
+  `:max_queued` of its session or `:max_queued_jobs` is below 16.
+- **Slow connections**: uploads of one client that run at the same time slow each other down. The
+  client's `:request_timeout` counts the time of each one only by its share, so an upload that
+  fits alone also fits beside others.
 - **Orphan cleanup**: if the OS process terminates abruptly (`SIGKILL`), call
   `Vortex.Storage.cleanup_staging/1` on the configured staging directory at startup. It
   removes only orphaned `.vortex-stage-*` entries that are not owned by an active upload
@@ -180,7 +185,7 @@ after the deadline.
 | `Vortex.stream!/2` | `:timeout` for each batch, from the demand to its delivery, however many files it goes through. The time the consumer takes does not count. Optional `:total_timeout` bounds the whole enumeration from the first demand |
 | `Writer.append/3` | Per call: accepted into the writer |
 | `Writer.finish/2` | Footer, file sync, publication and directory sync |
-| `Vortex.write/3`, `Writer.write_stream/3` | `:timeout` applies to each append, to finishing and to an upload separately, since a producer may take any time |
+| `Vortex.write/3`, `Writer.write_stream/3` | `:timeout` applies to each append, to finishing and to an upload separately, since a producer may take any time. With `:partition_by`, up to 8 files are finished or sent at once and slow each other down, so each may take `:timeout` times the number of files that share it. An upload in parts is sent alone |
 | `Vortex.Storage` calls | The call, with its retries and the pauses between them |
 | `Vortex.Array` functions, conversions | None. They work on data in memory and run to their end |
 

@@ -984,7 +984,9 @@ defmodule Vortex do
   ## Options
 
   `:schema`, `:missing`, `:overwrite`, `:compression`, `:metadata` and the others of `Vortex.Writer.open/3`,
-  or of `Vortex.Storage.write/4` for an object, and `:timeout`. Use `Vortex.Writer.write_stream/3`
+  or of `Vortex.Storage.write/4` for an object, and `:timeout`. With `:partition_by`, files that are
+  finished or sent at the same time each get `:timeout` times their number, at most 8, because
+  they slow each other down. Use `Vortex.Writer.write_stream/3`
   to get the size of the written file.
   """
   @spec write(

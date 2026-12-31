@@ -327,7 +327,10 @@ defmodule Vortex.Storage do
         opts = local ++ [timeout: staged.timeout, durability: :none, session: client.session]
 
         with {:ok, summary} <- Vortex.Writer.write_stream(staged.path, batches, opts),
-             do: publish_stage(staged, summary)
+             do:
+               Vortex.Telemetry.with_storage(client, :write, fn ->
+                 publish_stage(staged, summary)
+               end)
       after
         close_stage(staged)
       end
@@ -350,8 +353,8 @@ defmodule Vortex.Storage do
   def close_stage(%{stage: stage}), do: Native.storage_stage_close(stage)
 
   @doc false
-  # The most bytes that `publish_stage/2` keeps in memory for a file of `bytes`.
-  def buffer_bytes(%{settings: settings}, bytes), do: upload_bytes(settings, bytes)
+  # Whether `publish_stage/2` sends a file of `bytes` with a single request.
+  def single_request?(%{settings: {_, threshold, _, _, _, _, _}}, bytes), do: bytes <= threshold
 
   @doc false
   def publish_stage(%{client: client, key: key} = staged, %{rows: rows, bytes: bytes}) do
@@ -361,12 +364,10 @@ defmodule Vortex.Storage do
     if is_integer(max_staging_bytes) and bytes > max_staging_bytes do
       {:error, Error.new(:resource_limit, :write)}
     else
-      Vortex.Telemetry.with_storage(client, :write, fn ->
-        submit =
-          &Native.storage_publish_stage(client.reference, key, file, staged.settings, &1, &2)
+      submit =
+        &Native.storage_publish_stage(client.reference, key, file, staged.settings, &1, &2)
 
-        client |> publish(staged.timeout, staged.settings, submit) |> Error.at(key)
-      end)
+      client |> publish(staged.timeout, staged.settings, submit) |> Error.at(key)
     end
   end
 

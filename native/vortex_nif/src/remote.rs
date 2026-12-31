@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, Fuse, Shared, WeakShared};
 use futures::{FutureExt, StreamExt};
 use object_store::aws::{AmazonS3Builder, AwsCredential, S3ConditionalPut};
-use object_store::client::{CredentialProvider, HttpClient, HttpConnector};
+use object_store::client::{
+    CredentialProvider, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+    HttpResponse, HttpService,
+};
 use object_store::path::Path;
 use object_store::{
     ClientOptions, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
@@ -184,11 +187,64 @@ impl Storage {
 }
 
 #[derive(Clone, Debug)]
-struct NoRedirect(Client);
+struct Connector(Arc<StoreClient>);
 
-impl HttpConnector for NoRedirect {
+impl HttpConnector for Connector {
     fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(self.0.clone()))
+        Ok(HttpClient::new(StoreService(self.0.clone())))
+    }
+}
+
+/// Sends the requests of an S3 client, none of which follows a redirect.
+#[derive(Debug)]
+struct StoreClient {
+    client: Client,
+    /// Has no time limit of its own, see `upload`.
+    uploads: Client,
+    timeout: Duration,
+    uploading: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct StoreService(Arc<StoreClient>);
+
+#[async_trait::async_trait]
+impl HttpService for StoreService {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if request.method() == reqwest::Method::PUT {
+            self.0.upload(request).await
+        } else {
+            HttpService::call(&self.0.client, request).await
+        }
+    }
+}
+
+impl StoreClient {
+    /// Uploads that run at the same time share the connection, so each takes longer than alone.
+    /// The time that passes counts for each of them only by its share.
+    async fn upload(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        struct Uploading<'a>(&'a AtomicUsize);
+        impl Drop for Uploading<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.uploading.fetch_add(1, Ordering::Relaxed);
+        let _uploading = Uploading(&self.uploading);
+        let expired = async {
+            let mut left = self.timeout;
+            while !left.is_zero() {
+                let step = left.min(Duration::from_millis(50));
+                let started = tokio::time::Instant::now();
+                tokio::time::sleep(step).await;
+                let running = self.uploading.load(Ordering::Relaxed).max(1);
+                left = left.saturating_sub(started.elapsed() / running as u32);
+            }
+        };
+        tokio::select! {
+            response = HttpService::call(&self.uploads, request) => response,
+            _ = expired => Err(HttpError::new(HttpErrorKind::Timeout, Failure::Temporary)),
+        }
     }
 }
 
@@ -234,18 +290,27 @@ fn new_storage(
         value.set_sensitive(true);
         defaults.append(name, value);
     }
-    let client = Client::builder()
-        .default_headers(defaults)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
+    let builder = || {
+        Client::builder()
+            .default_headers(defaults.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(duration.min(Duration::from_secs(5)))
+            .https_only(!allow_http)
+    };
+    let client = builder()
         .timeout(duration)
-        .connect_timeout(duration.min(Duration::from_secs(5)))
-        .https_only(!allow_http)
         .build()
         .map_err(|_| atoms::io())?;
 
     let requests = Arc::new(AtomicU64::new(0));
     let store = if let Some((bucket, region, access, secret, token)) = s3 {
+        let connector = Connector(Arc::new(StoreClient {
+            client: client.clone(),
+            uploads: builder().build().map_err(|_| atoms::io())?,
+            timeout: duration,
+            uploading: AtomicUsize::new(0),
+        }));
         let credentials = Arc::new(Credentials::new(access, secret, token)?);
         let builder = AmazonS3Builder::new()
             .with_bucket_name(&bucket)
@@ -261,7 +326,7 @@ fn new_storage(
                 max_retries: 0,
                 ..Default::default()
             })
-            .with_http_connector(NoRedirect(client.clone()));
+            .with_http_connector(connector);
         let store = builder.build().map_err(|_| atoms::io())?;
         Store::S3(Arc::new(S3::new(
             store,

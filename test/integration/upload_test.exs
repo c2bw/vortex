@@ -146,6 +146,69 @@ defmodule Vortex.UploadTest do
       assert %{storage_clients: _, active_jobs: 0} = Vortex.Runtime.stats()
     end
 
+    test "gives each file its time on a shared connection", %{server: server} = context do
+      S3Server.fault(server, shared_link())
+
+      # Each takes about 200 ms alone and 1.6 s beside the others.
+      batch =
+        Array.from_columns!(
+          a: numbers(16 * @mib),
+          k: Array.from_buffer!(keys(8, 16 * @mib), :i64)
+        )
+
+      opts = [partition_by: :k, compression: :none, timeout: 1_000]
+      assert :ok = Vortex.write(context.destination, batch, opts)
+      assert length(context.keys.()) == 8
+
+      # Files in parts are sent one by one.
+      S3Server.reset(server)
+      opts = [multipart_threshold: 0, part_size: @part, overwrite: true] ++ opts
+      batch = Array.slice!(batch, 0, div(Array.length(batch), 2))
+      assert :ok = Vortex.write(context.destination, batch, opts)
+
+      steps = for %{kind: kind} <- S3Server.log(server), kind in [:create, :complete], do: kind
+      assert steps == List.flatten(List.duplicate([:create, :complete], 8))
+
+      # The limit of the client for each request allows for its other uploads as well.
+      client = S3Server.client(server, request_timeout: 1_000)
+      batch = numbers(20 * @mib)
+      assert {:ok, _} = write(client, "parts.vortex", batch, timeout: 10_000)
+
+      S3Server.fault(server, &if(&1.kind in [:put, :part], do: {:wait, 5_000}))
+
+      assert {:error, %Error{code: :io}} =
+               write(client, "parts.vortex", numbers(8), overwrite: true)
+    end
+
+    test "reports each request once", %{server: server} = context do
+      S3Server.fault(server, &if(&1.kind == :put, do: {:wait, 30}))
+      parent = self()
+      id = {__MODULE__, :transfers}
+
+      :telemetry.attach(
+        id,
+        [:vortex, :storage, :transfer],
+        fn _, measured, metadata, _ -> send(parent, {:transfer, self(), measured, metadata}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      assert :ok = Vortex.write(context.destination, [id: 1..16, k: 1..16], partition_by: :k)
+
+      attempts =
+        Stream.repeatedly(fn ->
+          receive do
+            {:transfer, ^parent, %{attempts: count}, %{operation: :write, outcome: :ok}} -> count
+          after
+            0 -> nil
+          end
+        end)
+        |> Enum.take_while(& &1)
+
+      assert Enum.sum(attempts) == length(S3Server.log(server))
+      assert S3Server.most(server).put > 1
+    end
+
     test "keeps the memory of its uploads bounded", %{server: server} = context do
       S3Server.fault(server, &if(&1.kind in [:put, :part], do: {:wait, 100}))
       column = numbers(48 * @mib)
@@ -200,6 +263,20 @@ defmodule Vortex.UploadTest do
       Process.sleep(400)
       assert length(S3Server.log(server)) == sent
       assert Vortex.Runtime.stats().active_jobs == 0
+    end
+  end
+
+  # About 9 MB/s for all uploads together.
+  defp shared_link do
+    {:ok, link} = Agent.start_link(fn -> nil end)
+
+    fn request ->
+      if request.kind in [:put, :part] do
+        for _ <- 1..div(request.size, 100_000)//1,
+            do: Agent.get(link, fn _ -> Process.sleep(10) end, :infinity)
+      end
+
+      nil
     end
   end
 

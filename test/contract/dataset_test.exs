@@ -723,6 +723,25 @@ defmodule Vortex.DatasetTest do
       end
     end
 
+    test "does not turn away another write in a session without a queue", %{tmp_dir: dir} do
+      table = Array.from_columns!(id: 1..20_000, k: Enum.map(1..20_000, &rem(&1, 40)))
+
+      for {jobs, queued, writers} <- [{2, 0, 2}, {4, 0, 4}, {8, 0, 2}, {4, 3, 6}, {2, 16, 8}],
+          round <- 1..3 do
+        {:ok, session} = Vortex.Session.new(max_active_jobs: jobs, max_queued: queued)
+
+        results =
+          1..writers
+          |> Enum.map(fn writer ->
+            base = Path.join(dir, "#{jobs}-#{queued}-#{round}-#{writer}")
+            Task.async(fn -> Vortex.write(base, table, partition_by: :k, session: session) end)
+          end)
+          |> Task.await_many(60_000)
+
+        assert Enum.uniq(results) == [:ok]
+      end
+    end
+
     test "reports the first file that fails, whatever else fails", %{tmp_dir: dir} do
       base = Path.join(dir, "first")
       for k <- [23, 25, 40, 41], do: File.mkdir_p!(Path.join(base, "k=#{k}/part-0.vortex/x"))

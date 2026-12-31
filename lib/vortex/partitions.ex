@@ -4,7 +4,20 @@ defmodule Vortex.Partitions do
   # back as columns. Every file stays open until the data ends, so rows may come in any order.
   # Raises errors, which `Vortex.write/3` returns.
 
-  alias Vortex.{Array, Dataset, DType, Error, Expr, Native, Options, Request, Storage, Writer}
+  alias Vortex.{
+    Array,
+    Dataset,
+    DType,
+    Error,
+    Expr,
+    Native,
+    Options,
+    Request,
+    Session,
+    Storage,
+    Telemetry,
+    Writer
+  }
 
   @enforce_keys [:destination, :name, :keys, :most, :opts, :timeout, :files]
   defstruct @enforce_keys
@@ -186,7 +199,7 @@ defmodule Vortex.Partitions do
 
   # The most files that are finished and uploaded at the same time.
   @window 8
-  # The most bytes that their uploads keep in memory, unless a single one takes more. A single
+  # The most bytes of files that are uploaded at the same time, which are all in memory. A single
   # request can take as much.
   @upload_bytes 64 * 1024 * 1024
 
@@ -194,17 +207,24 @@ defmodule Vortex.Partitions do
   # store, several at a time. They start in a fixed order. When one fails, only files before it
   # still go on, so that the error is always that of the first file that fails. Then the published
   # files are taken back where possible.
+  #
+  # A write can always go on with one job at a time. It takes more only where that cannot turn
+  # away other requests, such as those of another write.
   defp finish!(state) do
     files = state.files |> :ets.tab2list() |> Enum.sort() |> Enum.with_index()
 
-    session =
+    {client, session} =
       case state.destination do
-        {:object, client, _prefix} -> client.session
-        _path -> state.opts[:session]
+        {:object, client, _prefix} -> {client, client.session}
+        _path -> {nil, state.opts[:session]}
       end
 
-    # More would only wait in the queue of the session, or be turned away.
-    window = if session, do: min(@window, session.max_active_jobs), else: @window
+    window =
+      cond do
+        not Session.spare?(session) -> 1
+        session -> min(@window, session.max_active_jobs)
+        true -> @window
+      end
 
     run =
       go(%{
@@ -216,7 +236,10 @@ defmodule Vortex.Partitions do
         published: [],
         unknown: [],
         failed: [],
-        timeout: state.timeout
+        timeout: state.timeout,
+        session: session,
+        client: client,
+        transfers: client && Telemetry.transfers(client)
       })
 
     if run.failed == [] do
@@ -240,7 +263,7 @@ defmodule Vortex.Partitions do
       nil ->
         {ref, result} = await(run.running)
         {{step, file}, running} = Map.pop!(run.running, ref)
-        go(done(%{run | running: running}, step, file, result))
+        go(%{run | running: running} |> transferred(step, result) |> done(step, file, result))
     end
   end
 
@@ -249,9 +272,8 @@ defmodule Vortex.Partitions do
     # An atom is greater than every index.
     failed = run.failed |> Enum.map(fn {file, _} -> file.index end) |> Enum.min(fn -> :none end)
     running = Map.values(run.running)
-    uploads = for {:upload, file} <- running, do: file.buffer
-    free = if uploads == [], do: :all, else: @upload_bytes - Enum.sum(uploads)
-    upload = Enum.find(run.upload, &(&1.index < failed and &1.buffer <= free))
+    uploads = for {:upload, file} <- running, do: file
+    upload = Enum.find(run.upload, &(&1.index < failed and fits?(&1, uploads)))
     finish = List.first(run.finish)
 
     cond do
@@ -261,11 +283,33 @@ defmodule Vortex.Partitions do
       length(running) - length(uploads) >= run.finishing -> nil
       true -> {:finish, finish}
     end
+    |> then(fn next -> if running == [] or room?(run, next), do: next end)
+  end
+
+  defp room?(_run, nil), do: false
+  defp room?(run, _next), do: Session.room?(run.session, map_size(run.running))
+
+  # An upload in parts already sends several at once, and has the connection to itself.
+  defp fits?(_file, []), do: true
+
+  defp fits?(file, uploads) do
+    Enum.all?([file | uploads], & &1.single?) and
+      Enum.sum(Enum.map([file | uploads], & &1.summary.bytes)) <= @upload_bytes
+  end
+
+  # Files that share the processors, the disk or the connection each take longer. Together they
+  # may take as long as one after the other.
+  defp timeout(_run, :upload, %{single?: false} = file), do: file.staged.timeout
+
+  defp timeout(run, _step, _file) do
+    files = map_size(run.running) + length(run.finish) + length(run.upload)
+    run.timeout * min(run.window, files)
   end
 
   # The process that writes the files owns them, also while a task waits for them.
   defp start(run, step, file) do
-    {owner, timeout} = {self(), run.timeout}
+    {owner, timeout} = {self(), timeout(run, step, file)}
+    file = Map.put_new(file, :until, Request.deadline(run.timeout))
 
     file =
       if step == :finish,
@@ -277,8 +321,8 @@ defmodule Vortex.Partitions do
         Request.owned_by(owner)
 
         case step do
-          :finish -> Writer.finish(file.writer, timeout: timeout)
-          :upload -> Storage.publish_stage(file.staged, file.summary)
+          :finish -> Writer.finish(file.writer, timeout: min(timeout, 3_600_000))
+          :upload -> Storage.publish_stage(%{file.staged | timeout: timeout}, file.summary)
         end
       end)
 
@@ -298,11 +342,17 @@ defmodule Vortex.Partitions do
     end
   end
 
+  # Reports the requests since the last time, which may include some of the uploads still running.
+  defp transferred(%{transfers: before} = run, :upload, {outcome, _}) when before != nil,
+    do: %{run | transfers: Telemetry.transferred(run.client, :write, before, outcome)}
+
+  defp transferred(run, _step, _result), do: run
+
   defp done(run, :finish, file, {:ok, summary}) do
-    file = Map.put(file, :summary, summary)
+    file = file |> Map.put(:summary, summary) |> Map.delete(:until)
 
     if file.staged do
-      file = Map.put(file, :buffer, Storage.buffer_bytes(file.staged, summary.bytes))
+      file = Map.put(file, :single?, Storage.single_request?(file.staged, summary.bytes))
       %{run | upload: Enum.sort_by([file | run.upload], & &1.index)}
     else
       %{run | published: [file | run.published]}
@@ -315,11 +365,25 @@ defmodule Vortex.Partitions do
   # once one of those is done, with fewer at a time.
   defp done(%{running: running} = run, step, file, {:error, %Error{code: :busy}})
        when running != %{} do
-    run = Map.update!(run, step, fn files -> Enum.sort_by([file | files], & &1.index) end)
-    %{run | window: map_size(running)}
+    %{requeue(run, step, file) | window: map_size(running)}
   end
 
-  defp done(run, _step, file, {:error, error} = result) do
+  defp done(run, step, file, {:error, error} = result) do
+    # Alone, it was turned away by others, perhaps by jobs that they took to be faster. Those end
+    # soon. In a small queue there are none, and it fails at once like any other request.
+    if error.code == :busy and not is_map_key(error.details, :queued) and
+         Session.spare?(run.session) and Request.remaining(file.until) != :expired do
+      Process.sleep(10)
+      requeue(run, step, file)
+    else
+      failed(run, file, error, result)
+    end
+  end
+
+  defp requeue(run, step, file),
+    do: Map.update!(run, step, fn files -> Enum.sort_by([file | files], & &1.index) end)
+
+  defp failed(run, file, error, result) do
     {:error, named} = Error.at(result, file.path)
     run = %{run | failed: [{file, named} | run.failed]}
 

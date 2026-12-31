@@ -122,6 +122,34 @@ defmodule Vortex.Session do
   def validate!(%__MODULE__{} = session), do: session
   def validate!(_), do: raise(ArgumentError, "expected a Vortex.Session or nil for :session")
 
+  # An operation takes more than one job at a time only where this many requests may wait. In a
+  # smaller queue, its jobs could take the place of a request that then is turned away.
+  @spare 16
+
+  @doc false
+  def spare?(session) do
+    {:ok, {_queued, most, _workers}} = Native.runtime_limits()
+    most >= @spare and (session == nil or session.max_queued >= @spare)
+  end
+
+  @doc false
+  # Whether an operation with `running` jobs may take another one only to be faster: when a place
+  # is free and nobody waits for it.
+  def room?(session, running) do
+    {:ok, {queued, _most, _workers}} = Native.runtime_limits()
+    {:ok, active} = Native.active_jobs()
+
+    spare?(session) and queued == 0 and max(active, running) < @runtime_cap and
+      session_room?(session, running)
+  end
+
+  defp session_room?(nil, _running), do: true
+
+  defp session_room?(session, running) do
+    {active, queued} = Native.limiter_stats(session.limiter)
+    queued == 0 and max(active, running) < session.max_active_jobs
+  end
+
   @doc false
   # Admits a request made by the calling process on behalf of `owner`, waiting up to
   # `timeout` ms. Returns a release function, or an error code. A wait leaves its reply in
