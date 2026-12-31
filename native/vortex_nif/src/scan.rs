@@ -3,7 +3,7 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use rustler::sys::{
@@ -24,6 +24,7 @@ use crate::compact::compact_sparse_with_bytes;
 use crate::expr::{Compiler, Failure};
 use crate::local::{File, engine_error, read_error};
 use crate::selection::Selection;
+use crate::shared_reads::Readers;
 use crate::splits::{Ahead, Splits};
 use crate::{EncodedArray, atoms, convert, engine, nesting, request, stats};
 
@@ -140,7 +141,7 @@ impl Plan {
     pub fn dtype(&self) -> &vortex::dtype::DType {
         self.projection.dtype()
     }
-    pub fn lease(&self) -> Result<std::sync::Arc<VortexFile>, Atom> {
+    pub fn lease(&self) -> Result<Arc<VortexFile>, Atom> {
         self.file.lease()
     }
 
@@ -235,13 +236,22 @@ impl Plan {
         count_only: bool,
         max_splits_in_flight: Option<usize>,
     ) -> Result<SendableArrayStream, Atom> {
+        // A lease outlives the close of its file, whose readers are gone then.
+        let reader = match self.file.readers() {
+            Ok(readers) => readers.get(),
+            Err(_) => file.layout_reader(),
+        };
+        let nothing = count_only.then(|| {
+            let fields = std::iter::empty::<(String, BoundExpression)>();
+            bound_pack(fields, Nullability::NonNullable)
+        });
         engine::scan_stream(
             file,
+            reader.map_err(read_error)?,
             self.filter.as_ref(),
-            &self.projection,
+            nothing.as_ref().unwrap_or(&self.projection),
             range,
             self.limit,
-            count_only,
             max_splits_in_flight,
         )
         .map_err(engine_error)
@@ -252,11 +262,12 @@ impl Plan {
     /// The splits that a cursor reads, and what bounds how far it goes ahead.
     fn blocks(
         &self,
-        file: &VortexFile,
+        readers: &Arc<Readers>,
         max_rows: usize,
         max_bytes: u64,
         prefetch: usize,
     ) -> Result<(Splits<Block>, Pace), Atom> {
+        let file = readers.file();
         let split_bytes = self.file.split_bytes(file)?.max(1);
         let within = |bytes: u64, most: usize| -> usize {
             (bytes / split_bytes).clamp(1, most as u64) as usize
@@ -293,32 +304,40 @@ impl Plan {
             remote_bytes: (remote && self.filter.is_none()).then_some(remote_bytes),
         };
 
-        let range = self.range.clone().unwrap_or(0..file.row_count());
-        if self.limit == Some(0) || range.is_empty() {
-            return Ok((Splits::empty(file), pace));
-        }
+        let range = match (self.limit, &self.range) {
+            (Some(0), _) => 0..0,
+            (_, Some(range)) => range.clone(),
+            _ => 0..file.row_count(),
+        };
         let projection = self.projection.clone();
         let filter = self.filter.as_ref();
         let limit = self.limit.unwrap_or(u64::MAX);
         let session = filter.is_some().then(|| file.session().clone());
-        let splits = Splits::new(file, filter, projection, range, ahead, move |mut batch| {
-            if batch.len() as u64 > limit {
-                batch = batch.slice(0..limit as usize)?;
-            }
-            // Filtered rows may keep far more memory alive than they need, and they are decoded
-            // here, on the workers. Others are decoded as they are taken, or those that wait
-            // could take much more memory than their part of the file.
-            match &session {
-                Some(session) => {
-                    let (batch, bytes) = compact_sparse_with_bytes(session, batch)?;
-                    Block::new(batch, bytes, max_bytes).settled(max_rows, max_bytes, session)
+        let splits = Splits::new(
+            readers,
+            filter,
+            projection,
+            range,
+            ahead,
+            move |mut batch| {
+                if batch.len() as u64 > limit {
+                    batch = batch.slice(0..limit as usize)?;
                 }
-                None => {
-                    let bytes = batch.nbytes();
-                    Ok(Block::new(batch, bytes, max_bytes))
+                // Filtered rows may keep far more memory alive than they need, and they are decoded
+                // here, on the workers. Others are decoded as they are taken, or those that wait
+                // could take much more memory than their part of the file.
+                match &session {
+                    Some(session) => {
+                        let (batch, bytes) = compact_sparse_with_bytes(session, batch)?;
+                        Block::new(batch, bytes, max_bytes).settled(max_rows, max_bytes, session)
+                    }
+                    None => {
+                        let bytes = batch.nbytes();
+                        Ok(Block::new(batch, bytes, max_bytes))
+                    }
                 }
-            }
-        });
+            },
+        );
         Ok((splits, pace))
     }
 }
@@ -490,13 +509,13 @@ fn file_take_prepared(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let splits = file.take_splits;
-    let file = file.lease()?;
+    let readers = file.readers()?;
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
         let t0 = request::trace_spans().then(std::time::Instant::now);
         let session = &request::executor()?.session;
         let (array, nbytes) = engine::file_take_with_cancel_with_nbytes(
             session,
-            &file,
+            &readers,
             &selection.0,
             limits,
             splits,
@@ -522,11 +541,11 @@ fn scan_collect(
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
-    let lease = plan.file.lease()?;
+    let readers = plan.file.readers()?;
     request::submit(env, owner, timeout, async move {
         let t0 = request::trace_spans().then(std::time::Instant::now);
         let (array, nbytes) = engine::scan_collect_with_nbytes(
-            &lease,
+            &readers,
             plan.filter.as_ref(),
             &plan.projection,
             plan.range.as_ref(),
@@ -552,10 +571,10 @@ fn scan_count(
     owner: LocalPid,
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
-    let lease = plan.file.lease()?;
+    let readers = plan.file.readers()?;
     request::submit(env, owner, timeout, async move {
-        engine::scan_count(
-            &lease,
+        engine::count_rows(
+            &readers,
             plan.filter.as_ref(),
             plan.range.as_ref(),
             plan.limit,
@@ -575,14 +594,15 @@ fn file_take(
     timeout: u64,
 ) -> Result<ResourceArc<request::Job>, Atom> {
     let splits = file.take_splits;
-    let file = file.lease()?;
+    let readers = file.readers()?;
     let indices = decode_indices_fast(indices, limits)?;
     request::submit_cancellable(env, owner, timeout, |cancelled| async move {
-        let selection = Selection::new(indices, file.row_count(), limits).map_err(engine_error)?;
+        let selection =
+            Selection::new(indices, readers.file().row_count(), limits).map_err(engine_error)?;
         let session = &request::executor()?.session;
         let (array, nbytes) = engine::file_take_with_cancel_with_nbytes(
             session,
-            &file,
+            &readers,
             &selection,
             limits,
             splits,
@@ -877,14 +897,14 @@ fn open_cursor(
         return Err(atoms::resource_limit());
     }
     let owner = env.pid();
-    let lease = plan.file.lease()?;
-    let (splits, pace) = plan.blocks(&lease, batch_size, max_bytes, prefetch)?;
+    let readers = plan.file.readers()?;
+    let (splits, pace) = plan.blocks(&readers, batch_size, max_bytes, prefetch)?;
     let stream = BatchStream {
         splits,
         pace,
         left: plan.limit.unwrap_or(u64::MAX),
         limited: plan.limit.is_some(),
-        session: lease.session().clone(),
+        session: readers.file().session().clone(),
         tail: None,
     };
     let stream = BatchSource::new(stream, prefetch, batch_size, max_bytes)?;

@@ -469,7 +469,6 @@ defmodule Vortex.StorageTest do
       hosts = for i <- 0..19_999, do: "host-#{rem(i * 7, 501)}"
       bytes = Array.to_binary!(Array.from_columns!([{"host", hosts}]))
       server = RangeServer.start(bytes)
-      on_exit(fn -> RangeServer.stop(server) end)
       {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
       file = Vortex.open!(Storage.object(client, "hosts.vortex"))
 

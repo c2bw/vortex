@@ -11,11 +11,11 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileReadAt;
 use vortex::session::VortexSession;
 
-use crate::shared_reads::{CountedReader, CountedSegments, Reads, Slot};
+use crate::shared_reads::{CountedReader, CountedSegments, Readers, Reads};
 use crate::{atoms, convert, engine, request, stats};
 
 pub struct File {
-    inner: Arc<Slot>,
+    inner: Mutex<Option<Arc<Readers>>>,
     /// Reads the bytes of the file itself, for what the query engine does not read.
     reader: Mutex<Option<Arc<dyn VortexReadAt>>>,
     dtype: vortex::dtype::DType,
@@ -59,12 +59,17 @@ impl File {
             split_bytes: OnceLock::new(),
             take_splits,
             _tracked: stats::Tracked::new(stats::Kind::File),
-            inner: reads.share(inner),
+            inner: Mutex::new(Some(reads.share(inner))),
             reader: Mutex::new(Some(reader)),
         })
     }
 
     pub fn lease(&self) -> Result<Arc<VortexFile>, Atom> {
+        self.readers().map(|readers| readers.file().clone())
+    }
+
+    /// The file with the readers that its queries share.
+    pub fn readers(&self) -> Result<Arc<Readers>, Atom> {
         self.inner
             .lock()
             .map_err(|_| atoms::internal())?

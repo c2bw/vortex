@@ -76,6 +76,7 @@ defmodule Vortex.ReadAheadTest do
     assert {:error, %Error{code: :resource_limit}} = Vortex.collect(plan, max_bytes: 10_000)
   end
 
+  # The servers are linked to the test and end with it.
   describe "from a remote file" do
     setup %{rows: rows} do
       # Eight bytes a row that do not compress, in blocks of 64 KB.
@@ -87,7 +88,6 @@ defmodule Vortex.ReadAheadTest do
         |> Array.to_binary!(compression: :none, chunk_rows: 8_192, chunk_bytes: 65_536)
 
       server = RangeServer.start(bytes)
-      on_exit(fn -> RangeServer.stop(server) end)
       {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
       file = Vortex.open!(Storage.object(client, "ids.vortex"))
       %{server: server, client: client, remote: file, ids: ids}
@@ -128,7 +128,6 @@ defmodule Vortex.ReadAheadTest do
         |> Array.to_binary!(compression: :none, chunk_rows: 131_072, chunk_bytes: 1_048_576)
 
       server = RangeServer.start(bytes)
-      on_exit(fn -> RangeServer.stop(server) end)
       {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
       file = Vortex.open!(Storage.object(client, "numbers.vortex"))
       RangeServer.fault(server, {:barrier, self(), :held})

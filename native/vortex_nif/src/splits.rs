@@ -14,12 +14,14 @@ use futures::stream::FuturesOrdered;
 use vortex::array::ArrayRef;
 use vortex::error::VortexResult;
 use vortex::expr::BoundExpression;
-use vortex::file::VortexFile;
 use vortex::io::runtime::{Handle, Task};
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::LayoutReaderRef;
 use vortex::layout::scan::repeated_scan::{RepeatedScan, ScanTasks};
 use vortex::layout::scan::scan_builder::{ScanBuilder, referenced_field_masks};
 use vortex::layout::scan::split_by::SplitBy;
+
+use crate::shared_reads::Readers;
 
 /// How far a scan goes ahead of its consumer, in splits.
 #[derive(Clone, Copy, Debug)]
@@ -34,15 +36,62 @@ pub struct Ahead {
     pub known: usize,
 }
 
-type Prepared<T> = (RepeatedScan<T>, Vec<u64>);
+type Map<T> = Arc<dyn Fn(ArrayRef) -> VortexResult<T> + Send + Sync>;
+
+/// What is read, and by which readers.
+struct Plan<T> {
+    readers: Arc<Readers>,
+    filter: Option<BoundExpression>,
+    projection: BoundExpression,
+    range: Range<u64>,
+    map: Map<T>,
+    /// Where splits start and end.
+    bounds: Arc<[u64]>,
+    scan: Option<(LayoutReaderRef, RepeatedScan<T>)>,
+}
+
+impl<T: Send + 'static> Plan<T> {
+    /// Finds the splits. This and `build` walk the layout, which can take long in a wide file.
+    fn split(&mut self) -> VortexResult<()> {
+        let fields = referenced_field_masks(&self.projection, self.filter.as_ref())?;
+        let reader = self.readers.get()?;
+        self.bounds = SplitBy::default()
+            .splits(reader.as_ref(), &self.range, &fields)?
+            .into();
+        Ok(())
+    }
+
+    fn build(&mut self, splits: Range<usize>) -> VortexResult<ScanTasks<T>> {
+        let rows = self.bounds[splits.start]..self.bounds[splits.end];
+        let reader = self.readers.get()?;
+        // The old readers keep the dictionaries of all blocks so far.
+        if !matches!(&self.scan, Some((old, _)) if Arc::ptr_eq(old, &reader)) {
+            self.scan = None;
+            let map = self.map.clone();
+            let session = self.readers.file().session().clone();
+            let scan = ScanBuilder::new(session, reader.clone())
+                .with_projection(self.projection.clone())
+                .with_some_filter(self.filter.clone())
+                .with_row_range(self.range.clone())
+                .with_natural_splits(self.bounds.clone())
+                .map(move |rows| map(rows))
+                .prepare()?;
+            self.scan = Some((reader, scan));
+        }
+        match &self.scan {
+            Some((_, scan)) => scan.execute(Some(rows)),
+            None => Ok(Vec::new()),
+        }
+    }
+}
 
 /// The splits of one scan, in order.
 pub struct Splits<T: Send + 'static> {
     handle: Handle,
-    prepare: Option<Box<dyn FnOnce() -> VortexResult<Prepared<T>> + Send>>,
-    scan: Option<Arc<RepeatedScan<T>>>,
-    /// Where splits start and end, and how many have been built.
-    bounds: Vec<u64>,
+    /// `None` when all splits are built.
+    plan: Option<Box<Plan<T>>>,
+    /// How many splits there are, once that is known, and how many have been built.
+    count: Option<usize>,
     built: usize,
     /// Each group of splits evaluates the filter on dictionaries and zone maps once, so the groups
     /// of a filtered scan grow. Otherwise they are as small as they can be.
@@ -56,62 +105,36 @@ pub struct Splits<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> Splits<T> {
-    /// Scans the rows of `range`, which is not empty. `map` runs on the workers.
+    /// Scans the rows of `range`, if there are any. `map` runs on the workers.
     pub fn new(
-        file: &VortexFile,
+        readers: &Arc<Readers>,
         filter: Option<&BoundExpression>,
         projection: BoundExpression,
         range: Range<u64>,
         ahead: Ahead,
         map: impl Fn(ArrayRef) -> VortexResult<T> + Send + Sync + 'static,
     ) -> Self {
-        let filtered = filter.is_some();
-        let (file, filter) = (file.clone(), filter.cloned());
-        let handle = file.session().handle();
-        let prepare = move || {
-            let reader = file.layout_reader()?;
-            let fields = referenced_field_masks(&projection, filter.as_ref())?;
-            let bounds = SplitBy::default().splits(reader.as_ref(), &range, &fields)?;
-            let scan = ScanBuilder::new(file.session().clone(), reader)
-                .with_projection(projection)
-                .with_some_filter(filter)
-                .with_row_range(range)
-                .with_natural_splits(bounds.clone().into())
-                .map(map)
-                .prepare()?;
-            Ok((scan, bounds))
+        let plan = Plan {
+            readers: readers.clone(),
+            filter: filter.cloned(),
+            projection,
+            map: Arc::new(map),
+            bounds: Arc::default(),
+            scan: None,
+            range: range.clone(),
         };
         Self {
-            handle,
-            prepare: Some(Box::new(prepare)),
-            scan: None,
-            bounds: Vec::new(),
+            handle: readers.file().session().handle(),
+            plan: (!range.is_empty()).then(|| Box::new(plan)),
+            count: None,
             built: 0,
-            filtered,
+            filtered: filter.is_some(),
             group: 0,
             waiting: VecDeque::new(),
             running: FuturesOrdered::new(),
             now: ahead.first.clamp(1, ahead.most.max(1)),
             most: ahead.most.max(1),
             known: ahead.known.max(1),
-        }
-    }
-
-    /// A scan of no rows.
-    pub fn empty(file: &VortexFile) -> Self {
-        Self {
-            handle: file.session().handle(),
-            prepare: None,
-            scan: None,
-            bounds: Vec::new(),
-            built: 0,
-            filtered: false,
-            group: 0,
-            waiting: VecDeque::new(),
-            running: FuturesOrdered::new(),
-            now: 1,
-            most: 1,
-            known: 1,
         }
     }
 
@@ -128,8 +151,7 @@ impl<T: Send + 'static> Splits<T> {
 
     /// Forgets the rest of the scan, and cancels what runs.
     pub fn stop(&mut self) {
-        self.prepare = None;
-        self.scan = None;
+        self.plan = None;
         self.waiting.clear();
         self.running = FuturesOrdered::new();
     }
@@ -159,45 +181,34 @@ impl<T: Send + 'static> Splits<T> {
     }
 
     async fn start(&mut self) -> VortexResult<()> {
-        // Walking the layout can take long in a wide file, so it is a task of its own, and so is
-        // building splits.
-        if let Some(prepare) = self.prepare.take() {
-            let first = self.now + self.known.max(self.now);
-            let task = move || {
-                let (scan, bounds) = prepare()?;
-                let count = first.min(bounds.len().saturating_sub(1));
-                let splits = scan.execute(Some(bounds[0]..bounds[count]))?;
-                VortexResult::Ok((scan, bounds, count, splits))
-            };
-            let (scan, bounds, count, splits) = self.handle.spawn_cpu(task).await?;
-            self.scan = Some(Arc::new(scan));
-            self.bounds = bounds;
-            self.built = count;
-            self.group = count;
-            self.waiting.extend(splits);
-        }
         loop {
-            let left = self.bounds.len().saturating_sub(self.built + 1);
             let free = self.now.saturating_sub(self.running.len());
             // At least one stays known: neighbors often share a block, which is read once if both
             // ask for it by the time it is there.
             let known = self.known.max(self.now);
-            let wanted = free + known.div_ceil(2);
-            if let Some(scan) = &self.scan
-                && left > 0
-                && self.waiting.len() < wanted
+            if self.waiting.len() < free + known.div_ceil(2)
+                && let Some(mut plan) = self.plan.take()
             {
-                let mut count = free + known - self.waiting.len();
+                let mut wanted = free + known - self.waiting.len();
                 if self.filtered {
-                    count = count.max(self.group.saturating_mul(2));
+                    wanted = wanted.max(self.group.saturating_mul(2));
                 }
-                let count = count.min(left);
-                self.group = count;
-                let rows = self.bounds[self.built]..self.bounds[self.built + count];
-                self.built += count;
-                let scan = scan.clone();
-                let build = move || scan.execute(Some(rows));
-                self.waiting.extend(self.handle.spawn_cpu(build).await?);
+                let (count, built) = (self.count, self.built);
+                let task = move || {
+                    if count.is_none() {
+                        plan.split()?;
+                    }
+                    let count = plan.bounds.len().saturating_sub(1);
+                    let end = built.saturating_add(wanted).min(count);
+                    let splits = plan.build(built..end)?;
+                    VortexResult::Ok((plan, count, end, splits))
+                };
+                let (plan, count, end, splits) = self.handle.spawn_cpu(task).await?;
+                self.count = Some(count);
+                self.group = end - self.built;
+                self.built = end;
+                self.waiting.extend(splits);
+                self.plan = (end < count).then_some(plan);
                 continue;
             }
             for split in self.waiting.drain(..free.min(self.waiting.len())) {

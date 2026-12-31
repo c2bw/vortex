@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use futures::stream::BoxStream;
@@ -17,6 +18,8 @@ use vortex::error::{VortexError, VortexResult};
 use vortex::expr::{BoundExpression, bound::pack as bound_pack, col, gt_eq, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile, VortexWriteOptions};
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::LayoutReaderRef;
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -25,6 +28,7 @@ use crate::compact::{
     compact, compact_cut, compact_sparse_with_bytes, decodes_within, is_sparse_with_bytes,
 };
 use crate::selection::Selection;
+use crate::shared_reads::Readers;
 use crate::splits::{Ahead, Splits};
 
 #[derive(Debug)]
@@ -55,7 +59,6 @@ pub async fn open_path(session: &VortexSession, path: &Path) -> VortexResult<Vor
     session
         .open_options()
         .without_segment_cache()
-        .with_layout_reader_cache()
         .open_path(path)
         .await
 }
@@ -67,7 +70,6 @@ pub fn open_buffer(
     session
         .open_options()
         .without_segment_cache()
-        .with_layout_reader_cache()
         .open_buffer(bytes)
 }
 
@@ -350,32 +352,22 @@ pub fn split_bytes(file: &VortexFile) -> VortexResult<u64> {
 /// while `collect_bounded` enforces row/byte limits and cancellation.
 pub fn scan_stream(
     file: &VortexFile,
+    reader: LayoutReaderRef,
     filter: Option<&BoundExpression>,
     projection: &BoundExpression,
     range: Option<&Range<u64>>,
     limit: Option<u64>,
-    count_only: bool,
     max_splits_in_flight: Option<usize>,
 ) -> Result<SendableArrayStream, EngineError> {
-    let projection = if count_only {
-        bound_pack(
-            std::iter::empty::<(String, BoundExpression)>(),
-            Nullability::NonNullable,
-        )
-    } else {
-        projection.clone()
-    };
     if limit == Some(0) || range.is_some_and(Range::is_empty) || file.row_count() == 0 {
         return Ok(ArrayStreamExt::boxed(ArrayStreamAdapter::new(
             projection.dtype().clone(),
             futures::stream::empty(),
         )));
     }
-    let mut builder = file
-        .scan()
-        .map_err(EngineError::Vortex)?
+    let mut builder = ScanBuilder::new(file.session().clone(), reader)
         .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new))
-        .with_projection(projection)
+        .with_projection(projection.clone())
         .with_some_filter(filter.cloned())
         .with_some_limit(limit);
     if let Some(range) = range {
@@ -395,7 +387,8 @@ pub async fn scan_collect(
     limit: Option<u64>,
     limits: (u64, u64),
 ) -> Result<ArrayRef, EngineError> {
-    scan_collect_with_nbytes(file, filter, projection, range, limit, limits)
+    let readers = Readers::new(Arc::new(file.clone()));
+    scan_collect_with_nbytes(&readers, filter, projection, range, limit, limits)
         .await
         .map(|(array, _)| array)
 }
@@ -404,13 +397,14 @@ pub async fn scan_collect(
 /// Fuses sparse compaction and `nbytes()` calculation directly into `ScanBuilder::map` so both
 /// run in parallel on the scan's split worker tasks.
 pub async fn scan_collect_with_nbytes(
-    file: &VortexFile,
+    readers: &Arc<Readers>,
     filter: Option<&BoundExpression>,
     projection: &BoundExpression,
     range: Option<&Range<u64>>,
     limit: Option<u64>,
     limits: (u64, u64),
 ) -> Result<(ArrayRef, u64), EngineError> {
+    let file = readers.file();
     let dtype = projection.dtype().clone();
     if limit == Some(0) || range.is_some_and(Range::is_empty) || file.row_count() == 0 {
         let empty = ChunkedArray::try_new(Vec::new(), dtype)
@@ -419,7 +413,8 @@ pub async fn scan_collect_with_nbytes(
         return Ok((empty, 0));
     }
     if filter.is_none() && (range.is_some() || limit.is_some()) {
-        let stream = scan_stream(file, None, projection, range, limit, false, None)?;
+        let reader = readers.get().map_err(EngineError::Vortex)?;
+        let stream = scan_stream(file, reader, None, projection, range, limit, None)?;
         let range = range.cloned().unwrap_or(0..file.row_count());
         let wanted = (range.end - range.start).min(limit.unwrap_or(u64::MAX));
         return collect_cut_stream(stream, file, (range.start, wanted), limits.0, limits.1).await;
@@ -427,7 +422,7 @@ pub async fn scan_collect_with_nbytes(
     if let (Some(filter), Some(limit)) = (filter, limit) {
         let range = range.cloned().unwrap_or(0..file.row_count());
         let ahead = ahead_to_limit(limit);
-        let splits = limited_splits(file, filter, projection.clone(), range, limit, ahead);
+        let splits = limited_splits(readers, filter, projection.clone(), range, limit, ahead);
         let session = file.session().clone();
         let stream = futures::stream::try_unfold((splits, limit), move |(mut splits, left)| {
             let session = session.clone();
@@ -447,9 +442,8 @@ pub async fn scan_collect_with_nbytes(
         });
         return collect_sized_stream(stream, dtype, limits.0, limits.1).await;
     }
-    let mut builder = file
-        .scan()
-        .map_err(EngineError::Vortex)?
+    let reader = readers.get().map_err(EngineError::Vortex)?;
+    let mut builder = ScanBuilder::new(file.session().clone(), reader)
         .with_projection(projection.clone())
         .with_some_filter(filter.cloned());
     if let Some(range) = range {
@@ -494,23 +488,30 @@ pub fn splits_for(left: u64, rows: u64) -> usize {
 
 /// The rows that pass a filter, by split, compacted if they are sparse. No split returns more than
 /// `limit`, but all of them together can.
-pub fn limited_splits(
-    file: &VortexFile,
+fn limited_splits(
+    readers: &Arc<Readers>,
     filter: &BoundExpression,
     projection: BoundExpression,
     range: Range<u64>,
     limit: u64,
     ahead: Ahead,
 ) -> Splits<(ArrayRef, u64)> {
-    let session = file.session().clone();
-    Splits::new(file, Some(filter), projection, range, ahead, move |batch| {
-        let batch = if batch.len() as u64 > limit {
-            batch.slice(0..limit as usize)?
-        } else {
-            batch
-        };
-        compact_sparse_with_bytes(&session, batch)
-    })
+    let session = readers.file().session().clone();
+    Splits::new(
+        readers,
+        Some(filter),
+        projection,
+        range,
+        ahead,
+        move |batch| {
+            let batch = if batch.len() as u64 > limit {
+                batch.slice(0..limit as usize)?
+            } else {
+                batch
+            };
+            compact_sparse_with_bytes(&session, batch)
+        },
+    )
 }
 
 /// The first `rows` rows of a batch and their bytes.
@@ -525,13 +526,24 @@ pub fn first_rows(
     compact_sparse_with_bytes(session, batch.slice(0..rows as usize)?)
 }
 
-/// Shared production scan count used by both `scan_count` NIF and Layer B.
+/// The count of the `scan_count` NIF, for Layer B.
 pub async fn scan_count(
     file: &VortexFile,
     filter: Option<&BoundExpression>,
     range: Option<&Range<u64>>,
     limit: Option<u64>,
 ) -> Result<u64, EngineError> {
+    let readers = Readers::new(Arc::new(file.clone()));
+    count_rows(&readers, filter, range, limit).await
+}
+
+pub async fn count_rows(
+    readers: &Arc<Readers>,
+    filter: Option<&BoundExpression>,
+    range: Option<&Range<u64>>,
+    limit: Option<u64>,
+) -> Result<u64, EngineError> {
+    let file = readers.file();
     if limit == Some(0) || range.is_some_and(Range::is_empty) || file.row_count() == 0 {
         return Ok(0);
     }
@@ -547,7 +559,7 @@ pub async fn scan_count(
         let range = range.cloned().unwrap_or(0..file.row_count());
         let ahead = ahead_to_limit(limit);
         let count = |batch: ArrayRef| Ok(batch.len() as u64);
-        let mut splits = Splits::new(file, filter, empty_pack, range, ahead, count);
+        let mut splits = Splits::new(readers, filter, empty_pack, range, ahead, count);
         let mut rows = 0u64;
         while rows < limit
             && let Some(count) = splits.next().await
@@ -558,9 +570,8 @@ pub async fn scan_count(
         }
         return Ok(rows.min(limit));
     }
-    let mut builder = file
-        .scan()
-        .map_err(EngineError::Vortex)?
+    let reader = readers.get().map_err(EngineError::Vortex)?;
+    let mut builder = ScanBuilder::new(file.session().clone(), reader)
         .with_projection(empty_pack)
         .with_some_filter(filter.cloned())
         .with_ordered(false);
@@ -608,7 +619,7 @@ pub async fn file_take_with_cancel(
 ) -> Result<ArrayRef, EngineError> {
     file_take_with_cancel_with_nbytes(
         session,
-        file,
+        &Readers::new(Arc::new(file.clone())),
         selection,
         limits,
         max_splits_in_flight,
@@ -622,13 +633,13 @@ pub async fn file_take_with_cancel(
 /// the exact retained `nbytes()` of the restored array.
 pub async fn file_take_with_cancel_with_nbytes(
     session: &VortexSession,
-    file: &VortexFile,
+    readers: &Readers,
     selection: &Selection,
     limits: (u64, u64),
     max_splits_in_flight: Option<usize>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(ArrayRef, u64), EngineError> {
-    let dtype = file.dtype().clone();
+    let dtype = readers.file().dtype().clone();
     if selection.sorted.is_empty() {
         let empty = ChunkedArray::try_new(Vec::new(), dtype)
             .map(IntoArray::into_array)
@@ -637,8 +648,9 @@ pub async fn file_take_with_cancel_with_nbytes(
     }
     let rows = selection.sorted.clone();
     let all = BoundExpression::new_root(dtype);
+    let reader = readers.get().map_err(EngineError::Vortex)?;
     let (unique, unique_bytes) =
-        rows_at(session, file, all, rows, limits, max_splits_in_flight).await?;
+        read_rows(session, reader, all, rows, limits, max_splits_in_flight).await?;
     selection.restore_with_cancel_with_bytes(session, unique, unique_bytes, limits.1, cancelled)
 }
 
@@ -651,12 +663,30 @@ pub async fn rows_at(
     limits: (u64, u64),
     max_splits_in_flight: Option<usize>,
 ) -> Result<(ArrayRef, u64), EngineError> {
+    let reader = file.layout_reader().map_err(EngineError::Vortex)?;
+    read_rows(
+        session,
+        reader,
+        projection,
+        rows,
+        limits,
+        max_splits_in_flight,
+    )
+    .await
+}
+
+async fn read_rows(
+    session: &VortexSession,
+    reader: LayoutReaderRef,
+    projection: BoundExpression,
+    rows: Buffer<u64>,
+    limits: (u64, u64),
+    max_splits_in_flight: Option<usize>,
+) -> Result<(ArrayRef, u64), EngineError> {
     let dtype = projection.dtype().clone();
     let rows = StrictSortedBuffer::try_new(rows).map_err(|_| EngineError::Internal)?;
     let compact_session = session.clone();
-    let stream = file
-        .scan()
-        .map_err(EngineError::Vortex)?
+    let stream = ScanBuilder::new(session.clone(), reader)
         .with_projection(projection)
         .with_row_indices(rows)
         .with_some_max_splits_in_flight(max_splits_in_flight.and_then(NonZeroUsize::new))
