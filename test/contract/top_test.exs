@@ -303,16 +303,25 @@ defmodule Vortex.TopTest do
     File.write!(path, [head, huge, huge, rest])
   end
 
-  test "reads no blocks that hold none of the best rows", %{tmp_dir: dir} do
+  test "reads no blocks that hold none of the best rows, also over HTTP", %{tmp_dir: dir} do
     path = Path.join(dir, "blocks.vortex")
     write_changed(path, 1..@many, 1_100, @small)
     best = Enum.map(2_200..2_198//-1, &(&1 * 1_000_003))
     keys = [desc: :row, asc: :one]
-    file = Vortex.open!(path)
-    # A smaller file is read as a whole, so the change does show.
-    assert hd(top(file, 3, keys)) == 4_000_000_000_000_000_000
-    Native.test_fault_arm(:small_top)
-    assert top(file, 3, keys) == best
+    server = RangeServer.start(File.read!(path))
+    on_exit(fn -> RangeServer.stop(server) end)
+    client = Storage.new!(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
+
+    for source <- [path, Storage.object(client, "blocks.vortex")] do
+      file = Vortex.open!(source)
+      # A smaller file is read as a whole, so the change does show.
+      assert hd(top(file, 3, keys)) == 4_000_000_000_000_000_000
+      Native.test_fault_arm(:small_top)
+      assert top(file, 3, keys) == best
+      Vortex.close(file)
+    end
+
+    Storage.close(client)
   end
 
   test "reads no small files that hold none of the best rows", %{tmp_dir: dir} do

@@ -3,13 +3,11 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
-use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_buffer::i256;
 use futures::StreamExt;
-use futures::future::{Either, select};
 use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
 use vortex::array::arrays::struct_::StructArrayExt;
@@ -2404,16 +2402,12 @@ fn scan_top(
         || Arc::new(Threshold::new(first)),
         |shared| shared.0.clone(),
     );
-    let thresholds = || Thresholds {
+    let thresholds = Thresholds {
         own: Arc::new(Threshold::new(first)),
-        shared: shared.clone(),
+        shared,
     };
-    let key = threshold_key(&plan).map(|key| (key, thresholds(), thresholds()));
-    let new = {
-        let dtype = plan.dtype().clone();
-        move || Best::new(&dtype, count, descending.clone(), max_bytes)
-    };
-    let mut best = new()?;
+    let key = threshold_key(&plan).map(|key| (key, thresholds));
+    let mut best = Best::new(plan.dtype(), count, descending, max_bytes)?;
     let (plan, late) = match read_late(&plan, &lease, count) {
         Some((plan, rows)) => (plan, Some(rows)),
         None => (plan, None),
@@ -2424,13 +2418,13 @@ fn scan_top(
         let mut ctx = session.create_execution_ctx();
         let rows = plan.rows(&lease);
         let size = rows.end - rows.start;
-        let bounded = key.as_ref().is_some_and(|(_, thresholds, _)| {
+        let bounded = key.as_ref().is_some_and(|(_, thresholds)| {
             thresholds.refresh();
             thresholds.own.bound().is_some()
         });
         // The footer is known already, so this reads nothing.
         if bounded
-            && let Some((key, thresholds, _)) = &key
+            && let Some((key, thresholds)) = &key
             && lease
                 .can_prune_bound(&thresholds.filter(key))
                 .map_err(read_error)?
@@ -2443,31 +2437,13 @@ fn scan_top(
             // The statistics of one block say no more than those of the file.
             size >= sizes.filtered || (bounded && size > sizes.probe)
         };
-        let mut other = new()?;
-        let publish = key.as_ref().map(|(_, thresholds, _)| thresholds);
         match &key {
-            Some((key, thresholds, _)) if enough && !remote => {
+            Some((key, thresholds)) if enough => {
                 let bound = (thresholds, sizes);
                 scan_filtered(&mut best, &plan, key, &lease, bound, &watch, session).await?;
             }
-            // For a filter, every step waits for the one before, so that reading all rows can be
-            // faster, depending on the bandwidth and on the data. The first to be done wins. Each
-            // has a bound of its own: one from the rows before also leaves out equal rows, and
-            // the two are not at the same place.
-            Some((key, _, others)) if enough => {
-                let every = best.scan(&plan, &lease, &rows, publish, &watch, session);
-                let bound = (others, sizes);
-                let some = scan_filtered(&mut other, &plan, key, &lease, bound, &watch, session);
-                let filtered = match select(pin!(every), pin!(some)).await {
-                    Either::Left((done, _)) => done.map(|()| false),
-                    Either::Right((Ok(()), _)) => Ok(true),
-                    Either::Right((Err(_), every)) => every.await.map(|()| false),
-                }?;
-                if filtered {
-                    best = other;
-                }
-            }
             _ => {
+                let publish = key.as_ref().map(|(_, thresholds)| thresholds);
                 best.scan(&plan, &lease, &rows, publish, &watch, session)
                     .await?;
             }
