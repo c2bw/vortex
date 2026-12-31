@@ -807,7 +807,9 @@ fn merge_runs(columns: &[Column], descending: &[bool], all: &[u32]) -> Option<Ve
 
 /// Values below which one thread gathers all columns.
 const GATHERED_ALONE: usize = 262_144;
-/// Texts that one thread copies at once. Fewer are quick to read wherever they are.
+/// Texts below which each is quick to read wherever it is.
+const SCATTERED_TEXTS: usize = 262_144;
+/// Texts that one thread copies at once.
 const COPIED_TEXTS: usize = 65_536;
 /// Bytes of a text, on average, from which it matters little that the next one is elsewhere.
 const LONG_TEXT: u64 = 256;
@@ -865,7 +867,7 @@ fn gather_text(array: ArrayRef, crew: &Crew, ctx: &mut ExecutionCtx) -> Result<A
     let Some(text) = array.as_opt::<VarBinView>() else {
         return Ok(array);
     };
-    if rows < COPIED_TEXTS || text.data_buffers().is_empty() {
+    if rows < SCATTERED_TEXTS || text.data_buffers().is_empty() {
         return Ok(array);
     }
     let valid = array

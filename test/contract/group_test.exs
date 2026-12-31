@@ -616,6 +616,13 @@ defmodule Vortex.GroupTest do
       taken = Array.child!(Array.sort!(taken, desc: :i), "text")
       assert Array.to_list!(taken) == for(n <- 49..0//-1, _ <- 1..1_400, do: Enum.at(texts, n))
 
+      # So many that the text is copied in its new order.
+      many = Array.concat!(List.duplicate(Array.take!(table, 0..(count - 1)), 4))
+      many = Array.child!(Array.sort!(many, desc: :i), "text")
+
+      assert Array.to_list!(many) ==
+               texts |> Enum.reverse() |> Enum.flat_map(&List.duplicate(&1, 4))
+
       # Descending, but with equal rows in their order and nulls last.
       groups = ascending |> Enum.reject(&is_nil(elem(&1, 0))) |> Enum.chunk_by(&elem(&1, 0))
       nulls = Enum.filter(ascending, &is_nil(elem(&1, 0)))
