@@ -537,6 +537,42 @@ defmodule Vortex.GroupTest do
                nil
              ]
     end
+
+    test "of many rows agrees with Elixir, also with ties and nulls" do
+      :rand.seed(:exsss, {4, 5, 6})
+      count = 70_000
+
+      columns = [
+        wide: for(_ <- 1..count, do: :rand.uniform(1_000_000_000) - 500_000_000),
+        few: for(_ <- 1..count, do: if(:rand.uniform(9) > 1, do: :rand.uniform(300))),
+        # Most rows have the same value.
+        same: for(_ <- 1..count, do: max(:rand.uniform(100) - 90, 0)),
+        name: for(_ <- 1..count, do: "name-#{:rand.uniform(200)}"),
+        i: Enum.to_list(1..count)
+      ]
+
+      table = Array.from_columns!(columns)
+      rows = columns |> Keyword.values() |> Enum.zip()
+
+      for {keys, by} <- [
+            {:wide, &elem(&1, 0)},
+            {[desc: :wide], &(-elem(&1, 0))},
+            {[:few, :wide], &{is_nil(elem(&1, 1)), elem(&1, 1), elem(&1, 0)}},
+            {[desc: :same, asc: :few], &{-elem(&1, 2), is_nil(elem(&1, 1)), elem(&1, 1)}},
+            {[:same, :name, :few], &{elem(&1, 2), elem(&1, 3), is_nil(elem(&1, 1)), elem(&1, 1)}},
+            {[:name, :same], &{elem(&1, 3), elem(&1, 2)}}
+          ] do
+        sorted = table |> Array.sort!(keys) |> Array.child!("i") |> Array.to_list!()
+        assert sorted == rows |> Enum.sort_by(by) |> Enum.map(&elem(&1, 4)), inspect(keys)
+      end
+    end
+
+    test "of many rows ends at its deadline" do
+      {:ok, array} = Array.from_buffer(:crypto.strong_rand_bytes(16_000_000), :i64)
+      keys = [asc: Vortex.Expr.root()]
+      assert {:error, %Error{code: :timeout}} = Array.sort_within(array, keys, nil, 1)
+      assert {:ok, _} = Array.sort_within(array, keys, nil, 60_000)
+    end
   end
 
   describe "dates and times" do

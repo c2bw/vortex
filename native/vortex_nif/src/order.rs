@@ -38,14 +38,16 @@ use vortex::scalar::{DecimalValue, Scalar};
 use vortex::session::VortexSession;
 
 use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
+use crate::crew::Crew;
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
 use crate::hooks::{self, Fault};
 use crate::local::{engine_error, read_error};
 use crate::request::{self, Watch, caught, guarded};
 use crate::scan::Plan;
+use crate::sorting::{SPLIT_ROWS, sort_rows, tie_break};
 use crate::{Array, EncodedArray, atoms, convert, engine};
 
-const RADIX_THRESHOLD: usize = 64;
+pub const RADIX_THRESHOLD: usize = 64;
 
 pub fn row_indices(rows: Vec<u64>) -> ArrayRef {
     PrimitiveArray::new(Buffer::from(rows), Validity::NonNullable).into_array()
@@ -129,7 +131,8 @@ fn sort(
             .and_then(|first| compact_slice(&first, &mut ctx))
             .map_err(read_error);
     }
-    let rows = order_columns(&columns, descending, count)?;
+    let crew = Crew::new(request::workers(), watch);
+    let rows = order_with(&columns, descending, count, &crew)?;
     watch.check()?;
     if count < array.len() {
         return pick_rows(array, rows.into_array(), session);
@@ -149,16 +152,22 @@ fn pick_rows(
         .map_err(read_error)
 }
 
-/// Sorts `slice` in-place by `(key, row)` ascending using American Flag MSD radix sort on the
-/// 8 bytes of `key` (byte 7 down to byte 0), falling back to `sort_unstable` for buckets `<= 64`
-/// or when all key bytes match (tie-breaking by `row`). Uses 0 bytes of heap scratch memory and
-/// ~3 KiB of stack per recursion level (max depth 8 = 24 KiB).
-fn radix_sort_u64_u32(slice: &mut [(u64, u32)]) {
+/// Sorts `slice` in-place by `(key, row)` ascending using American Flag MSD radix sort on 8 bits
+/// of `key` at a time, from the highest one that differs, falling back to `sort_unstable` for
+/// buckets `<= 64` or when all keys match (tie-breaking by `row`). Uses 0 bytes of heap scratch
+/// memory and ~3 KiB of stack per recursion level (max depth 8 = 24 KiB).
+pub fn radix_sort_u64_u32(slice: &mut [(u64, u32)]) {
     if slice.len() <= RADIX_THRESHOLD {
         slice.sort_unstable();
         return;
     }
-    msd_radix_pass(slice, 56);
+    if slice.is_sorted() {
+        return;
+    }
+    let first = slice[0].0;
+    let differing = slice.iter().fold(0, |bits, entry| bits | (entry.0 ^ first));
+    let highest = u64::BITS - differing.leading_zeros();
+    msd_radix_pass(slice, highest.saturating_sub(8));
 }
 
 fn msd_radix_pass(slice: &mut [(u64, u32)], shift: u32) {
@@ -171,7 +180,7 @@ fn msd_radix_pass(slice: &mut [(u64, u32)], shift: u32) {
     let first_bucket = ((slice[0].0 >> shift) & 0xFF) as usize;
     if ends[first_bucket] as usize == len {
         if shift > 0 {
-            msd_radix_pass(slice, shift - 8);
+            msd_radix_pass(slice, shift.saturating_sub(8));
         } else {
             slice.sort_unstable();
         }
@@ -214,7 +223,7 @@ fn msd_radix_pass(slice: &mut [(u64, u32)], shift: u32) {
         if count <= RADIX_THRESHOLD {
             bucket.sort_unstable();
         } else if shift > 0 {
-            msd_radix_pass(bucket, shift - 8);
+            msd_radix_pass(bucket, shift.saturating_sub(8));
         } else {
             bucket.sort_unstable();
         }
@@ -365,7 +374,7 @@ fn collect_fixed_below_cutoff(
 
 /// Replaces each valid byte slice by its rank among distinct ones using `u32` indices.
 /// Avoids zero-filling when `valid.all_true()`.
-fn positions_u32<'a>(rows: usize, valid: &Mask, get: impl Fn(usize) -> &'a [u8]) -> Vec<u32> {
+pub fn positions_u32<'a>(rows: usize, valid: &Mask, get: impl Fn(usize) -> &'a [u8]) -> Vec<u32> {
     let mut known: HashMap<&'a [u8], u32> = HashMap::new();
     let mut distinct: Vec<(u64, &'a [u8], u32)> = Vec::new();
     let all = valid.all_true();
@@ -700,7 +709,7 @@ fn search(array: &ArrayRef, value: Term, after: bool) -> Result<usize, Atom> {
 
 /// Compares two rows of one column with nulls last in both directions.
 #[inline]
-fn cmp_col_rows(col: &Column, a: usize, b: usize, descending: bool) -> Ordering {
+pub fn cmp_col_rows(col: &Column, a: usize, b: usize, descending: bool) -> Ordering {
     let va = col.valid.value(a);
     let vb = col.valid.value(b);
     match (va, vb) {
@@ -730,47 +739,17 @@ fn tie_break_all(run: &mut [u32], cols: &[Column], desc: &[bool]) {
         run.sort_unstable();
         return;
     }
+    if run.len() > RADIX_THRESHOLD {
+        tie_break(run, cols, desc);
+    } else {
+        compare_all(run, cols, desc);
+    }
+}
+
+/// `tie_break_all` that compares the values of two rows at a time, without memory for the keys.
+pub fn compare_all(run: &mut [u32], cols: &[Column], desc: &[bool]) {
     let col = &cols[0];
     let d = desc[0];
-    if run.len() > RADIX_THRESHOLD && col.cells.is_fixed() {
-        let flip = if d { u64::MAX } else { 0 };
-        let mut valid = Vec::with_capacity(run.len());
-        let mut nulls = Vec::new();
-        for &r in run.iter() {
-            if col.valid.value(r as usize) {
-                valid.push((col.cells.fixed_at(r as usize) ^ flip, r));
-            } else {
-                nulls.push(r);
-            }
-        }
-        radix_sort_u64_u32(&mut valid);
-        let valid_len = valid.len();
-        for (dst, &(_, r)) in run[..valid_len].iter_mut().zip(&valid) {
-            *dst = r;
-        }
-        run[valid_len..].copy_from_slice(&nulls);
-        if cols.len() > 1 {
-            let mut i = 0;
-            while i < valid_len {
-                let key = valid[i].0;
-                let mut j = i + 1;
-                while j < valid_len && valid[j].0 == key {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    tie_break_all(&mut run[i..j], &cols[1..], &desc[1..]);
-                }
-                i = j;
-            }
-            if nulls.len() > 1 {
-                tie_break_all(&mut run[valid_len..], &cols[1..], &desc[1..]);
-            }
-        } else if nulls.len() > 1 {
-            run[valid_len..].sort_unstable();
-        }
-        return;
-    }
-
     run.sort_unstable_by(|&a, &b| cmp_col_rows(col, a as usize, b as usize, d).then(a.cmp(&b)));
     if cols.len() > 1 {
         let mut i = 0;
@@ -853,6 +832,16 @@ fn order_columns(
     descending: &[bool],
     count: usize,
 ) -> Result<RowIndices, Atom> {
+    order_with(columns, descending, count, &Crew::alone())
+}
+
+/// `order_columns` on the threads of `crew`.
+fn order_with(
+    columns: &[Column],
+    descending: &[bool],
+    count: usize,
+    crew: &Crew,
+) -> Result<RowIndices, Atom> {
     let rows = columns[0].valid.len();
     let count = count.min(rows);
     if count == 0 {
@@ -860,6 +849,17 @@ fn order_columns(
     }
     if rows > u32::MAX as usize {
         return order_u64(columns, descending, count);
+    }
+    if count == rows && rows >= SPLIT_ROWS {
+        if let Some(rows) = (columns.len() == 2 && few_runs(&columns[0], descending[0]))
+            .then(|| extract_primary_u32(&columns[0], descending[0], false).0)
+            .and_then(|entries| merge_runs(columns, descending, &entries))
+        {
+            return Ok(RowIndices::U32(rows));
+        }
+        let mut rows: Vec<u32> = (0..rows as u32).collect();
+        sort_rows(&mut rows, columns, descending, crew)?;
+        return Ok(RowIndices::U32(rows));
     }
 
     // Single-key fast path (in-place MSD radix sort, zero copy, nulls partitioned to tail).
@@ -979,6 +979,20 @@ fn order_columns(
 const MAX_RUNS: usize = 64;
 /// Rows up to which `merge_runs` copies the keys, which is faster but takes more memory.
 const COPIED_KEYS: usize = 1 << 20;
+
+/// Whether the first of several keys may be in the few sorted runs that `merge_runs` takes.
+fn few_runs(column: &Column, descending: bool) -> bool {
+    if !column.cells.is_fixed() || !column.valid.all_true() {
+        return false;
+    }
+    let flip = if descending { u64::MAX } else { 0 };
+    let mut last = 0;
+    let ends = (0..column.valid.len()).filter(|&row| {
+        let key = column.cells.fixed_at(row) ^ flip;
+        std::mem::replace(&mut last, key) > key
+    });
+    ends.take(MAX_RUNS).count() < MAX_RUNS
+}
 
 /// Orders rows that consist of a few sorted runs, such as batches that overlap in time, by two
 /// fixed-width keys without nulls. `entries` holds the first key of each row.

@@ -318,6 +318,11 @@ pub fn executor() -> Result<&'static Executor, Atom> {
     EXECUTOR.get().ok_or_else(atoms::internal)
 }
 
+/// The threads that one call may keep busy.
+pub fn workers() -> usize {
+    EXECUTOR.get().map_or(1, |executor| executor.workers)
+}
+
 /// Effective CPU parallelism available to this process, respecting both OS CPU affinity
 /// (`available_parallelism`) and Linux cgroup v2/v1 CPU quotas when configured.
 fn available_cpus() -> usize {
