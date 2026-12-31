@@ -1,12 +1,10 @@
-//! Short-lived threads that share one step of a native call.
+//! The threads that share the steps of a sort, within a limit for all sorts and until a deadline.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::Builder;
 
 use rustler::Atom;
 
-use crate::atoms;
+use crate::parallel;
 use crate::request::Watch;
 
 /// Threads that help the callers of all crews at the moment.
@@ -71,34 +69,14 @@ impl<'a> Crew<'a> {
         items: Vec<T>,
         work: impl Fn(T) -> Result<(), Atom> + Sync,
     ) -> Result<(), Atom> {
-        let helpers = self.threads.min(items.len()).saturating_sub(1);
-        let queue = Mutex::new(items.into_iter());
-        let next = || queue.lock().ok().and_then(|mut items| items.next());
-        let run = || {
-            while let Some(item) = next() {
-                self.check()?;
-                work(item)?;
-            }
-            Ok(())
-        };
-        std::thread::scope(|scope| {
-            // Without a place, or if the system has no thread left, the others do the work.
-            let helpers: Vec<_> = (0..helpers)
-                .map_while(|_| Place::take(self.threads - 1))
-                .map_while(|place| {
-                    let help = || {
-                        let _place = place;
-                        run()
-                    };
-                    Builder::new().spawn_scoped(scope, help).ok()
-                })
-                .collect();
-            let mut result = run();
-            for helper in helpers {
-                result = result.and(helper.join().unwrap_or_else(|_| Err(atoms::internal())));
-            }
-            result
+        let places: Vec<_> = (1..self.threads.min(items.len()))
+            .map_while(|_| Place::take(self.threads - 1))
+            .collect();
+        parallel::each(places.len() + 1, items, |item| {
+            self.check()?;
+            work(item)
         })
+        .map(drop)
     }
 }
 
