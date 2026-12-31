@@ -13,13 +13,17 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use vortex::array::buffer::BufferHandle;
-use vortex::buffer::Alignment;
+use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
+use vortex::file::segments::{FileSegmentSource, RequestMetrics};
 use vortex::file::{SegmentSpec, VortexFile};
+use vortex::io::runtime::Handle;
+use vortex::io::segments::SegmentLocation;
 use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::LayoutReaderRef;
-use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
+use vortex::metrics::DefaultMetricsRegistry;
 
 /// What the readers of one file may hold, by the estimate of `Weight`.
 const MAX_FILE: u64 = 16 * 1024 * 1024;
@@ -104,6 +108,8 @@ fn has_text(dtype: &DType) -> bool {
 pub struct Readers {
     id: u64,
     file: Arc<VortexFile>,
+    /// For a local file. Others have one source of segments for all readers.
+    local: Option<Arc<LocalSegments>>,
     /// Whether later queries get the same readers. Otherwise these serve a single query.
     keep: bool,
     origin: Option<Origin>,
@@ -163,11 +169,17 @@ impl Lease {
 }
 
 impl Readers {
-    fn create(file: Arc<VortexFile>, keep: bool, origin: Option<Origin>) -> Arc<Self> {
+    fn create(
+        file: Arc<VortexFile>,
+        local: Option<Arc<LocalSegments>>,
+        keep: bool,
+        origin: Option<Origin>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             weight: Weight::new(file.dtype()),
             file,
+            local,
             keep,
             origin,
             used: AtomicU64::new(0),
@@ -177,12 +189,22 @@ impl Readers {
 
     /// Readers for one query.
     pub fn alone(file: Arc<VortexFile>) -> Arc<Self> {
-        Self::create(file, false, None)
+        Self::create(file, None, false, None)
+    }
+
+    /// Other readers of the same file for one query.
+    pub fn apart(&self) -> Arc<Self> {
+        Self::create(self.file.clone(), self.local.clone(), false, None)
     }
 
     /// Readers that stay for later queries, within the bounds.
     pub fn kept(file: VortexFile, origin: Option<Origin>) -> Arc<Self> {
-        Self::create(Arc::new(file), true, origin)
+        Self::create(Arc::new(file), None, true, origin)
+    }
+
+    /// The same for a local file.
+    pub fn kept_local(file: VortexFile, local: LocalSegments) -> Arc<Self> {
+        Self::create(Arc::new(file), Some(Arc::new(local)), true, None)
     }
 
     pub fn file(&self) -> &Arc<VortexFile> {
@@ -232,7 +254,10 @@ impl Readers {
             failed: AtomicBool::new(false),
         });
         let source = WatchedSegments {
-            inner: self.file.segment_source(),
+            inner: match &self.local {
+                Some(local) => local.open(),
+                None => self.file.segment_source(),
+            },
             segments: self.file.footer().segment_map().clone(),
             state: state.clone(),
         };
@@ -402,6 +427,96 @@ impl Failures {
         if let Some(readers) = self.0.get().and_then(Weak::upgrade) {
             readers.failed();
         }
+    }
+}
+
+/// Opens sources for the segments of a local file.
+///
+/// A source of upstream gives a read that anyone still holds to all who ask for its segment, also
+/// after it has failed. New readers therefore need a new source, or they get the errors of those
+/// that a running query holds.
+pub struct LocalSegments {
+    reader: WatchedReader,
+    locations: Arc<[SegmentLocation]>,
+    metrics: RequestMetrics,
+    handle: Handle,
+    /// The segments that were read with the footer.
+    opened: Arc<HashMap<SegmentId, ByteBuffer>>,
+}
+
+impl LocalSegments {
+    /// `opened` is the cache that `file` was opened with.
+    pub fn new(
+        file: &VortexFile,
+        reader: WatchedReader,
+        opened: &OpenedSegments,
+        handle: Handle,
+    ) -> Self {
+        let segments = file.footer().segment_map().iter();
+        let locations = segments.map(|segment| SegmentLocation {
+            offset: segment.offset,
+            length: segment.length,
+            alignment: segment.alignment,
+        });
+        Self {
+            reader,
+            locations: locations.collect(),
+            metrics: RequestMetrics::new(&DefaultMetricsRegistry::default(), Vec::new()),
+            handle,
+            opened: Arc::new(lock(&opened.0).take().unwrap_or_default()),
+        }
+    }
+
+    fn open(&self) -> Arc<dyn SegmentSource> {
+        Arc::new(LocalSource {
+            opened: self.opened.clone(),
+            inner: FileSegmentSource::open(
+                self.locations.clone(),
+                self.reader.clone(),
+                self.handle.clone(),
+                self.metrics.clone(),
+            ),
+        })
+    }
+}
+
+struct LocalSource {
+    opened: Arc<HashMap<SegmentId, ByteBuffer>>,
+    inner: FileSegmentSource,
+}
+
+impl SegmentSource for LocalSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        match self.opened.get(&id) {
+            Some(data) => {
+                let data = BufferHandle::new_host(data.clone());
+                async move { Ok(data) }.boxed()
+            }
+            None => self.inner.request(id),
+        }
+    }
+}
+
+/// Collects the segments that upstream reads with the footer, and nothing after that.
+pub struct OpenedSegments(Mutex<Option<HashMap<SegmentId, ByteBuffer>>>);
+
+impl Default for OpenedSegments {
+    fn default() -> Self {
+        Self(Mutex::new(Some(HashMap::new())))
+    }
+}
+
+#[async_trait::async_trait]
+impl SegmentCache for OpenedSegments {
+    async fn get(&self, _id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
+        Ok(None)
+    }
+
+    async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
+        if let Some(segments) = &mut *lock(&self.0) {
+            segments.insert(id, buffer);
+        }
+        Ok(())
     }
 }
 

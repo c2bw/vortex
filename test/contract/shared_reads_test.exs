@@ -128,6 +128,57 @@ defmodule Vortex.SharedReadsTest do
       end
     end
 
+    # An open cursor holds the readers that it began with, and with them the reads that failed.
+    for source <- [:local, :remote] do
+      test "of a #{source} file fails no later query while a cursor is open", %{path: path} do
+        # Larger than what is read to open it.
+        blocks = 16
+        value = &"c#{&1}-host-#{div(&2, 50_000)}-#{rem(&2 * 7, 301)}"
+
+        batches =
+          Stream.map(0..(blocks - 1), fn block ->
+            rows = (block * 50_000)..(block * 50_000 + 49_999)
+            Array.from_columns!(for c <- 1..8, do: {"h#{c}", Enum.map(rows, &value.(c, &1))})
+          end)
+
+        {:ok, _} =
+          Vortex.Writer.write_stream(path, batches, durability: :none, chunk_rows: 50_000)
+
+        bytes = File.read!(path)
+
+        {file, failing} =
+          case unquote(source) do
+            :local ->
+              {Vortex.open!(path), &damaged(path, bytes, &1)}
+
+            :remote ->
+              server = RangeServer.start(bytes)
+              opts = [endpoint: elem(server, 3), allow_http: true, cache_bytes: 1]
+
+              {Vortex.open!(Storage.object(Storage.new!(opts), "wide.vortex")),
+               fn fun ->
+                 RangeServer.fault(server, :server_error)
+                 result = fun.()
+                 RangeServer.fault(server, nil)
+                 result
+               end}
+          end
+
+        {:ok, cursor} = Scan.cursor(Vortex.select(file, ["h1"]), batch_size: 100)
+        {:ok, _} = Cursor.next(cursor)
+
+        for at <- [620_000, 780_000] do
+          assert {:error, %Error{}} = failing.(fn -> row(file, at) end)
+          expected = Map.new(1..8, &{"h#{&1}", [value.(&1, at)]})
+          for _ <- 1..5, do: assert(row(file, at) == expected)
+          assert Array.to_columns!(Vortex.take!(file, [at])) == expected
+        end
+
+        assert {:ok, _} = Cursor.next(cursor)
+        :ok = Cursor.close(cursor)
+      end
+    end
+
     for {name, timeout} <- [error: nil, timeout: 30] do
       test "of a remote file fails no later query, after #{name}", %{bytes: bytes} do
         server = RangeServer.start(bytes)

@@ -11,7 +11,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileReadAt;
 use vortex::session::VortexSession;
 
-use crate::shared_reads::{Failures, Readers, WatchedReader};
+use crate::shared_reads::{Failures, LocalSegments, OpenedSegments, Readers, WatchedReader};
 use crate::{atoms, convert, engine, request, stats};
 
 pub struct File {
@@ -74,11 +74,7 @@ impl File {
     /// The file with the readers for a query.
     pub fn readers(&self) -> Result<Arc<Readers>, Atom> {
         let shared = self.shared()?;
-        Ok(if self.keep {
-            shared
-        } else {
-            Readers::alone(shared.file().clone())
-        })
+        Ok(if self.keep { shared } else { shared.apart() })
     }
 
     fn shared(&self) -> Result<Arc<Readers>, Atom> {
@@ -161,13 +157,15 @@ fn file_open_path(
             inner: reader.clone(),
             failures: failures.clone(),
         };
+        let opened = Arc::new(OpenedSegments::default());
         let file = session
             .open_options()
-            .without_segment_cache()
-            .open(Arc::new(watched))
+            .with_segment_cache(opened.clone())
+            .open(Arc::new(watched.clone()))
             .await
             .map_err(read_error)?;
-        let readers = Readers::kept(file, None);
+        let local = LocalSegments::new(&file, watched, &opened, session.handle());
+        let readers = Readers::kept_local(file, local);
         failures.watch(&readers);
         Ok(EncodedFile(File::new(
             readers,

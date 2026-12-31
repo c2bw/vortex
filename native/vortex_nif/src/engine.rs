@@ -500,7 +500,7 @@ impl<'a> Attempts<'a> {
 
     fn reader(&mut self) -> Result<LayoutReaderRef, EngineError> {
         let lease = if self.last {
-            Readers::alone(self.readers.file().clone()).get()
+            self.readers.apart().get()
         } else {
             self.readers.get()
         };

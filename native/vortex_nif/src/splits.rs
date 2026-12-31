@@ -65,7 +65,7 @@ impl<T: Send + 'static> Query<T> {
     /// Reads one split with readers of its own.
     async fn alone(&self, rows: Range<u64>) -> VortexResult<Option<T>> {
         let split = {
-            let lease = Readers::alone(self.readers.file().clone()).get()?;
+            let lease = self.readers.apart().get()?;
             let bounds = [rows.start, rows.end];
             let mut splits = self.scan(&lease, bounds.into())?.execute(Some(rows))?;
             splits.pop()
