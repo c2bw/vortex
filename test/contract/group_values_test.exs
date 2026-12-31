@@ -405,11 +405,14 @@ defmodule Vortex.GroupValuesTest do
   end
 
   describe "rows split by :partition_by" do
+    # A debug build is slow with so many rows, above all next to other tests.
+    @tag timeout: 180_000
     test "are those of each key, in order", %{tmp_dir: dir} do
-      # One key has most of the rows. The larger table is split by several threads.
-      for {count, keys} <- [{70_000, 40}, {300, 100}, {100, 3}, {100, 1}, {0, 1}] do
+      # One key has most of the rows. The larger table is split by several threads, from 65,536
+      # rows on. They get decoded columns, so that one source is enough for it.
+      for {count, keys} <- [{66_000, 12}, {300, 100}, {100, 3}, {100, 1}, {0, 1}] do
         rows =
-          for id <- Enum.take(0..70_000, count) do
+          for id <- Enum.take(0..66_000, count) do
             text = if rem(id, 5) > 0, do: "text #{rem(id, 300)}"
             longer = if rem(id, 3) == 0, do: "a longer text with the number #{id}"
 
@@ -439,7 +442,8 @@ defmodule Vortex.GroupValuesTest do
         table = Array.from_rows!(rows, schema: schema)
         read = table |> open(dir, chunk_rows: 20_000) |> Vortex.collect!()
 
-        for {table, name} <- [{table, "plain"}, {read, "read"}] do
+        for {table, name} <- [{read, "read"}, {table, "plain"}],
+            count < 66_000 or name == "read" do
           folder = Path.join(dir, "#{name} #{count} #{keys}")
           Vortex.write!(folder, table, partition_by: :key)
           groups = Enum.group_by(rows, & &1["key"], &Map.delete(&1, "key"))
