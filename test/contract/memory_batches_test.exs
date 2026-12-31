@@ -214,8 +214,59 @@ defmodule Vortex.MemoryBatchesTest do
       assert host.(read) == "vortex.dict"
       assert host.(sorted) == "vortex.dict"
 
+      # Others are put in place, but dictionaries stay.
+      sorted = Array.sort!(read, desc: "seq")
+      assert host.(sorted) == "vortex.dict"
+      assert Array.encoding(Array.child!(sorted, "at")) == "vortex.primitive"
+
+      assert Array.to_columns!(sorted) ==
+               Map.new(Array.to_columns!(read), fn {name, list} -> {name, Enum.reverse(list)} end)
+
       ordered = Array.concat!([part.(0), part.(10_000)])
       assert Array.to_columns!(Array.sort!(ordered, "at")) == Array.to_columns!(ordered)
+    end
+  end
+
+  test "sort moves the values of every type, also of rows that were taken or sliced before" do
+    count = 20_000
+    :rand.seed(:exsss, {4, 5, 6})
+    some = fn value -> fn n -> if rem(n, 7) > 0, do: value.(n) end end
+    at = fn n -> DateTime.add(~U[2026-12-21 00:00:00.000000Z], n) end
+    uuid = &("00000000-0000-0000-0000-" <> String.pad_leading("#{&1}", 12, "0"))
+
+    values = [
+      bool: {&(rem(&1, 3) == 0), :bool},
+      small: {some.(&rem(&1, 100)), {:nullable, :u8}},
+      float: {&(&1 / 3), :f64},
+      text: {some.(&"text number #{&1}"), {:nullable, :utf8}},
+      decimal: {&Decimal.new(1, &1, -2), {:decimal, 30, 2}},
+      at: {some.(at), {:nullable, {:timestamp, :us, "UTC"}}},
+      uuid: {uuid, :uuid},
+      list: {some.(&Enum.to_list(1..rem(&1, 4)//1)), {:nullable, {:list, :i64}}},
+      nested: {some.(&%{"a" => &1, "b" => "b#{&1}"}), {:nullable, {:struct, a: :i64, b: :utf8}}},
+      same: {fn _ -> "same" end, :utf8}
+    ]
+
+    table =
+      Array.from_columns!(
+        [key: Enum.map(1..count, fn _ -> :rand.uniform(1_000_000) end)] ++
+          for {name, {value, dtype}} <- values do
+            {name, 1..count |> Enum.map(value) |> Array.from_list!(dtype: dtype)}
+          end
+      )
+
+    some_rows = Enum.map(1..count, fn _ -> :rand.uniform(count) - 1 end)
+    sliced = Array.slice!(table, 5_000, 10_000)
+    chunks = Array.concat!([sliced, table])
+
+    for table <- [table, Array.take!(table, some_rows), sliced, chunks, Array.slice!(table, 7, 1)] do
+      expected = table |> Array.to_rows!() |> Enum.sort_by(& &1["key"])
+      sorted = Array.sort!(table, :key)
+      assert Array.to_rows!(sorted) == expected
+      assert Array.dtype(sorted) == Array.dtype(table)
+
+      assert Array.to_list!(Array.sort!(Array.child!(table, "key"))) ==
+               Enum.map(expected, & &1["key"])
     end
   end
 

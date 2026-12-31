@@ -9,10 +9,15 @@ use std::sync::{Arc, PoisonError, RwLock};
 use futures::StreamExt;
 use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
+use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::varbinview::{BinaryView, VarBinViewDataParts};
 use vortex::array::arrays::{
-    Chunked, ChunkedArray, ConstantArray, PrimitiveArray, Struct, StructArray,
+    Chunked, ChunkedArray, Constant, ConstantArray, Dict, DictArray, Extension, ExtensionArray,
+    PrimitiveArray, Struct, StructArray, VarBinView, VarBinViewArray,
 };
+use vortex::array::buffer::BufferHandle;
 use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::array::scalar_fn::builtin::get_item::GetItem;
 use vortex::array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
@@ -22,7 +27,7 @@ use vortex::array::{
     ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute, match_each_integer_ptype,
     match_each_signed_integer_ptype, match_each_unsigned_integer_ptype,
 };
-use vortex::buffer::Buffer;
+use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::half::f16;
 use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::VortexResult;
@@ -35,7 +40,7 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
+use crate::compact::{compact, compact_gathered, compact_slice, compact_sparse, decodes_within, grows_much};
 use crate::crew::Crew;
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_float, from_signed};
 use crate::hooks::{self, Fault};
@@ -135,8 +140,9 @@ fn sort(
     if count < array.len() {
         return pick_rows(array, rows.into_array(), session);
     }
-    let array = unchunked(array, &mut ctx).map_err(read_error)?;
-    pick_rows(&array, rows.into_array(), session)
+    // The keys are no longer needed, and the gathered rows take memory.
+    drop(columns);
+    gather(array, rows.into_array(), session, &crew)
 }
 
 fn pick_rows(
@@ -799,33 +805,175 @@ fn merge_runs(columns: &[Column], descending: &[bool], all: &[u32]) -> Option<Ve
     Some(rows)
 }
 
-/// Decodes the chunked columns of a table. To take rows in any order out of many chunks takes
-/// several times longer than out of one.
-fn unchunked(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    let array = if array.is::<Chunked>() {
-        array.clone().execute::<Canonical>(ctx)?.into_array()
+/// Values below which one thread gathers all columns.
+const GATHERED_ALONE: usize = 262_144;
+/// Texts that one thread copies at once. Fewer are quick to read wherever they are.
+const COPIED_TEXTS: usize = 65_536;
+/// Bytes of a text, on average, from which it matters little that the next one is elsewhere.
+const LONG_TEXT: u64 = 256;
+
+/// Puts the `rows` of an array in place, one column on each thread. A lazy `take` would leave that
+/// to every later use of the result, and keep the row numbers beside the values in their old order.
+fn gather(
+    array: &ArrayRef,
+    rows: ArrayRef,
+    session: &VortexSession,
+    crew: &Crew,
+) -> Result<ArrayRef, Atom> {
+    let mut ctx = session.create_execution_ctx();
+    let array = if in_parts(array) {
+        let table = array.clone().execute::<Canonical>(&mut ctx);
+        &table.map_err(read_error)?.into_array()
     } else {
-        array.clone()
+        array
     };
-    let Some(table) = array.as_opt::<Struct>() else {
+    let table = array.as_opt::<Struct>();
+    let columns: Vec<_> = match table {
+        Some(table) => table.iter_unmasked_fields().cloned().collect(),
+        None => vec![array.clone()],
+    };
+    let alone = Crew::alone();
+    let crew = match rows.len().saturating_mul(columns.len()) < GATHERED_ALONE {
+        true => &alone,
+        false => crew,
+    };
+    let mut gathered: Vec<Option<ArrayRef>> = vec![None; columns.len()];
+    let work = columns.into_iter().zip(&mut gathered).collect();
+    crew.each(work, |(column, gathered)| {
+        let mut ctx = session.create_execution_ctx();
+        *gathered = Some(gather_column(&column, &rows, &mut ctx).map_err(read_error)?);
+        Ok(())
+    })?;
+    let mut columns = Vec::with_capacity(gathered.len());
+    for column in gathered.into_iter().flatten() {
+        columns.push(gather_text(column, crew, &mut ctx)?);
+    }
+    let Some(table) = table else {
+        return columns.pop().ok_or_else(atoms::internal);
+    };
+    let validity = array.validity().and_then(|validity| validity.take(&rows));
+    let validity = validity.map_err(read_error)?;
+    StructArray::try_new(table.names().clone(), columns, rows.len(), validity)
+        .map(IntoArray::into_array)
+        .map_err(read_error)
+}
+
+/// Copies the text of many rows in their order, a range of rows on each thread. Until then, only
+/// the views of the text are in order, and each use would read it from all over memory.
+fn gather_text(array: ArrayRef, crew: &Crew, ctx: &mut ExecutionCtx) -> Result<ArrayRef, Atom> {
+    let rows = array.len();
+    let Some(text) = array.as_opt::<VarBinView>() else {
         return Ok(array);
     };
-    if !table
-        .iter_unmasked_fields()
-        .any(|field| field.is::<Chunked>())
-    {
+    if rows < COPIED_TEXTS || text.data_buffers().is_empty() {
         return Ok(array);
     }
-    let fields = table
-        .iter_unmasked_fields()
-        .map(|field| match field.is::<Chunked>() {
-            true => Ok(field.clone().execute::<Canonical>(ctx)?.into_array()),
-            false => Ok(field.clone()),
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
-    let validity = array.validity()?;
-    let names = table.names().clone();
-    StructArray::try_new(names, fields, array.len(), validity).map(IntoArray::into_array)
+    let valid = array
+        .validity()
+        .and_then(|validity| validity.execute_mask(rows, ctx))
+        .map_err(read_error)?;
+    let stored: u64 = text.data_buffers().iter().map(|b| b.len() as u64).sum();
+    let referenced: u64 = text
+        .views()
+        .iter()
+        .enumerate()
+        .filter(|(row, view)| !view.is_inlined() && valid.value(*row))
+        .map(|(_, view)| u64::from(view.len()))
+        .sum();
+    // Rows that share their text, as those of a dictionary do, would take more memory. The
+    // positions in a view have 32 bits.
+    if referenced > stored.min(u64::from(u32::MAX)) || referenced > LONG_TEXT * rows as u64 {
+        return Ok(array);
+    }
+    let Ok(text) = array.try_downcast::<VarBinView>() else {
+        return Err(atoms::internal());
+    };
+    let VarBinViewDataParts {
+        dtype,
+        buffers,
+        views,
+        validity,
+    } = text.into_data_parts();
+    let sources: Vec<ByteBuffer> = buffers.iter().map(BufferHandle::to_host_sync).collect();
+    drop(buffers);
+    let mut views = Buffer::<BinaryView>::from_byte_buffer(views.into_host_sync()).into_mut();
+    let chunk = COPIED_TEXTS.max(rows.div_ceil(4 * crew.threads()));
+    let mut copies = vec![ByteBuffer::empty(); rows.div_ceil(chunk)];
+    let work = views
+        .chunks_mut(chunk)
+        .zip(&mut copies)
+        .enumerate()
+        .collect();
+    crew.each(work, |(index, (views, copy))| {
+        let row = index * chunk;
+        let taken = views.iter().enumerate();
+        let taken = taken.filter(|(at, view)| !view.is_inlined() && valid.value(row + at));
+        let mut bytes = Vec::with_capacity(taken.map(|(_, view)| view.len() as usize).sum());
+        for (at, view) in views.iter_mut().enumerate() {
+            if !valid.value(row + at) {
+                *view = BinaryView::empty_view();
+            } else if !view.is_inlined() {
+                let place = view.as_view();
+                let text = &sources[place.buffer_index as usize].as_slice()[place.as_range()];
+                *view = BinaryView::make_view(text, index as u32, bytes.len() as u32);
+                bytes.extend_from_slice(text);
+            }
+        }
+        *copy = ByteBuffer::from(bytes);
+        Ok(())
+    })?;
+    // SAFETY: Each view is that of a valid value before, with the place of its copy.
+    let text =
+        unsafe { VarBinViewArray::new_unchecked(views.freeze(), copies.into(), dtype, validity) };
+    Ok(text.into_array())
+}
+
+/// Whether the columns or values of `array` are not at hand until it is decoded.
+fn in_parts(array: &ArrayRef) -> bool {
+    array.is::<Chunked>() || (matches!(array.dtype(), DType::Struct(..)) && !array.is::<Struct>())
+}
+
+fn gather_column(
+    values: &ArrayRef,
+    rows: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if values.is::<Constant>() {
+        return values.take(rows.clone());
+    }
+    if in_parts(values) {
+        // To take rows in any order out of many chunks takes several times longer than out of one.
+        let values = values.clone().execute::<Canonical>(ctx)?.into_array();
+        return gather_column(&values, rows, ctx);
+    }
+    // With as many values as rows, it is no dictionary but an earlier `take`.
+    if let Some(dictionary) = values.as_opt::<Dict>()
+        && dictionary.values().len() < values.len()
+    {
+        let codes = gather_column(dictionary.codes(), rows, ctx)?;
+        return Ok(DictArray::try_new(codes, dictionary.values().clone())?.into_array());
+    }
+    if let Some(extension) = values.as_opt::<Extension>() {
+        let storage = gather_column(extension.storage_array(), rows, ctx)?;
+        let dtype = extension.ext_dtype().clone();
+        return Ok(ExtensionArray::try_new(dtype, storage)?.into_array());
+    }
+    if let Some(table) = values.as_opt::<Struct>() {
+        let fields = table
+            .iter_unmasked_fields()
+            .map(|field| gather_column(field, rows, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let validity = values.validity()?.take(rows)?;
+        let names = table.names().clone();
+        return StructArray::try_new(names, fields, rows.len(), validity)
+            .map(IntoArray::into_array);
+    }
+    let gathered = values.take(rows.clone())?;
+    // Few bytes can stand for many values, which are then better left as they are.
+    if grows_much(values) {
+        return Ok(gathered);
+    }
+    compact_gathered(gathered.execute::<Canonical>(ctx)?, ctx)
 }
 
 /// Fallback for arrays exceeding `u32::MAX` rows.

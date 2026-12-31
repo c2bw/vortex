@@ -35,6 +35,8 @@ use vortex::session::VortexSession;
 const MIN_RETAINED_BYTES: u64 = 16 * 1024;
 /// A compacted copy replaces the original only if it retains at most 1/N of the bytes.
 const MIN_REDUCTION: u64 = 2;
+/// Decoded values may take this much, however few bytes they were in.
+const MAX_GROWN_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum slack bytes before detaching an oversized backing allocation.
 const MIN_OVERSIZED_SLACK_BYTES: usize = 4096;
 
@@ -169,6 +171,11 @@ fn min_canonical_bytes(dtype: &DType) -> u64 {
 /// repeated values can be tiny beside what they stand for.
 pub(crate) fn decodes_within(array: &ArrayRef, bytes: u64) -> bool {
     min_canonical_bytes(array.dtype()).saturating_mul(array.len() as u64) / 4 <= bytes
+}
+
+/// Whether `array` takes far more memory once decoded, and enough of it to matter.
+pub(crate) fn grows_much(array: &ArrayRef) -> bool {
+    !decodes_within(array, array.nbytes().max(MAX_GROWN_BYTES / 4))
 }
 
 /// Canonicalizes `array` and copies its values into buffers that hold nothing else.
@@ -479,6 +486,34 @@ fn compact_strings(array: VarBinViewArray, ctx: &mut ExecutionCtx) -> VortexResu
     let buffers = buffers.iter().cloned().map(copy).collect();
     let validity = compact_validity(validity, ctx)?;
     Ok(VarBinViewArray::new_handle(copy(views), buffers, dtype, validity).into_array())
+}
+
+/// Compacts rows that were just copied into place if they share payloads that are mostly those of
+/// other rows. All else is as small as it can be.
+pub fn compact_gathered(array: Canonical, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    match array {
+        Canonical::Bool(_) | Canonical::Primitive(_) | Canonical::Decimal(_) => {
+            Ok(array.into_array())
+        }
+        Canonical::VarBinView(array) => {
+            let stored: u64 = array
+                .data_buffers()
+                .iter()
+                .map(|buffer| buffer.len() as u64)
+                .sum();
+            // Nulls count too: they mostly have no length.
+            let referenced = array.views().iter().filter(|view| !view.is_inlined());
+            let referenced: u64 = referenced.map(|view| u64::from(view.len())).sum();
+            if stored < MIN_RETAINED_BYTES || referenced.saturating_mul(MIN_REDUCTION) > stored {
+                return Ok(array.into_array());
+            }
+            compact_strings(array, ctx)
+        }
+        other => {
+            let session = ctx.session().clone();
+            compact_sparse(&session, other.into_array())
+        }
+    }
 }
 
 fn compact_validity(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {

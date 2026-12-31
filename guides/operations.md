@@ -2,7 +2,7 @@
 
 Arrays are immutable ERTS resources. They can be sent between processes in the same VM and retain their backing buffers. Use file bytes or IPC bytes for communication across nodes. Drain consumers and restart the VM when updating the native library.
 
-The default request deadline is 30 seconds. The native runtime runs at most 16 requests at once; more requests wait in arrival order until their deadline and then return a typed busy error without having started. `Vortex.Runtime` documents `:worker_threads` and `:max_queued_jobs`; use `max_queued: 0` on a session, or `max_queued_jobs: 0` for the whole VM, to fail fast instead of waiting. A dataset opened with a session reads its files under that session's limits; with `max_queued: 0`, keep its `:concurrency` at or below the session's `max_active_jobs`, or some reads return `:busy`. A cursor has one owner and one read in flight. Its batch size is an upper row bound and its byte budget is an upstream estimate. Native buffers, upstream read-ahead and shared slices may contribute to RSS beyond the returned batch size.
+The default request deadline is 30 seconds. The native runtime runs at most 16 requests at once; more requests wait in arrival order until their deadline and then return a typed busy error without having started. `Vortex.Runtime` documents `:worker_threads` and `:max_queued_jobs`; use `max_queued: 0` on a session, or `max_queued_jobs: 0` for the whole VM, to fail fast instead of waiting. Sorting a large table in memory takes its caller and up to one thread less than `:worker_threads`, a limit that all callers share. A dataset opened with a session reads its files under that session's limits; with `max_queued: 0`, keep its `:concurrency` at or below the session's `max_active_jobs`, or some reads return `:busy`. A cursor has one owner and one read in flight. Its batch size is an upper row bound and its byte budget is an upstream estimate. Native buffers, upstream read-ahead and shared slices may contribute to RSS beyond the returned batch size.
 
 Subscribe to open, scan, write and compute telemetry. Convert monotonic durations with `System.convert_time_unit(duration, :native, :microsecond)`. Local writes report bytes written and scans report returned rows and estimated buffer bytes. Remote clients expose cumulative requests and bytes fetched through `Vortex.Storage.stats/1`.
 
@@ -205,8 +205,8 @@ Three moments are worth telling apart:
   timers receive relative durations.
 - **The end of the work.** Native code cannot be interrupted. It checks for the deadline and for
   cancellation at every read and between batches, and merges and sorts check between their
-  steps. A single sort or batch runs to its end, so a query over large batches can end a little
-  after its deadline.
+  steps, also within the sort of a large table. A single step or batch runs to its end, so a
+  query over large batches can end a little after its deadline.
 - **The release of memory.** Buffers go when the last step that uses them ends, which can be just
   after the call has returned `:timeout`. `Vortex.Runtime.stats/0` shows what is still there.
 

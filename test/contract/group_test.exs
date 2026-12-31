@@ -609,6 +609,13 @@ defmodule Vortex.GroupTest do
       ascending = sorted.(texts, fn {text, _} -> {is_nil(text), text} end)
       assert order.(:text) == places.(ascending)
 
+      # The text itself moves too, also that of rows which are most of a larger table.
+      by_number = Array.sort!(table, desc: :i)
+      assert Array.to_list!(Array.child!(by_number, "text")) == Enum.reverse(texts)
+      taken = Array.take!(table, Enum.map(0..(count - 1), &rem(&1, 50)))
+      taken = Array.child!(Array.sort!(taken, desc: :i), "text")
+      assert Array.to_list!(taken) == for(n <- 49..0//-1, _ <- 1..1_400, do: Enum.at(texts, n))
+
       # Descending, but with equal rows in their order and nulls last.
       groups = ascending |> Enum.reject(&is_nil(elem(&1, 0))) |> Enum.chunk_by(&elem(&1, 0))
       nulls = Enum.filter(ascending, &is_nil(elem(&1, 0)))
