@@ -21,8 +21,8 @@ use vortex::mask::{AllOr, Mask};
 use vortex::scalar::DecimalValue;
 
 use crate::group::{
-    ArenaRef, ByteArena, Cells, DISTINCT_BYTES, DISTINCT_FIXED, distinct_bytes_hasher,
-    distinct_seed, from_decimal, from_float, from_signed, hash_bytes, mix_u64,
+    Cells, DISTINCT_BYTES, DISTINCT_FIXED, distinct_bytes_hasher, distinct_seed, from_decimal,
+    from_float, from_signed, hash_bytes, mix_u64,
 };
 use crate::request::Watch;
 use crate::{atoms, parallel};
@@ -31,9 +31,9 @@ const SHARDS: usize = 16;
 /// Pairs that are sorted by shard at a time, so that each lock is taken for many of them.
 const TILE: usize = 16_384;
 
-fn pair_hash(value: u64, group: u32) -> u64 {
+fn pair_hash(value: impl Into<u64>, group: u32) -> u64 {
     let seed = distinct_seed();
-    mix_u64(mix_u64(value, seed) ^ u64::from(group), seed)
+    mix_u64(mix_u64(value.into(), seed) ^ u64::from(group), seed)
 }
 
 fn shard(hash: u64) -> usize {
@@ -91,9 +91,12 @@ impl Budget {
 
 /// The pairs with some hashes.
 pub trait Shard: Default + Send {
-    /// Adds a pair, whose `value` is the hash of the `bytes` if it has any. Returns by how many
-    /// bytes the shard grew.
-    fn insert(&mut self, value: u64, group: u32, bytes: &[u8]) -> Result<u64, Atom>;
+    /// The value, or a hash of its bytes.
+    type Value: Copy + Into<u64>;
+
+    /// Adds a pair, with the `bytes` of the value if it has any. Returns by how many bytes the
+    /// shard grew.
+    fn insert(&mut self, value: Self::Value, group: u32, bytes: &[u8]) -> Result<u64, Atom>;
 
     fn len(&self) -> usize;
 
@@ -114,6 +117,8 @@ pub trait Shard: Default + Send {
 pub struct Fixed(HashTable<(u64, u32)>);
 
 impl Shard for Fixed {
+    type Value = u64;
+
     #[inline]
     fn insert(&mut self, value: u64, group: u32, _bytes: &[u8]) -> Result<u64, Atom> {
         let entry = self.0.entry(
@@ -151,35 +156,82 @@ impl Shard for Fixed {
     }
 }
 
+/// With 16 bytes, more of a table fits into the cache of a processor. That counts most when many
+/// callers share the memory.
 struct Pair {
-    /// The hash of the value alone, so that neither growing the table nor other numbers for the
-    /// groups need the value.
-    value: u64,
-    at: ArenaRef,
+    /// Half a hash of the value alone, so that neither growing the table nor other numbers for
+    /// the groups need the value.
+    value: u32,
     group: u32,
+    at: TextAt,
+}
+
+const SLAB_BITS: u32 = 20;
+const SLAB: usize = 1 << SLAB_BITS;
+const LEN: usize = size_of::<u32>();
+
+/// The number of a slab, and the place in it.
+#[derive(Clone, Copy)]
+struct TextAt(u64);
+
+/// Values in slabs of up to 1 MiB, or of their own if they are longer, each after its length.
+#[derive(Default)]
+struct Texts(Vec<Vec<u8>>);
+
+impl Texts {
+    #[inline]
+    fn get(&self, at: TextAt) -> &[u8] {
+        let slab = &self.0[(at.0 >> SLAB_BITS) as usize][at.0 as usize % SLAB..];
+        let (len, rest) = slab.split_at(LEN);
+        let len = len
+            .iter()
+            .rev()
+            .fold(0, |len, byte| len << 8 | usize::from(*byte));
+        &rest[..len]
+    }
+
+    #[inline]
+    fn push(&mut self, bytes: &[u8]) -> Result<TextAt, Atom> {
+        let len = u32::try_from(bytes.len()).map_err(|_| atoms::resource_limit())?;
+        let size = LEN + bytes.len();
+        let full = |slab: &Vec<u8>| slab.len() >= SLAB || slab.capacity() - slab.len() < size;
+        if self.0.last().is_none_or(full) {
+            // The first ones are smaller, as there are many shards and most stay small.
+            let usual = (1024 << self.0.len().min(10)).min(SLAB);
+            self.0.push(Vec::with_capacity(usual.max(size)));
+        }
+        let number = self.0.len() - 1;
+        let slab = &mut self.0[number];
+        let at = (number as u64) << SLAB_BITS | slab.len() as u64;
+        slab.extend_from_slice(&len.to_le_bytes());
+        slab.extend_from_slice(bytes);
+        Ok(TextAt(at))
+    }
 }
 
 /// Text, bytes and wide numbers.
 #[derive(Default)]
 pub struct Bytes {
     table: HashTable<Pair>,
-    arena: ByteArena,
+    texts: Texts,
 }
 
 impl Shard for Bytes {
+    type Value = u32;
+
     #[inline]
-    fn insert(&mut self, value: u64, group: u32, bytes: &[u8]) -> Result<u64, Atom> {
-        let arena = &self.arena;
+    fn insert(&mut self, value: u32, group: u32, bytes: &[u8]) -> Result<u64, Atom> {
+        let texts = &self.texts;
         let entry = self.table.entry(
             pair_hash(value, group),
-            |pair| pair.value == value && pair.group == group && arena.get(pair.at) == bytes,
+            |pair| pair.value == value && pair.group == group && texts.get(pair.at) == bytes,
             |pair| pair_hash(pair.value, pair.group),
         );
         Ok(match entry {
             Entry::Occupied(_) => 0,
             Entry::Vacant(place) => {
-                let at = self.arena.push(bytes)?;
-                place.insert(Pair { value, at, group });
+                let at = self.texts.push(bytes)?;
+                place.insert(Pair { value, group, at });
                 bytes.len() as u64 + DISTINCT_BYTES as u64
             }
         })
@@ -202,7 +254,7 @@ impl Shard for Bytes {
     ) -> Result<(), Atom> {
         let pairs = self.table.into_iter();
         let pairs = pairs.map(|pair| (pair.value, groups[pair.group as usize], pair.at));
-        into.insert(pairs, |at| self.arena.get(at), watch, budget)
+        into.insert(pairs, |at| self.texts.get(at), watch, budget)
     }
 }
 
@@ -267,12 +319,15 @@ impl<S: Shard> Pairs<S> {
     /// Adds pairs of a value, or its hash, and a group, with what `bytes` needs to find the value.
     fn insert<T: Copy, B: AsRef<[u8]>>(
         &self,
-        mut pairs: impl Iterator<Item = (u64, u32, T)>,
+        mut pairs: impl Iterator<Item = (S::Value, u32, T)>,
         bytes: impl Fn(T) -> B,
         watch: &Watch,
         budget: &Budget,
     ) -> Result<(), Atom> {
-        let mut sorted: [Vec<(u64, u32, T)>; SHARDS] = std::array::from_fn(|_| Vec::new());
+        // A little more than a shard gets of a tile on average.
+        let room = pairs.size_hint().0.min(TILE) * 5 / 4 / SHARDS;
+        let mut sorted: [Vec<(S::Value, u32, T)>; SHARDS] =
+            std::array::from_fn(|_| Vec::with_capacity(room));
         loop {
             watch.check()?;
             let mut last = None;
@@ -301,7 +356,7 @@ impl<S: Shard> Pairs<S> {
     fn insert_in<T, B: AsRef<[u8]>>(
         &self,
         place: usize,
-        pairs: impl Iterator<Item = (u64, u32, T)>,
+        pairs: impl Iterator<Item = (S::Value, u32, T)>,
         bytes: impl Fn(T) -> B,
         budget: &Budget,
     ) -> Result<bool, Atom> {
@@ -395,7 +450,7 @@ impl Pairs<Bytes> {
                 let get = $get;
                 let pairs = rows(valid).map(|row| {
                     let value = get(row);
-                    (hash_bytes(hasher, value.as_ref()), groups[row], row)
+                    (hash_bytes(hasher, value.as_ref()) as u32, groups[row], row)
                 });
                 self.insert(pairs, &get, watch, budget)
             }};
@@ -451,5 +506,28 @@ mod tests {
         assert!(lock(&shards.shards[0]).len() < 100);
         assert!(added.is_ok_and(|all| !all));
         assert_eq!(budget.held(), EACH);
+    }
+
+    #[test]
+    fn values_of_any_length_are_found_again() {
+        let mut texts = Texts::default();
+        let lengths = [
+            0,
+            1,
+            1_000,
+            1_020,
+            1_021,
+            SLAB - LEN,
+            SLAB,
+            SLAB + 1,
+            3,
+            70_000,
+        ];
+        let value = |n: usize| vec![n as u8; lengths[n % lengths.len()]];
+        let places: Vec<_> = (0..200).map(|n| texts.push(&value(n)).unwrap()).collect();
+        for (n, at) in places.into_iter().enumerate() {
+            assert!(texts.get(at) == value(n), "value {n}");
+        }
+        assert_eq!(size_of::<Pair>(), 16);
     }
 }
