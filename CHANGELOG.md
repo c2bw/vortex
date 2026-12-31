@@ -2,7 +2,7 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
-## 0.1.10 (unreleased)
+## 0.1.10 (2026-12-31)
 
 - **Fixed**: batches of `Vortex.IPC` and `Vortex.Arrow` streams no longer carry the text of rows outside of the batch. A stream of 500,000 URLs in batches of 1,024 takes 17 MB with `Vortex.IPC` instead of 275. Small batches of a file written with `compression: :compact` no longer fail.
 - **Fixed**: a session or VM with a small queue could answer `:busy` although a place in the queue was free, when a waiting request was just about to start.
