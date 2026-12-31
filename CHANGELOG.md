@@ -2,6 +2,35 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## 0.1.10 (unreleased)
+
+- **Fixed**: batches of `Vortex.IPC` and `Vortex.Arrow` streams no longer carry the text of rows outside of the batch. A stream of 500,000 URLs in batches of 1,024 takes 17 MB with `Vortex.IPC` instead of 275. Small batches of a file written with `compression: :compact` no longer fail.
+- **Fixed**: a session or VM with a small queue could answer `:busy` although a place in the queue was free, when a waiting request was just about to start.
+- **Improved**: `Vortex.top/4` leaves out blocks and files whose statistics show that they hold none of the best rows. The latest 10 of 2 million rows in order of time take 3 ms instead of 14, and 3 instead of 165 with a second key. In remote files, blocks are left out from about 4 million rows: the latest 10 of 5 million read 0.1 MB instead of 25. For large files in no order, looking at the statistics can take a few milliseconds more, or up to a third more time with remote ones.
+- **Improved**: `Vortex.top/4` by text or several keys looks for the best rows on all workers, about four times as fast. Over many files whose later ones hold better rows it is about six times as fast.
+- **Improved**: `:count_distinct` in `Vortex.group_by/4` is two to five times faster with many different values, as all workers now add them.
+- **Improved**: `Vortex.group_by/4` over many files with many groups is about two to three times faster by text or by several keys, as several threads now merge the groups of the files. By integers it gains less.
+- **Improved**: `:first` and `:last` in `group_by/4` take the values of a batch together instead of one at a time. With thousands of groups they are two to fourteen times faster.
+- **Improved**: `aggregate/3` skips the parts of a file in which no row can match a `where:` that all aggregates share, as `filter/2` does. For 1% of a sorted column this is fifteen times faster.
+- **Improved**: `:min` and `:max` of text use all workers, and like `:count_distinct` in memory read only the dictionary of a column that has one. For few distinct texts both are more than ten times faster.
+- **Improved**: `Vortex.Array.sort/2` sorts large tables on several threads. A million rows sort two to four times faster by numbers, and five times or more by text with many distinct values, UUIDs or wide decimals.
+- **Changed**: `Vortex.Array.sort/2` returns the rows of tables of up to 16 columns in place instead of row numbers over the old order, so that aggregating, converting or writing them no longer gathers them each time, which is two to nine times faster. The result takes memory of its own, within a limit for columns that compress well. If you use only a few rows of it, sorting in dozens of processes at once can take longer than before.
+- **Improved**: `Vortex.collect/2` and `Vortex.count/2` of a filter with a limit read few blocks first, and more only if those have too few matches. With early matches they are two to four times faster and read a tenth to a third of the bytes. If the limit is never reached, they can take a millisecond or two longer.
+- **Improved**: `Vortex.stream!/2` and cursors read one block first and more as the consumer goes on. The first batch comes two to four times sooner, and a consumer that stops early reads far less.
+- **Improved**: `Vortex.stream!/2` with a filter decodes its rows on all workers, and is 1.3 to 1.6 times faster. Its peak memory can be 10 to 30 MB higher.
+- **Improved**: `Vortex.stream!/2` of a remote file with few or narrow columns has more requests on the way. With 30 ms per request, a column of 32 MB takes 0.3 seconds instead of 0.8.
+- **Improved**: queries on an open file share the dictionaries and zone maps that they read, except for remote files without a cache. Reading single rows of a text column with many different values, or of a file with 1,000 columns, is three to four times faster. All open files together keep up to about 64 MiB for this, which `Vortex.Runtime.stats/0` shows as `:reader_bytes`.
+- **Improved**: a filter such as `(day == ^a and x > 3) or (day == ^b and x > 5)` on a dataset skips the files of other days without opening them. With 500 files it takes 2 ms instead of 87.
+- **Improved**: `Vortex.collect/2`, `Vortex.count/2` and `Vortex.stream!/2` of a dataset with a filter and a limit read more and more files at a time when the first is not enough. With a match in the last of 500 files, collecting takes a quarter of the time.
+- **Improved**: `time_bucket` of timestamps with a time zone, UTC included, looks up the offset once for each time between two clock changes. Grouping a million rows of a file by hour takes 12 to 14 ms instead of 43 to 59 when they are in order.
+- **Improved**: dates, times, timestamps and decimals are made natively, also inside rows and nested values. Rows with a date take a quarter of the time, and timestamps close to each other too. A `DateTime` far from those before it in its column takes more memory than before, about 35 words instead of 21.
+- **Improved**: decimals are read from their buffer at once. With `structs: false`, columns of short decimals take a fifteenth of the time or less.
+- **Improved**: `Vortex.Array.from_rows/2` without a `:schema` takes about half the time for plain values, and `from_list/2` and `from_columns/2` without a type take a fifth to a half of the time for lists, maps and decimals.
+- **Improved**: writes with `:partition_by` decode each column once to split the rows, and finish and upload up to 8 files at once, unless the session or the VM has a queue of fewer than 16 places. 64 to 256 files on disk take about a sixth of the time, and 32 files to a store with 50 ms latency an eighth.
+- **Changed**: files of a write with `:partition_by` that are uploaded at the same time may each take `:timeout` times their number, and `:request_timeout` of a storage client counts the time of such uploads only by their share. Uploads that hang take longer to fail. When a file fails, `details.remaining` may now also list files that come after it.
+- **Added**: the option `:upload_concurrency` of writes to a store, such as `Vortex.Storage.write/4`, sets how many parts of a multipart upload are sent at once, 4 by default, which takes less than half of the time at 50 ms latency. An upload now holds up to 32 MiB in memory by default instead of 8, which `upload_buffer_bytes` reports.
+- **Improved**: opening a remote file takes one request instead of two, or two instead of three with a large footer. Servers without ranges that count from the end still work.
+
 ## 0.1.9 (2026-12-27)
 
 - **Improved**: `Vortex.group_by/4` by text or by several keys looks up the groups on all workers. With many groups it is two to four times faster on 8 workers.
