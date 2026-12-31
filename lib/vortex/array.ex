@@ -25,6 +25,8 @@ defmodule Vortex.Array do
   # result keeps as chunks.
   @call_bytes 64 * 1024 * 1024
   @part_rows 65_536
+  # How many values tell the type of a column, if it is one of `DType.guessable?/1`.
+  @first_rows 100
   @unlimited {0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF}
 
   @behaviour Access
@@ -96,10 +98,26 @@ defmodule Vortex.Array do
   def from_list(values, opts \\ []) when is_list(values) do
     opts = Options.validate!(opts, dtype: nil)
 
-    with {:ok, dtype} <- infer(values, DType.normalize(opts[:dtype]), nil, :from_list) do
+    with :error <- guessed_list(values, opts[:dtype]),
+         {:ok, dtype} <- infer(values, DType.normalize(opts[:dtype]), nil, :from_list) do
       decode_list(values, dtype, @part_rows) |> from_native(:from_list)
     end
   end
+
+  # Finding the type of lists and maps takes about as long as building an array of them. So the
+  # first ones tell the type, and if that is wrong, building fails and all are looked at.
+  defp guessed_list([first | _] = values, nil) when is_list(first) or is_map(first) do
+    with {first, [_ | _]} <- Enum.split(values, @first_rows),
+         {:ok, dtype} <- DType.infer(first),
+         true <- DType.guessable?(dtype),
+         {:ok, encoded} <- Native.array_from_list(values, dtype) do
+      {:ok, wrap(encoded)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp guessed_list(_values, _dtype), do: :error
 
   @doc "Builds a vector or raises a typed error."
   @spec from_list!(list(), keyword()) :: t()
@@ -403,49 +421,50 @@ defmodule Vortex.Array do
     end
   end
 
-  # Rows that all have the keys of the first are read twice, for their types and their values,
-  # without building columns.
-  defp inferred_rows([first | _] = rows, nil, :error)
-       when is_map(first) and not is_struct(first) and map_size(first) > 0 do
-    keys = first |> Map.keys() |> Enum.sort()
+  # Without `missing: nil`, rows with other keys than the first are an error.
+  defp inferred_rows(rows, nil, missing) do
+    gaps = is_nil(missing)
 
-    with true <- Enum.all?(keys, &(is_atom(&1) or is_binary(&1))),
-         names = Enum.map(keys, &Options.name!/1),
-         true <- Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
-         {:ok, fields} <- DType.infer_rows(rows, Enum.zip(keys, names), map_size(first)),
-         {:ok, encoded} <- decode_rows(rows, fields, false) do
+    with :error <- guessed_rows(rows, gaps),
+         {:ok, columns} <- Native.array_infer_rows(rows, gaps),
+         {:ok, fields} <- inferred_fields(columns, gaps),
+         {:ok, encoded} <- decode_rows(rows, fields, gaps) do
       {:ok, wrap(encoded)}
     else
-      _ -> :error
-    end
-  end
-
-  # Rows whose keys may differ. Columns that the native library does not type are inferred here.
-  defp inferred_rows(rows, nil, nil) do
-    with {:ok, [_ | _] = columns} <- Native.array_infer_rows(rows),
-         columns = Enum.map(columns, fn {key, _, _} = column -> {Options.name!(key), column} end),
-         names = Enum.map(columns, &elem(&1, 0)),
-         true <- Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
-         {:ok, fields} <- filled_fields(Enum.sort_by(columns, &elem(&1, 0)), rows, []),
-         {:ok, encoded} <- decode_rows(rows, fields, true) do
-      {:ok, wrap(encoded)}
-    else
+      {:ok, %__MODULE__{}} = array -> array
       _ -> :error
     end
   end
 
   defp inferred_rows(_rows, _schema, _missing), do: :error
 
-  defp filled_fields([], _rows, fields), do: {:ok, Enum.reverse(fields)}
-
-  defp filled_fields([{name, {key, _nullable, nil}} | rest], rows, fields) do
-    with {:ok, dtype} <- rows |> Enum.map(&Map.get(&1, key)) |> DType.infer(),
-         do: filled_fields(rest, rows, [{name, dtype} | fields])
+  # The first rows tell the types of columns, as in `guessed_list/2`. Here, nulls are allowed in
+  # all of them, and columns that turn out to have none are not nullable.
+  defp guessed_rows(rows, gaps) do
+    with {first, [_ | _]} <- Enum.split(rows, @first_rows),
+         {:ok, columns} <- Native.array_infer_rows(first, gaps),
+         {[_ | _] = guessed, others} <- Enum.split_with(columns, &DType.guessable?(elem(&1, 1))),
+         keys = Enum.map(others, &elem(&1, 0)),
+         {:ok, dtypes} <- if(keys == [], do: {:ok, []}, else: Native.array_infer_keys(rows, keys)),
+         guessed = Enum.map(guessed, fn {key, dtype} -> {key, DType.nullable(dtype)} end),
+         {:ok, fields} <- inferred_fields(guessed ++ Enum.zip(keys, dtypes), gaps),
+         {:ok, encoded} <- Native.array_from_rows(rows, fields, gaps, true) do
+      {:ok, wrap(encoded)}
+    else
+      _ -> :error
+    end
   end
 
-  defp filled_fields([{name, {_key, nullable, dtype}} | rest], rows, fields) do
-    dtype = if nullable, do: {:nullable, dtype}, else: dtype
-    filled_fields(rest, rows, [{name, dtype} | fields])
+  # The fields in the order in which `from_rows_fallback/4` passes them to `from_columns/2`.
+  defp inferred_fields(columns, gaps) do
+    columns = if gaps, do: columns, else: Enum.sort(columns)
+    fields = Enum.map(columns, fn {key, dtype} -> {Options.name!(key), dtype} end)
+    fields = if gaps, do: Enum.sort_by(fields, &elem(&1, 0)), else: fields
+    names = Enum.map(fields, &elem(&1, 0))
+
+    if names != [] and Enum.all?(names, &String.valid?/1) and Enum.uniq(names) == names,
+      do: {:ok, fields},
+      else: :error
   end
 
   defp decode_rows(rows, fields, missing_nil) do
@@ -454,7 +473,7 @@ defmodule Vortex.Array do
   end
 
   defp decode_rows(rows, fields, missing_nil, part_rows) do
-    result = Native.array_from_rows(rows, fields, missing_nil)
+    result = Native.array_from_rows(rows, fields, missing_nil, false)
 
     with {:error, reason} <- result,
          true <- too_large?(reason) and match?([_, _ | _], rows) do
@@ -1319,8 +1338,13 @@ defmodule Vortex.Array do
         {:cont, [{name, dtype, array.reference} | acc]}
 
       {name, values}, acc ->
-        case infer(values, Map.get(explicit, name), name, operation) do
-          {:ok, dtype} -> {:cont, [{name, dtype, values} | acc]}
+        dtype = Map.get(explicit, name)
+
+        with :error <- guessed_list(values, dtype),
+             {:ok, dtype} <- infer(values, dtype, name, operation) do
+          {:cont, [{name, dtype, values} | acc]}
+        else
+          {:ok, %__MODULE__{} = array} -> {:cont, [{name, array.dtype, array.reference} | acc]}
           error -> {:halt, error}
         end
     end)

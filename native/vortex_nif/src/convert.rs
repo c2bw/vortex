@@ -11,7 +11,7 @@ use rustler::sys::{
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
 use vortex::array::arrays::{
     BoolArray, ChunkedArray, DecimalArray, ExtensionArray, FixedSizeListArray, ListViewArray,
-    PrimitiveArray, StructArray,
+    PrimitiveArray, StructArray, VarBinViewArray,
 };
 use vortex::array::builders::{ArrayBuilder, VarBinViewBuilder, builder_with_capacity_in};
 use vortex::array::validity::Validity;
@@ -2340,6 +2340,20 @@ impl ColBuilder {
         Ok(())
     }
 
+    /// Makes a column not nullable if it got no nulls. This is for the types that Elixir guesses.
+    fn tighten(&mut self) {
+        match self {
+            Self::I64(_, valid, _) | Self::F64(_, valid) | Self::Bool(_, valid) => {
+                valid.nullable &= valid.bits.is_some();
+            }
+            Self::Struct(_, valid, _) => valid.nullable &= valid.bits.is_some(),
+            Self::List(list) => list.valid.nullable &= list.valid.bits.is_some(),
+            // Its builder knows whether there are nulls.
+            Self::VarBin { nullable, .. } => *nullable = false,
+            _ => {}
+        }
+    }
+
     fn finish(self) -> Result<ArrayRef, Atom> {
         fn wrap_ext(storage: ArrayRef, ext: Option<ExtDTypeRef>) -> Result<ArrayRef, Atom> {
             match ext {
@@ -2378,7 +2392,28 @@ impl ColBuilder {
             Self::F32(d, v) => Ok(PrimitiveArray::new(frozen(d), v.finish()).into_array()),
             Self::F64(d, v) => Ok(PrimitiveArray::new(frozen(d), v.finish()).into_array()),
             Self::Bool(d, v) => Ok(BoolArray::new(d.freeze(), v.finish()).into_array()),
-            Self::VarBin { mut builder, .. } => Ok(builder.finish_into_varbinview().into_array()),
+            Self::VarBin {
+                mut builder,
+                nullable,
+                ..
+            } => {
+                let array = builder.finish_into_varbinview();
+                let valid = array.validity().map_err(|_| atoms::internal())?;
+                if nullable || !matches!(valid, Validity::AllValid) {
+                    return Ok(array.into_array());
+                }
+                let parts = array.into_data_parts();
+                // SAFETY: Only the nullability changes, and there are no nulls.
+                let array = unsafe {
+                    VarBinViewArray::new_handle_unchecked(
+                        parts.views,
+                        parts.buffers,
+                        parts.dtype.as_nonnullable(),
+                        Validity::NonNullable,
+                    )
+                };
+                Ok(array.into_array())
+            }
             Self::Uuid(d, v, ext, len) => {
                 let bytes = PrimitiveArray::new(frozen(d), Validity::NonNullable).into_array();
                 FixedSizeListArray::try_new(bytes, UUID_BYTES as u32, v.finish(), len)
@@ -2517,12 +2552,15 @@ impl ListBuilder {
 /// Decodes a BEAM list of row maps directly into a `StructArray` in a single pass,
 /// using pre-encoded binary/existing-atom keys and raw `enif_*` typed column builders.
 /// Wired into `#[rustler::nif] fn array_from_rows` in Wave 2.
+///
+/// With `tighten`, columns of guessed types that turn out to have no nulls are not nullable.
 #[allow(dead_code)]
 pub fn rows_input(
     env: Env<'_>,
     rows: Term<'_>,
     schema: Vec<(String, DType)>,
     missing_nil: bool,
+    tighten: bool,
     budget: &mut usize,
     max_rows: usize,
 ) -> Result<ArrayRef, (Atom, Option<String>, usize)> {
@@ -2622,7 +2660,10 @@ pub fn rows_input(
 
     let mut names = Vec::with_capacity(ncols);
     let mut children = Vec::with_capacity(ncols);
-    for col in columns {
+    for mut col in columns {
+        if tighten {
+            col.builder.tighten();
+        }
         let array = col
             .builder
             .finish()

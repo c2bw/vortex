@@ -108,14 +108,14 @@ defmodule Vortex.DType do
   @doc false
   # The same type with nulls allowed everywhere but in the row itself.
   def all_nullable({:struct, fields}),
-    do: {:struct, for({name, dtype} <- fields, do: {name, nullable(dtype)})}
+    do: {:struct, for({name, dtype} <- fields, do: {name, deep_nullable(dtype)})}
 
   def all_nullable(dtype), do: dtype
 
-  defp nullable({:nullable, dtype}), do: nullable(dtype)
-  defp nullable({:struct, _} = dtype), do: {:nullable, all_nullable(dtype)}
-  defp nullable({:list, dtype}), do: {:nullable, {:list, nullable(dtype)}}
-  defp nullable(dtype), do: {:nullable, dtype}
+  defp deep_nullable({:nullable, dtype}), do: deep_nullable(dtype)
+  defp deep_nullable({:struct, _} = dtype), do: {:nullable, all_nullable(dtype)}
+  defp deep_nullable({:list, dtype}), do: {:nullable, {:list, deep_nullable(dtype)}}
+  defp deep_nullable(dtype), do: {:nullable, dtype}
 
   @doc false
   def fields({:struct, fields}), do: fields
@@ -197,21 +197,27 @@ defmodule Vortex.DType do
   defp kind(_value), do: "other terms"
 
   @doc false
-  # Flat columns of one kind take a fast path. Others are merged value by value: integers and
-  # floats become floats, atoms become text, and lists and maps combine what they hold. The
-  # native decoder checks that text is valid UTF-8.
+  # Flat columns of one kind take a fast path. For others, the native library merges the types of
+  # all values: integers and floats become floats, atoms become text, and lists and maps combine
+  # what they hold. `infer_problem/2` follows the same rules. The native decoder checks that text
+  # is valid UTF-8.
   def infer(values) do
-    with :error <- infer(values, false) do
-      values
-      |> Enum.reduce_while({false, :none}, fn value, type ->
-        case merge(type, type_of(value)) do
-          :error -> {:halt, :error}
-          type -> {:cont, type}
-        end
-      end)
-      |> dtype_of()
-    end
+    with :error <- infer(values, false),
+         {:error, _} <- Vortex.Native.array_infer(values),
+         do: :error
   end
+
+  @doc false
+  # Whether an array of an inferred type only takes values that have this type. Integers also
+  # stand for stored dates and decimals, and all time zones are taken as one.
+  def guessable?({:nullable, dtype}), do: guessable?(dtype)
+  def guessable?({:list, dtype}), do: guessable?(dtype)
+  def guessable?({:struct, fields}), do: Enum.all?(fields, &guessable?(elem(&1, 1)))
+  def guessable?(dtype), do: dtype in [:bool, :i64, :f64, :utf8]
+
+  @doc false
+  def nullable({:nullable, _} = dtype), do: dtype
+  def nullable(dtype), do: {:nullable, dtype}
 
   # A partial type is {nullable?, kind}. The kind :none stands for no values yet.
   defp type_of(nil), do: {true, :none}
@@ -297,37 +303,6 @@ defmodule Vortex.DType do
 
   defp merge_kinds(_, _), do: :error
 
-  defp dtype_of(:error), do: :error
-
-  defp dtype_of({nullable, kind}) do
-    with {:ok, dtype} <- dtype_of_kind(kind),
-         do: {:ok, if(nullable, do: {:nullable, dtype}, else: dtype)}
-  end
-
-  defp dtype_of_kind(:none), do: :error
-  defp dtype_of_kind(:special), do: {:ok, :f64}
-  defp dtype_of_kind(:atom), do: {:ok, :utf8}
-
-  # 38 digits leave room for larger values in later batches.
-  defp dtype_of_kind({:digits, whole, scale}) when whole + scale <= 76,
-    do: {:ok, {:decimal, max(whole + scale, 38), scale}}
-
-  defp dtype_of_kind({:digits, _, _}), do: :error
-
-  defp dtype_of_kind({:list, type}) do
-    with {:ok, dtype} <- dtype_of(type), do: {:ok, {:list, dtype}}
-  end
-
-  defp dtype_of_kind({:struct, fields}) do
-    fields = for {name, type} <- Enum.sort(fields), do: {name, dtype_of(type)}
-
-    if Enum.any?(fields, &match?({_, :error}, &1)),
-      do: :error,
-      else: {:ok, {:struct, for({name, {:ok, dtype}} <- fields, do: {name, dtype})}}
-  end
-
-  defp dtype_of_kind(dtype), do: {:ok, dtype}
-
   defp infer([nil | rest], _nullable), do: infer(rest, true)
   defp infer([value | _] = values, nullable) when is_float(value), do: floats(values, nullable)
   defp infer([value | _] = values, nullable) when is_integer(value), do: ints(values, nullable)
@@ -371,62 +346,6 @@ defmodule Vortex.DType do
     do: calendar_rest(rest, module, nil, dtype, nullable)
 
   defp calendar_rest(_rest, _module, _zone, _dtype, _nullable), do: :error
-
-  @doc false
-  # Single-pass schema inference over uniform row maps (missing: :error).
-  def infer_rows(rows, key_pairs, expected_size) do
-    initial = Enum.map(key_pairs, fn {key, name} -> {key, name, {false, :none}} end)
-    infer_rows_loop(rows, 0, expected_size, initial)
-  end
-
-  defp infer_rows_loop([], _idx, _size, cols), do: finish_inferred_cols(cols, [])
-
-  defp infer_rows_loop([row | rest], idx, size, cols)
-       when is_map(row) and not is_struct(row) and map_size(row) == size do
-    case update_row_cols(cols, row, []) do
-      {:ok, next_cols} -> infer_rows_loop(rest, idx + 1, size, next_cols)
-      :mismatch_keys -> {:mismatch_keys, idx}
-      {:infer_error, name, key} -> {:infer_error, name, key}
-    end
-  end
-
-  defp infer_rows_loop([_row | _rest], idx, _size, _cols), do: {:mismatch_keys, idx}
-
-  defp update_row_cols([], _row, acc), do: {:ok, :lists.reverse(acc)}
-
-  defp update_row_cols([{key, name, type} | rest], row, acc) do
-    case row do
-      %{^key => value} ->
-        case merge_value(type, value) do
-          :error -> {:infer_error, name, key}
-          next_type -> update_row_cols(rest, row, [{key, name, next_type} | acc])
-        end
-
-      _ ->
-        :mismatch_keys
-    end
-  end
-
-  defp finish_inferred_cols([], acc), do: {:ok, :lists.reverse(acc)}
-
-  defp finish_inferred_cols([{key, name, type} | rest], acc) do
-    case dtype_of(type) do
-      {:ok, dtype} -> finish_inferred_cols(rest, [{name, dtype} | acc])
-      :error -> {:infer_error, name, key}
-    end
-  end
-
-  defp merge_value({_, :i64} = t, v) when is_integer(v), do: t
-  defp merge_value({_, :f64} = t, v) when is_float(v), do: t
-  defp merge_value({_, :utf8} = t, v) when is_binary(v), do: t
-  defp merge_value({_, :bool} = t, v) when is_boolean(v), do: t
-  defp merge_value({true, _} = t, nil), do: t
-  defp merge_value({false, kind}, nil), do: {true, kind}
-  defp merge_value({n, :none}, v) when is_integer(v), do: {n, :i64}
-  defp merge_value({n, :none}, v) when is_float(v), do: {n, :f64}
-  defp merge_value({n, :none}, v) when is_binary(v), do: {n, :utf8}
-  defp merge_value({n, :none}, v) when is_boolean(v), do: {n, :bool}
-  defp merge_value(type, value), do: merge(type, type_of(value))
 
   for {name, guard, dtype} <- [
         {:floats, :is_float, :f64},

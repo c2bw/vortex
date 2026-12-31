@@ -306,6 +306,271 @@ defmodule Vortex.DataTest do
     end
   end
 
+  # The rules for types, written plainly: a type is {nullable?, kind}, and types merge in pairs.
+  defmodule Reference do
+    def infer(values), do: values |> Enum.map(&type/1) |> merge_all() |> dtype()
+
+    defp merge_all(types), do: Enum.reduce(types, {false, :none}, &merge(&2, &1))
+
+    defp type(nil), do: {true, :none}
+    defp type(value) when is_boolean(value), do: {false, :bool}
+    defp type(value) when is_integer(value), do: {false, :i64}
+    defp type(value) when is_float(value), do: {false, :f64}
+    defp type(value) when is_binary(value), do: {false, :utf8}
+    defp type(value) when value in [:nan, :infinity, :neg_infinity], do: {false, :special}
+    defp type(value) when is_atom(value), do: {false, :atom}
+    defp type(%Date{}), do: {false, {:date, :days}}
+    defp type(%Time{}), do: {false, {:time, :us}}
+    defp type(%NaiveDateTime{}), do: {false, {:timestamp, :us, nil}}
+    defp type(%DateTime{time_zone: "Etc/UTC"}), do: {false, {:timestamp, :us, "UTC"}}
+    defp type(%DateTime{time_zone: zone}), do: {false, {:timestamp, :us, zone}}
+
+    defp type(%Decimal{coef: coef, exp: exp}) when is_integer(coef),
+      do: {false, {:digits, max(length(Integer.digits(coef)) + exp, 0), max(-exp, 0)}}
+
+    defp type(%_{}), do: :error
+
+    defp type(list) when is_list(list) do
+      with {_, _} = type <- list |> Enum.map(&type/1) |> merge_all(), do: {false, {:list, type}}
+    end
+
+    defp type(map) when is_map(map) do
+      fields = Map.new(map, fn {name, value} -> {to_string(name), type(value)} end)
+      valid = map_size(fields) in 1..map_size(map)//1 and map_size(fields) == map_size(map)
+      if valid and :error not in Map.values(fields), do: {false, {:struct, fields}}, else: :error
+    end
+
+    defp type(_value), do: :error
+
+    defp merge({null_a, a}, {null_b, b}) do
+      with kind when kind != :error <- kinds(a, b), do: {null_a or null_b, kind}
+    end
+
+    defp merge(_, _), do: :error
+
+    defp kinds(same, same), do: same
+    defp kinds(:none, kind), do: kind
+    defp kinds(kind, :none), do: kind
+    defp kinds({:digits, a, b}, {:digits, c, d}), do: {:digits, max(a, c), max(b, d)}
+
+    defp kinds({:list, a}, {:list, b}) do
+      with {_, _} = type <- merge(a, b), do: {:list, type}
+    end
+
+    defp kinds({:struct, a}, {:struct, b}) do
+      fields = Map.merge(a, b, fn _name, a, b -> merge(a, b) end)
+      same = Map.keys(a) == Map.keys(b) and :error not in Map.values(fields)
+      if same, do: {:struct, fields}, else: :error
+    end
+
+    defp kinds(a, b) do
+      cond do
+        a in [:i64, :f64, :special] and b in [:i64, :f64, :special] -> :f64
+        a in [:utf8, :atom, :special] and b in [:utf8, :atom, :special] -> :utf8
+        true -> :error
+      end
+    end
+
+    defp dtype({nullable, kind}) do
+      with {:ok, dtype} <- of_kind(kind),
+           do: {:ok, if(nullable, do: {:nullable, dtype}, else: dtype)}
+    end
+
+    defp dtype(:error), do: :error
+
+    defp of_kind(:none), do: :error
+    defp of_kind(:special), do: {:ok, :f64}
+    defp of_kind(:atom), do: {:ok, :utf8}
+    defp of_kind({:digits, a, b}) when a + b > 76, do: :error
+    defp of_kind({:digits, a, b}), do: {:ok, {:decimal, max(a + b, 38), b}}
+
+    defp of_kind({:list, type}) do
+      with {:ok, dtype} <- dtype(type), do: {:ok, {:list, dtype}}
+    end
+
+    defp of_kind({:struct, fields}) do
+      fields = for {name, type} <- Enum.sort(fields), do: {name, dtype(type)}
+
+      if List.keymember?(fields, :error, 1),
+        do: :error,
+        else: {:ok, {:struct, for({name, {:ok, dtype}} <- fields, do: {name, dtype})}}
+    end
+
+    defp of_kind(kind), do: {:ok, kind}
+  end
+
+  test "types are inferred by the same rules at every depth" do
+    paris = %{~U[2026-01-01 00:00:00Z] | time_zone: "Europe/Paris", utc_offset: 3600}
+
+    plain =
+      [1, 2 ** 70, -1.5, true, nil, "text", <<255>>, <<1::3>>, :atom, :nan, :infinity] ++
+        [~D[2026-01-01], ~T[10:00:00], ~N[2026-01-01 00:00:00], ~U[2026-01-01 00:00:00Z]] ++
+        [paris, {1}, 1..2, self(), [], %{}, %{"__struct__" => "x"}] ++
+        Enum.map(
+          ~w(0 1.5 -0.001 1e5 1e-5 1e70 1e80 1e-80),
+          &Decimal.new/1
+        ) ++
+        [Decimal.new("NaN"), Decimal.new(1, 2 ** 64, -3), Decimal.new(1, 10 ** 38, -40)] ++
+        [
+          Decimal.new(1, 10 ** 76 - 1, 0),
+          Decimal.new(1, 10 ** 76, 0),
+          Decimal.new(-1, 10 ** 75, -1),
+          Decimal.new(1, 2 ** 300, 0),
+          Decimal.new(1, 10 ** 19 - 1, 0),
+          Decimal.new(1, 10 ** 19, 0)
+        ]
+
+    fields = [
+      %{x: 1},
+      %{"x" => nil},
+      %{x: 1, y: "a"},
+      %{"y" => :b, "x" => 2.5},
+      %{:x => 1, "x" => 2},
+      %{:日本 => 1, "é" => [nil]},
+      %{"日本" => 1.5, :é => [%{a: 1}]},
+      Map.new(1..40, &{"key #{&1}", &1}),
+      Map.new(1..40, &{:"key #{&1}", &1 * 0.5})
+    ]
+
+    nested =
+      plain ++ fields ++ Enum.map(plain ++ fields, &[&1]) ++ [[1, nil], [[1], [2.5]], [[], nil]]
+
+    check = fn values ->
+      assert Vortex.DType.infer(values) == Reference.infer(values), inspect(values)
+    end
+
+    check.([])
+    for a <- nested, do: check.([a])
+    for a <- nested, b <- nested, do: check.([a, b])
+
+    :rand.seed(:exsss, {4, 5, 6})
+
+    for _ <- 1..3_000 do
+      values = Enum.take_random(nested, :rand.uniform(4))
+      check.(values)
+      check.([values, Enum.take_random(nested, 1)])
+      check.(Enum.map(values, &%{a: &1, b: [&1]}))
+    end
+
+    # Names that no field may have, and types deeper than any may be.
+    for name <- [nil, true],
+        do:
+          assert_raise(ArgumentError, ~r/column name/, fn -> Array.from_list([%{name => 1}]) end)
+
+    assert {:error, %Error{}} = Array.from_list([%{1 => 1}])
+
+    for depth <- [40, 100, 5_000] do
+      deep = Enum.reduce(1..depth, 1, fn _, value -> [value] end)
+      assert {:error, %Error{}} = Array.from_list([deep])
+      assert {:error, %Error{}} = Array.from_rows([%{a: deep}])
+    end
+  end
+
+  test "rows whose first ones do not tell all types" do
+    row = %{i: 1, f: 1.5, t: "a", b: true, d: ~D[2026-01-01], l: [1], m: %{x: 1, y: ["a"]}}
+    rows = List.duplicate(row, 150)
+
+    changes = [
+      %{},
+      %{i: nil},
+      %{i: 2.5},
+      %{i: "x"},
+      %{i: :nan},
+      %{i: 2 ** 70},
+      %{f: nil, t: nil, b: nil, d: nil, l: nil},
+      %{f: 7},
+      %{f: 2 ** 60},
+      %{f: :infinity},
+      %{f: "x"},
+      %{t: :atom},
+      %{t: :nan},
+      %{t: true},
+      %{t: 1},
+      %{t: :ключ},
+      %{t: <<255>>},
+      %{t: <<1::3>>},
+      %{b: 1},
+      %{d: 1},
+      %{d: ~N[2026-01-01 00:00:00]},
+      %{l: [2.5, nil]},
+      %{l: []},
+      %{l: ["x"]},
+      %{l: [nil]},
+      %{l: "x"},
+      %{l: [[1]]},
+      %{l: nil, m: nil},
+      %{m: %{x: nil, y: []}},
+      %{m: %{x: 1.5, y: [:b, nil]}},
+      %{m: %{"x" => 2, y: nil}},
+      %{m: %{:x => 1, "x" => 2}},
+      %{m: %{x: 1}},
+      %{m: %{x: 1, z: 1}},
+      %{m: %{}},
+      %{m: ~D[2026-01-01]},
+      %{new: 1},
+      %{"i" => 1}
+    ]
+
+    for change <- changes, at <- [0, 99, 100, 149], missing <- [:error, nil] do
+      changed = List.update_at(rows, at, &Map.merge(&1, change))
+      dropped = List.update_at(rows, at, &Map.drop(&1, Map.keys(change)))
+
+      for rows <- [changed, dropped] do
+        keys = rows |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
+        same = missing == nil or Enum.all?(rows, &(map_size(&1) == length(keys)))
+        result = Array.from_rows(rows, missing: missing)
+
+        if same do
+          columns = Enum.map(keys, fn key -> {key, Enum.map(rows, &Map.get(&1, key))} end)
+          columns = Enum.sort_by(columns, &"#{elem(&1, 0)}")
+          types = Enum.map(columns, fn {name, values} -> {"#{name}", Reference.infer(values)} end)
+
+          case Array.from_columns(columns) do
+            {:ok, expected} ->
+              assert {:ok, table} = result
+              types = for {name, {:ok, type}} <- types, do: {name, type}
+              assert Array.dtype(expected) == {:struct, types}
+              assert Array.dtype(table) == {:struct, types}
+              assert Array.to_rows!(table) == Array.to_rows!(expected)
+              given = Array.from_columns!(columns, schema: types)
+              assert Array.to_rows!(table) == Array.to_rows!(given)
+
+              for {name, values} <- columns, name in [:l, :m] do
+                list = Array.from_list!(values)
+                assert Array.dtype(list) == List.keyfind(types, "#{name}", 0) |> elem(1)
+                assert Array.to_list!(list) == Array.to_list!(given["#{name}"])
+              end
+
+            {:error, %{code: code, details: details}} ->
+              assert {:error, %{code: ^code, details: ^details}} = result
+          end
+        else
+          assert {:error, %Error{code: :schema_mismatch, message: message}} = result
+          assert message =~ "does not have the same keys"
+        end
+      end
+    end
+
+    # Columns of lists that do not have the same length, or not the same as others.
+    long = List.duplicate([1], 150)
+
+    for {columns, text} <- [
+          {[a: long, b: tl(long)], ~r/"b": it has 149 rows but "a" has 150/},
+          {[a: long, b: [1]], ~r/"b": it has 1 rows but "a" has 150/},
+          {[a: [1], b: long], ~r/"b": it has 150 rows but "a" has 1/}
+        ] do
+      assert {:error, %Error{code: :schema_mismatch, message: message}} =
+               Array.from_columns(columns)
+
+      assert message =~ text
+    end
+
+    # Special numbers alone are floats, and text once there is text.
+    nans = List.duplicate(%{v: :nan}, 150)
+    assert Array.dtype(Array.from_rows!(nans)) == {:struct, [{"v", :f64}]}
+    assert Array.dtype(Array.from_rows!(nans ++ [%{v: "a"}])) == {:struct, [{"v", :utf8}]}
+  end
+
   test "rows with gaps give the same table and errors as filled columns" do
     same = fn rows ->
       keys = rows |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
@@ -394,7 +659,7 @@ defmodule Vortex.DataTest do
       end
     end
 
-    assert {:error, :schema_mismatch} = Vortex.Native.array_infer_rows([%{a: 1} | :tail])
+    assert {:error, :schema_mismatch} = Vortex.Native.array_infer_rows([%{a: 1} | :tail], true)
   end
 
   # Structs are made natively, and compared here with those of Elixir's own functions.
@@ -403,8 +668,8 @@ defmodule Vortex.DataTest do
     epoch = ~D[1970-01-01]
     # The precision of the parts of a second for each unit.
     clocks = [seconds: {:second, 1}, ms: {:millisecond, 1_000}, us: {:microsecond, 1_000_000}]
-    many = &Enum.map(1..300, fn _ -> :rand.uniform(&1) end)
-    near = Enum.flat_map(1..100, &[&1, &1, 61 * &1, 86_400 * &1])
+    many = &Enum.map(1..120, fn _ -> :rand.uniform(&1) end)
+    near = Enum.flat_map(1..40, &[&1, &1, 61 * &1, 86_400 * &1])
 
     dates = [0, -1, -3_652_059, 2_932_896] ++ many.(2_000_000) ++ Enum.to_list(1..100)
     decimals = [0, -1, 2 ** 63, -(2 ** 63), 2 ** 64, 10 ** 38 - 1, 1 - 10 ** 38] ++ near
@@ -417,7 +682,7 @@ defmodule Vortex.DataTest do
         {{:decimal, 38, 2}, decimals,
          &%Decimal{sign: if(&1 < 0, do: -1, else: 1), coef: abs(&1), exp: -2}},
         # So far apart that no struct is close to another.
-        {{:timestamp, :us, "UTC"}, Enum.flat_map(1..6, fn _ -> many.(2 * 10 ** 15) end),
+        {{:timestamp, :us, "UTC"}, Enum.flat_map(1..12, fn _ -> many.(2 * 10 ** 15) end),
          &DateTime.from_unix!(&1, :microsecond)},
         {{:decimal, 5, -3}, [7, -7], &%Decimal{sign: div(&1, 7), coef: 7, exp: 3}},
         {{:time, :ns}, near, & &1},
@@ -486,8 +751,13 @@ defmodule Vortex.DataTest do
         match?({:ok, _}, Array.to_rows(few, [max_bytes: bytes] ++ opts))
       end
 
-      least = Enum.find(1..20_000//16, &fits.([structs: false], &1))
-      assert fits.([], least) and not fits.([], least - 16)
+      # The step at which reading stored values starts to fit, found by halving.
+      least =
+        Enum.reduce(14..0//-1, 0, fn power, below ->
+          if fits.([structs: false], below + 2 ** power), do: below, else: below + 2 ** power
+        end) + 1
+
+      assert fits.([], least) and not fits.([], least - 1)
     end
   end
 

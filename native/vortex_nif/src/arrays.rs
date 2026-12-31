@@ -62,12 +62,21 @@ fn array_from_rows<'a>(
     rows: Term<'a>,
     schema: Term<'a>,
     missing_nil: bool,
+    tighten: bool,
 ) -> Term<'a> {
     guarded(env, || {
         let fields = decode_row_schema(schema)?;
         let mut budget = convert::MAX_INPUT_BYTES;
-        convert::rows_input(env, rows, fields, missing_nil, &mut budget, 1_000_000)
-            .map(EncodedArray::new)
+        convert::rows_input(
+            env,
+            rows,
+            fields,
+            missing_nil,
+            tighten,
+            &mut budget,
+            1_000_000,
+        )
+        .map(EncodedArray::new)
     })
 }
 
