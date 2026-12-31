@@ -6,7 +6,6 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use arrow_buffer::i256;
 use futures::StreamExt;
 use hashbrown::{HashMap, HashSet};
 use rustler::{Atom, Env, LocalPid, Resource, ResourceArc, Term};
@@ -20,9 +19,8 @@ use vortex::array::scalar_fn::builtin::operators::{CompareMode, CompareOperator,
 use vortex::array::scalar_fn::builtin::pack::Pack;
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute,
-    match_each_decimal_value_type, match_each_integer_ptype, match_each_signed_integer_ptype,
-    match_each_unsigned_integer_ptype,
+    ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute, match_each_integer_ptype,
+    match_each_signed_integer_ptype, match_each_unsigned_integer_ptype,
 };
 use vortex::buffer::Buffer;
 use vortex::dtype::half::f16;
@@ -34,17 +32,17 @@ use vortex::file::VortexFile;
 use vortex::functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::mask::Mask;
-use vortex::scalar::{DecimalValue, Scalar};
+use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
 use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
 use crate::crew::Crew;
-use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
+use crate::group::{Cells, Column, Slot, WIDE, fields, from_float, from_signed};
 use crate::hooks::{self, Fault};
 use crate::local::{engine_error, read_error};
 use crate::request::{self, Watch, caught, guarded};
 use crate::scan::Plan;
-use crate::sorting::{SPLIT_ROWS, sort_rows, tie_break};
+use crate::sorting::{each_run, entries, nulls_last, sort_rows, tie_break};
 use crate::{Array, EncodedArray, atoms, convert, engine};
 
 pub const RADIX_THRESHOLD: usize = 64;
@@ -423,154 +421,6 @@ pub fn positions_u32<'a>(rows: usize, valid: &Mask, get: impl Fn(usize) -> &'a [
     numbers
 }
 
-/// Builds `(encoded_key, row)` for valid rows and `nulls` for null rows of any column type.
-fn extract_primary_u32(
-    column: &Column,
-    descending: bool,
-    need_nulls: bool,
-) -> (Vec<(u64, u32)>, Vec<u32>) {
-    let rows = column.valid.len();
-    let valid_count = column.valid.true_count();
-    let mut valid_out = Vec::with_capacity(valid_count);
-    let mut nulls = if need_nulls {
-        Vec::with_capacity(rows - valid_count)
-    } else {
-        Vec::new()
-    };
-    if valid_count == 0 {
-        if need_nulls {
-            nulls.extend(0..rows as u32);
-        }
-        return (valid_out, nulls);
-    }
-    if column.cells.is_fixed() {
-        fill_fixed_entries(
-            column,
-            descending,
-            &mut valid_out,
-            need_nulls.then_some(&mut nulls),
-        );
-        return (valid_out, nulls);
-    }
-    let flip = if descending { u64::MAX } else { 0 };
-    let all = column.valid.all_true();
-    match &column.cells {
-        Cells::Bytes(strings) => {
-            let pos = positions_u32(rows, &column.valid, |r| strings.get(r));
-            if all {
-                valid_out.extend(
-                    pos.into_iter()
-                        .enumerate()
-                        .map(|(r, p)| (u64::from(p) ^ flip, r as u32)),
-                );
-            } else {
-                for (r, p) in pos.into_iter().enumerate() {
-                    if column.valid.value(r) {
-                        valid_out.push((u64::from(p) ^ flip, r as u32));
-                    } else if need_nulls {
-                        nulls.push(r as u32);
-                    }
-                }
-            }
-        }
-        Cells::Uuid(bytes) => {
-            let raw = bytes.as_slice::<u8>();
-            let pos = positions_u32(rows, &column.valid, |r| &raw[r * 16..r * 16 + 16]);
-            if all {
-                valid_out.extend(
-                    pos.into_iter()
-                        .enumerate()
-                        .map(|(r, p)| (u64::from(p) ^ flip, r as u32)),
-                );
-            } else {
-                for (r, p) in pos.into_iter().enumerate() {
-                    if column.valid.value(r) {
-                        valid_out.push((u64::from(p) ^ flip, r as u32));
-                    } else if need_nulls {
-                        nulls.push(r as u32);
-                    }
-                }
-            }
-        }
-        Cells::Decimal(dec) => {
-            // Narrow decimals fit directly in i64 without dictionary ranking!
-            match dec.values_type() {
-                vortex::dtype::DecimalType::I8 => {
-                    let buf = dec.buffer::<i8>();
-                    let slice = buf.as_slice();
-                    for (r, &value) in slice.iter().enumerate().take(rows) {
-                        if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
-                        } else if need_nulls {
-                            nulls.push(r as u32);
-                        }
-                    }
-                }
-                vortex::dtype::DecimalType::I16 => {
-                    let buf = dec.buffer::<i16>();
-                    let slice = buf.as_slice();
-                    for (r, &value) in slice.iter().enumerate().take(rows) {
-                        if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
-                        } else if need_nulls {
-                            nulls.push(r as u32);
-                        }
-                    }
-                }
-                vortex::dtype::DecimalType::I32 => {
-                    let buf = dec.buffer::<i32>();
-                    let slice = buf.as_slice();
-                    for (r, &value) in slice.iter().enumerate().take(rows) {
-                        if all || column.valid.value(r) {
-                            valid_out.push((from_signed(i64::from(value)) ^ flip, r as u32));
-                        } else if need_nulls {
-                            nulls.push(r as u32);
-                        }
-                    }
-                }
-                vortex::dtype::DecimalType::I64 => {
-                    let buf = dec.buffer::<i64>();
-                    let slice = buf.as_slice();
-                    for (r, &value) in slice.iter().enumerate().take(rows) {
-                        if all || column.valid.value(r) {
-                            valid_out.push((from_signed(value) ^ flip, r as u32));
-                        } else if need_nulls {
-                            nulls.push(r as u32);
-                        }
-                    }
-                }
-                _ => {
-                    // I128 / I256: rank distinct values via sorted entries.
-                    let wide: Vec<[u8; WIDE]> =
-                        match_each_decimal_value_type!(dec.values_type(), |T| {
-                            dec.buffer::<T>()
-                                .as_slice()
-                                .iter()
-                                .map(|&v| {
-                                    let w = DecimalValue::from(v)
-                                        .cast::<vortex::dtype::i256>()
-                                        .map(i256::from)
-                                        .unwrap_or(i256::ZERO);
-                                    from_decimal(w)
-                                })
-                                .collect()
-                        });
-                    let pos = positions_u32(rows, &column.valid, |r| wide[r].as_slice());
-                    for (r, p) in pos.into_iter().enumerate() {
-                        if all || column.valid.value(r) {
-                            valid_out.push((u64::from(p) ^ flip, r as u32));
-                        } else if need_nulls {
-                            nulls.push(r as u32);
-                        }
-                    }
-                }
-            }
-        }
-        Cells::Bool(_) | Cells::Primitive(_) => unreachable!(),
-    }
-    (valid_out, nulls)
-}
-
 /// Pairs of rows that `in_order` compares before it looks at the result.
 const PAIRS: usize = 1024;
 
@@ -740,7 +590,7 @@ fn tie_break_all(run: &mut [u32], cols: &[Column], desc: &[bool]) {
         return;
     }
     if run.len() > RADIX_THRESHOLD {
-        tie_break(run, cols, desc);
+        tie_break(run, cols, desc, 0);
     } else {
         compare_all(run, cols, desc);
     }
@@ -850,127 +700,46 @@ fn order_with(
     if rows > u32::MAX as usize {
         return order_u64(columns, descending, count);
     }
-    if count == rows && rows >= SPLIT_ROWS {
-        if let Some(rows) = (columns.len() == 2 && few_runs(&columns[0], descending[0]))
-            .then(|| extract_primary_u32(&columns[0], descending[0], false).0)
-            .and_then(|entries| merge_runs(columns, descending, &entries))
-        {
+    let mut all: Vec<u32> = (0..rows as u32).collect();
+    if count == rows {
+        if let Some(rows) = merge_runs(columns, descending, &all) {
             return Ok(RowIndices::U32(rows));
         }
-        let mut rows: Vec<u32> = (0..rows as u32).collect();
-        sort_rows(&mut rows, columns, descending, crew)?;
-        return Ok(RowIndices::U32(rows));
+        sort_rows(&mut all, columns, descending, crew)?;
+        return Ok(RowIndices::U32(all));
     }
 
-    // Single-key fast path (in-place MSD radix sort, zero copy, nulls partitioned to tail).
-    if columns.len() == 1 {
-        let col = &columns[0];
-        let valid_count = col.valid.true_count();
-        if valid_count == 0 {
-            return Ok(RowIndices::U32((0..count as u32).collect()));
-        }
-        let need_nulls = count > valid_count;
-        let (mut valid_entries, nulls) = extract_primary_u32(col, descending[0], need_nulls);
-        if count < valid_entries.len() {
-            valid_entries.select_nth_unstable(count - 1);
-            valid_entries.truncate(count);
-        }
-        radix_sort_u64_u32(&mut valid_entries);
-        let mut out = Vec::with_capacity(count);
-        out.extend(valid_entries.into_iter().map(|(_, r)| r));
-        if need_nulls {
-            let take_nulls = count - out.len();
-            out.extend_from_slice(&nulls[..take_nulls]);
-        }
-        return Ok(RowIndices::U32(out));
+    // Sort by the first key, then tie-break only contiguous equal-key runs.
+    let valid = nulls_last(&mut all, &columns[0].valid);
+    let mut nulls = all.split_off(valid);
+    let next = (&columns[1..], &descending[1..]);
+    let (mut entries, ties) = match entries(&columns[0], &all, descending[0], 0) {
+        Some((entries, true)) => (entries, next),
+        // Different values can have the same key, so ties compare them too.
+        Some((entries, false)) => (entries, (columns, descending)),
+        None => (all.iter().map(|&row| (0, row)).collect(), next),
+    };
+    drop(all);
+    let mut tied = Vec::new();
+    if count < valid {
+        entries.select_nth_unstable_by_key(count - 1, |entry| entry.0);
+        let cut = entries[count - 1].0;
+        tied.extend(entries.iter().filter(|entry| entry.0 == cut).map(|e| e.1));
+        entries.retain(|entry| entry.0 < cut);
     }
-
-    // Multi-key path: sort by primary key first, then tie-break only contiguous equal-key runs.
-    let primary = &columns[0];
-    let valid_count = primary.valid.true_count();
-    let need_nulls = count > valid_count;
-    let (mut valid_entries, mut nulls) = extract_primary_u32(primary, descending[0], need_nulls);
-
-    if count < rows {
-        if count <= valid_entries.len() {
-            valid_entries.select_nth_unstable_by_key(count - 1, |&(k, _)| k);
-            let cut_key = valid_entries[count - 1].0;
-            let mut strict = Vec::new();
-            let mut tied = Vec::new();
-            for &(k, r) in &valid_entries {
-                match k.cmp(&cut_key) {
-                    Ordering::Less => strict.push((k, r)),
-                    Ordering::Equal => tied.push(r),
-                    Ordering::Greater => {}
-                }
-            }
-            radix_sort_u64_u32(&mut strict);
-            let mut out = Vec::with_capacity(count);
-            let mut i = 0;
-            while i < strict.len() {
-                let key = strict[i].0;
-                let start = out.len();
-                while i < strict.len() && strict[i].0 == key {
-                    out.push(strict[i].1);
-                    i += 1;
-                }
-                if out.len() - start > 1 {
-                    tie_break_all(&mut out[start..], &columns[1..], &descending[1..]);
-                }
-            }
-            let need = count - out.len();
-            if need > 0 {
-                tie_break_top(&mut tied, &columns[1..], &descending[1..], need);
-                out.extend_from_slice(&tied);
-            }
-            return Ok(RowIndices::U32(out));
-        }
-
-        // All valid entries win, plus `count - valid_entries.len()` from nulls.
-        radix_sort_u64_u32(&mut valid_entries);
-        let mut out = Vec::with_capacity(count);
-        let mut i = 0;
-        while i < valid_entries.len() {
-            let key = valid_entries[i].0;
-            let start = out.len();
-            while i < valid_entries.len() && valid_entries[i].0 == key {
-                out.push(valid_entries[i].1);
-                i += 1;
-            }
-            if out.len() - start > 1 {
-                tie_break_all(&mut out[start..], &columns[1..], &descending[1..]);
-            }
-        }
-        let need = count - out.len();
-        if need > 0 {
-            tie_break_top(&mut nulls, &columns[1..], &descending[1..], need);
-            out.extend_from_slice(&nulls);
-        }
-        return Ok(RowIndices::U32(out));
-    }
-
-    // Full multi-key sort (`count == rows`).
-    if let Some(rows) = merge_runs(columns, descending, &valid_entries) {
-        return Ok(RowIndices::U32(rows));
-    }
-    radix_sort_u64_u32(&mut valid_entries);
-    let mut out = Vec::with_capacity(rows);
-    let mut i = 0;
-    while i < valid_entries.len() {
-        let key = valid_entries[i].0;
-        let start = out.len();
-        while i < valid_entries.len() && valid_entries[i].0 == key {
-            out.push(valid_entries[i].1);
-            i += 1;
-        }
-        if out.len() - start > 1 {
-            tie_break_all(&mut out[start..], &columns[1..], &descending[1..]);
-        }
-    }
-    let valid_end = out.len();
-    out.extend_from_slice(&nulls);
-    if nulls.len() > 1 {
-        tie_break_all(&mut out[valid_end..], &columns[1..], &descending[1..]);
+    radix_sort_u64_u32(&mut entries);
+    let mut out: Vec<u32> = Vec::with_capacity(count);
+    out.extend(entries.iter().map(|entry| entry.1));
+    each_run(&entries, |places| {
+        tie_break_all(&mut out[places], ties.0, ties.1);
+    });
+    let need = count - out.len();
+    if count < valid {
+        tie_break_top(&mut tied, ties.0, ties.1, need);
+        out.extend_from_slice(&tied);
+    } else {
+        tie_break_top(&mut nulls, next.0, next.1, need);
+        out.extend_from_slice(&nulls);
     }
     Ok(RowIndices::U32(out))
 }
@@ -980,36 +749,28 @@ const MAX_RUNS: usize = 64;
 /// Rows up to which `merge_runs` copies the keys, which is faster but takes more memory.
 const COPIED_KEYS: usize = 1 << 20;
 
-/// Whether the first of several keys may be in the few sorted runs that `merge_runs` takes.
-fn few_runs(column: &Column, descending: bool) -> bool {
-    if !column.cells.is_fixed() || !column.valid.all_true() {
-        return false;
-    }
-    let flip = if descending { u64::MAX } else { 0 };
-    let mut last = 0;
-    let ends = (0..column.valid.len()).filter(|&row| {
-        let key = column.cells.fixed_at(row) ^ flip;
-        std::mem::replace(&mut last, key) > key
-    });
-    ends.take(MAX_RUNS).count() < MAX_RUNS
-}
-
 /// Orders rows that consist of a few sorted runs, such as batches that overlap in time, by two
-/// fixed-width keys without nulls. `entries` holds the first key of each row.
-fn merge_runs(columns: &[Column], descending: &[bool], entries: &[(u64, u32)]) -> Option<Vec<u32>> {
-    let ([_, second], [_, flip]) = (columns, descending) else {
+/// fixed-width keys without nulls. `all` holds the numbers of all rows.
+fn merge_runs(columns: &[Column], descending: &[bool], all: &[u32]) -> Option<Vec<u32>> {
+    let ([first, second], [descends, flip]) = (columns, descending) else {
         return None;
     };
-    if entries.len() < 2 || entries.len() != second.valid.len() {
+    if [first, second]
+        .iter()
+        .any(|column| !column.cells.is_fixed() || !column.valid.all_true())
+    {
         return None;
     }
-    if !second.cells.is_fixed() || !second.valid.all_true() {
-        return None;
-    }
-    let ends = entries.windows(2).filter(|pair| pair[0].0 > pair[1].0);
+    // Most data that does not consist of few runs shows that before its keys are copied.
+    let mut last = 0;
+    let ends = all.iter().filter(|&&row| {
+        let key = first.cells.fixed_at(row as usize) ^ if *descends { u64::MAX } else { 0 };
+        std::mem::replace(&mut last, key) > key
+    });
     if ends.take(MAX_RUNS).count() == MAX_RUNS {
         return None;
     }
+    let (entries, _) = entries(first, all, *descends, 0)?;
     // Without nulls, the entry of a row is at its number.
     let flip = if *flip { u64::MAX } else { 0 };
     let keys = |row: u32| {
@@ -1017,7 +778,7 @@ fn merge_runs(columns: &[Column], descending: &[bool], entries: &[(u64, u32)]) -
         (entries[row as usize].0, second)
     };
     let (mut runs, mut last) = (1, (0, 0));
-    for &(_, row) in entries {
+    for &row in all {
         let key = keys(row);
         if key < last {
             runs += 1;
@@ -1028,13 +789,12 @@ fn merge_runs(columns: &[Column], descending: &[bool], entries: &[(u64, u32)]) -
         last = key;
     }
     // The standard sort is stable, finds the runs and merges them.
-    let rows = 0..entries.len() as u32;
-    if entries.len() <= COPIED_KEYS {
-        let mut rows: Vec<_> = rows.map(|row| (keys(row), row)).collect();
+    if all.len() <= COPIED_KEYS {
+        let mut rows: Vec<_> = all.iter().map(|&row| (keys(row), row)).collect();
         rows.sort_by_key(|row| row.0);
         return Some(rows.into_iter().map(|(_, row)| row).collect());
     }
-    let mut rows: Vec<u32> = rows.collect();
+    let mut rows = all.to_vec();
     rows.sort_by_key(|&row| keys(row));
     Some(rows)
 }

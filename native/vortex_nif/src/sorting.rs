@@ -15,7 +15,7 @@ use vortex::mask::Mask;
 
 use crate::crew::Crew;
 use crate::group::{Cells, Column, from_float, from_signed};
-use crate::order::{compare_all, positions_u32, radix_sort_u64_u32};
+use crate::order::{RADIX_THRESHOLD, compare_all, positions_u32, radix_sort_u64_u32};
 
 /// Rows below which one thread is about as fast.
 pub const SPLIT_ROWS: usize = 32_768;
@@ -27,28 +27,45 @@ const PART_ROWS: usize = 4096;
 const MAX_PARTS: usize = 256;
 /// Sampled keys for each part.
 const SAMPLES: usize = 16;
+/// Values whose common start is left out of the keys.
+const COMPARED: usize = 64;
+/// Starts of the values by which rows are sorted before the values are ranked instead. Long ones
+/// can have more in common each time.
+const MAX_DEPTH: usize = 4;
 /// Keys that are read at a time.
 const BLOCK: usize = 256;
 
 /// A key and its row.
-type Entry = (u64, u32);
+pub type Entry = (u64, u32);
 
 /// A number for each row whose order is that of the values of a column.
-pub enum Keys<'a> {
+enum Keys<'a> {
     /// Fixed-width values.
     Values(&'a Column),
+    /// The bytes that follow a common start. Those of different values can be the same.
+    Starts { column: &'a Column, common: Vec<u8> },
     /// The rank of the value, by the place of the row among those to sort.
     Ranks(Vec<u32>),
 }
 
 impl<'a> Keys<'a> {
-    /// The keys of `rows`, none of which are null in the column.
-    fn new(column: &'a Column, rows: &[u32]) -> Self {
+    /// The keys of `rows`, none of which are null in the column, or `None` if all values are the
+    /// same. The rows were equal by `depth` other starts of their values.
+    fn new(column: &'a Column, rows: &[u32], depth: usize) -> Option<Self> {
         if is_narrow(&column.cells) {
-            return Self::Values(column);
+            return Some(Self::Values(column));
+        }
+        if all_same(&column.cells, rows) {
+            return None;
+        }
+        if depth < MAX_DEPTH {
+            return Some(Self::Starts {
+                column,
+                common: common_start(column, rows),
+            });
         }
         let all = Mask::new_true(rows.len());
-        Self::Ranks(match &column.cells {
+        Some(Self::Ranks(match &column.cells {
             Cells::Decimal(_) => {
                 let wide: Vec<_> = rows
                     .iter()
@@ -62,7 +79,12 @@ impl<'a> Keys<'a> {
             _ => positions_u32(rows.len(), &all, |place| {
                 column.cells.bytes_at(rows[place] as usize)
             }),
-        })
+        }))
+    }
+
+    /// Whether rows with the same key have the same value.
+    fn exact(&self) -> bool {
+        !matches!(self, Self::Starts { .. })
     }
 
     /// Reads the keys of `rows`, the first of which is at `place` among those to sort.
@@ -78,6 +100,17 @@ impl<'a> Keys<'a> {
         }
         let column = match self {
             Self::Values(column) => column,
+            Self::Starts { column, common } => {
+                match &column.cells {
+                    Cells::Bytes(strings) => out.for_each(|(key, &row)| {
+                        *key = start(strings.get(row as usize), common) ^ flip;
+                    }),
+                    cells => out.for_each(|(key, &row)| {
+                        *key = with_bytes(cells, row, |bytes| start(bytes, common)) ^ flip;
+                    }),
+                }
+                return;
+            }
             Self::Ranks(ranks) => {
                 for (key, &rank) in keys.iter_mut().zip(&ranks[place..]) {
                     *key = u64::from(rank) ^ flip;
@@ -134,8 +167,59 @@ fn is_narrow(cells: &Cells) -> bool {
     }
 }
 
+/// Calls `with` the value of a row as bytes, which are in the order of the values.
+fn with_bytes<T>(cells: &Cells, row: u32, with: impl FnOnce(&[u8]) -> T) -> T {
+    let row = row as usize;
+    match cells {
+        Cells::Bytes(strings) => with(strings.get(row)),
+        Cells::Uuid(_) => with(cells.uuid_at(row)),
+        _ => with(&cells.wide_at(row)),
+    }
+}
+
+/// Whether rows, none of which are null, have the same value.
+fn all_same(cells: &Cells, rows: &[u32]) -> bool {
+    let Some((first, rest)) = rows.split_first() else {
+        return true;
+    };
+    with_bytes(cells, *first, |first| {
+        rest.iter()
+            .all(|&row| with_bytes(cells, row, |bytes| bytes == first))
+    })
+}
+
+/// The start that a few of the values have in common, and so most likely nearly all of them.
+fn common_start(column: &Column, rows: &[u32]) -> Vec<u8> {
+    let mut common = with_bytes(&column.cells, rows[0], <[u8]>::to_vec);
+    for index in 0..COMPARED {
+        let row = rows[scattered(index, rows.len())];
+        with_bytes(&column.cells, row, |bytes| {
+            let same = common.iter().zip(bytes).take_while(|(a, b)| a == b);
+            common.truncate(same.count());
+        });
+    }
+    common
+}
+
+/// The first bytes after the `common` start as a number. Values that start otherwise come before
+/// or after all others, as they do in the order of the values.
+#[inline]
+fn start(bytes: &[u8], common: &[u8]) -> u64 {
+    let Some(rest) = bytes.strip_prefix(common) else {
+        return if bytes < common { 0 } else { u64::MAX };
+    };
+    if let Some(start) = rest.first_chunk() {
+        return u64::from_be_bytes(*start);
+    }
+    let mut start = [0; 8];
+    for (to, from) in start.iter_mut().zip(rest) {
+        *to = *from;
+    }
+    u64::from_be_bytes(start)
+}
+
 /// Moves the rows that are null to the end. Returns how many are not. Both keep their order.
-fn nulls_last(rows: &mut [u32], valid: &Mask) -> usize {
+pub fn nulls_last(rows: &mut [u32], valid: &Mask) -> usize {
     if valid.all_true() {
         return rows.len();
     }
@@ -158,11 +242,14 @@ fn nulls_last(rows: &mut [u32], valid: &Mask) -> usize {
 struct Run {
     places: Range<usize>,
     column: usize,
+    /// How often the rows were split by the start of their values in `column`.
+    depth: usize,
 }
 
 /// Puts `rows`, which ascend, in the order of the columns. Equal rows keep their order.
 ///
-/// Takes 17 bytes for each row beside `rows`, and for text what it takes to rank the values.
+/// Takes 17 bytes for each row beside `rows`, and more only to rank long values that have much in
+/// common.
 pub fn sort_rows(
     rows: &mut [u32],
     columns: &[Column],
@@ -172,13 +259,20 @@ pub fn sort_rows(
     let mut runs = vec![Run {
         places: 0..rows.len(),
         column: 0,
+        depth: 0,
     }];
-    while let Some(Run { places, column }) = runs.pop() {
+    while let Some(Run {
+        places,
+        column,
+        depth,
+    }) = runs.pop()
+    {
         crew.check()?;
         let start = places.start;
         let run = &mut rows[places.clone()];
-        let (Some(first), true) = (columns.get(column), run.len() >= SPLIT_ROWS) else {
-            tie_break(run, &columns[column..], &descending[column..]);
+        let rest = (&columns[column..], &descending[column..]);
+        let (Some(first), true) = (rest.0.first(), run.len() >= SPLIT_ROWS) else {
+            tie_break(run, rest.0, rest.1, depth);
             continue;
         };
         let valid = nulls_last(run, &first.valid);
@@ -186,33 +280,47 @@ pub fn sort_rows(
             runs.push(Run {
                 places: start + valid..places.end,
                 column: column + 1,
+                depth: 0,
             });
         }
+        let run = &mut run[..valid];
         if valid < SPLIT_ROWS {
-            tie_break(&mut run[..valid], &columns[column..], &descending[column..]);
+            tie_break(run, rest.0, rest.1, depth);
             continue;
         }
-        let next = (&columns[column + 1..], &descending[column + 1..]);
-        let equal = split(&mut run[..valid], first, descending[column], next, crew)?;
+        let Some(keys) = Keys::new(first, run, depth) else {
+            runs.push(Run {
+                places: start..start + valid,
+                column: column + 1,
+                depth: 0,
+            });
+            continue;
+        };
+        let (column, depth) = match keys.exact() {
+            true => (column + 1, 0),
+            false => (column, depth + 1),
+        };
+        let equal = split(run, keys, rest.1[0], crew, |run| {
+            tie_break(run, &columns[column..], &descending[column..], depth);
+        })?;
         runs.extend(equal.into_iter().map(|places| Run {
             places: start + places.start..start + places.end,
-            column: column + 1,
+            column,
+            depth,
         }));
     }
     Ok(())
 }
 
-/// Sorts `rows` by the values of `column`, none of which are null, and those with equal values by
-/// the `next` columns. Returns the places of equal rows that are too many for one thread, which
-/// are left as they were.
+/// Sorts `rows` by their keys, and calls `ties` with those that have the same key. Returns the
+/// places of equal rows that are too many for one thread, which are left as they were.
 fn split(
     rows: &mut [u32],
-    column: &Column,
+    keys: Keys,
     descending: bool,
-    next: (&[Column], &[bool]),
     crew: &Crew,
+    ties: impl Fn(&mut [u32]) + Sync,
 ) -> Result<Vec<Range<usize>>, Atom> {
-    let keys = Keys::new(column, rows);
     let bounds = bounds(&keys, rows, descending);
     let parts = bounds.len() + 1;
     let chunk = rows.len().div_ceil(crew.threads()).max(CHUNK_ROWS);
@@ -283,16 +391,13 @@ fn split(
         for (row, entry) in rows.iter_mut().zip(entries.iter()) {
             *row = entry.1;
         }
-        if next.0.is_empty() {
-            return Ok(());
-        }
         each_run(entries, |places| {
             if places.len() >= SPLIT_ROWS {
                 let places = start + places.start..start + places.end;
                 let mut equal = equal.lock().unwrap_or_else(PoisonError::into_inner);
                 equal.push(places);
             } else {
-                tie_break(&mut rows[places], next.0, next.1);
+                ties(&mut rows[places]);
             }
         });
         Ok(())
@@ -335,7 +440,7 @@ fn scattered(index: usize, count: usize) -> usize {
 }
 
 /// Calls `found` with the places of each run of entries with one key, if there are several.
-fn each_run(entries: &[Entry], mut found: impl FnMut(Range<usize>)) {
+pub fn each_run(entries: &[Entry], mut found: impl FnMut(Range<usize>)) {
     let mut start = 0;
     for run in entries.chunk_by(|a, b| a.0 == b.0) {
         let end = start + run.len();
@@ -346,37 +451,57 @@ fn each_run(entries: &[Entry], mut found: impl FnMut(Range<usize>)) {
     }
 }
 
-/// Puts `rows` in the order of the columns, and equal ones in that of their numbers.
-pub fn tie_break(rows: &mut [u32], columns: &[Column], descending: &[bool]) {
+/// Puts `rows` in the order of the columns, and equal ones in that of their numbers. The rows
+/// were equal by `depth` starts of their values in the first column.
+pub fn tie_break(rows: &mut [u32], columns: &[Column], descending: &[bool], depth: usize) {
     let Some(column) = columns.first() else {
         rows.sort_unstable();
         return;
     };
-    if rows.len() <= crate::order::RADIX_THRESHOLD || !is_narrow(&column.cells) {
-        compare_all(rows, columns, descending);
+    let next = (&columns[1..], &descending[1..]);
+    if rows.len() <= RADIX_THRESHOLD {
+        // Rows with the same start mostly have the same value, which is then compared only once.
+        if depth > 0 && all_same(&column.cells, rows) {
+            tie_break(rows, next.0, next.1, 0);
+        } else {
+            compare_all(rows, columns, descending);
+        }
         return;
     }
-    let next = (&columns[1..], &descending[1..]);
     let valid = nulls_last(rows, &column.valid);
     let (rows, nulls) = rows.split_at_mut(valid);
-    tie_break(nulls, next.0, next.1);
-    let keys = Keys::new(column, rows);
-    let mut entries: Vec<Entry> = Vec::with_capacity(rows.len());
-    let mut buffer = [0; BLOCK];
-    for (block, rows) in rows.chunks(BLOCK).enumerate() {
-        let buffer = &mut buffer[..rows.len()];
-        keys.read(block * BLOCK, rows, descending[0], buffer);
-        entries.extend(buffer.iter().copied().zip(rows.iter().copied()));
-    }
+    tie_break(nulls, next.0, next.1, 0);
+    let Some((mut entries, exact)) = entries(column, rows, descending[0], depth) else {
+        tie_break(rows, next.0, next.1, 0);
+        return;
+    };
     radix_sort_u64_u32(&mut entries);
     for (row, entry) in rows.iter_mut().zip(&entries) {
         *row = entry.1;
     }
-    if !next.0.is_empty() {
-        each_run(&entries, |places| {
-            tie_break(&mut rows[places], next.0, next.1);
-        });
+    each_run(&entries, |places| match exact {
+        true => tie_break(&mut rows[places], next.0, next.1, 0),
+        false => tie_break(&mut rows[places], columns, descending, depth + 1),
+    });
+}
+
+/// The `rows`, none of which are null in the column, with their keys, and whether only equal
+/// values have the same key. Returns `None` if all values are the same.
+pub fn entries(
+    column: &Column,
+    rows: &[u32],
+    descending: bool,
+    depth: usize,
+) -> Option<(Vec<Entry>, bool)> {
+    let keys = Keys::new(column, rows, depth)?;
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut buffer = [0; BLOCK];
+    for (block, rows) in rows.chunks(BLOCK).enumerate() {
+        let buffer = &mut buffer[..rows.len()];
+        keys.read(block * BLOCK, rows, descending, buffer);
+        entries.extend(buffer.iter().copied().zip(rows.iter().copied()));
     }
+    Some((entries, keys.exact()))
 }
 
 #[cfg(test)]
@@ -509,5 +634,37 @@ mod tests {
         let number = numbers(ROWS, |row| Some((noise(row, 2) % 1000) as i64));
         check(&[few.clone(), number.clone()]);
         check(&[number, few]);
+    }
+
+    #[test]
+    fn distinct_text() {
+        // Some values are shorter than what the others have in common, or start otherwise.
+        let named = text(ROWS, |row| match noise(row, 1) % 200 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("user".into()),
+            3 => Some("zz".into()),
+            _ => Some(format!("user-{}", noise(row, 2) % 100_000_000)),
+        });
+        // More in common than fits a key, more than once, and most of them the same.
+        let long = text(ROWS, |row| {
+            Some(match noise(row, 3) % 10 {
+                0..5 => "https://example.com/".into(),
+                5 => format!("https://example.com/{:0>300}", noise(row, 4) % 9),
+                _ => format!(
+                    "https://example.com/{:0>40}/{:0>40}",
+                    noise(row, 5) % 3,
+                    noise(row, 6) % 50_000,
+                ),
+            })
+        });
+        // Values that only differ in how many zero bytes they end with.
+        let zeros = text(ROWS, |row| Some("\0".repeat(noise(row, 7) as usize % 60)));
+        for column in [&named, &long, &zeros] {
+            check(std::slice::from_ref(column));
+        }
+        let number = numbers(ROWS, |row| Some((noise(row, 8) % 3) as i64));
+        check(&[number.clone(), long.clone()]);
+        check(&[long, number, named]);
     }
 }

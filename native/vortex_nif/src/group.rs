@@ -189,7 +189,12 @@ impl Cells {
     pub fn wide_at(&self, row: usize) -> [u8; WIDE] {
         match self {
             Self::Decimal(array) => match_each_decimal_value_type!(array.values_type(), |T| {
-                let value = array.buffer::<T>()[row];
+                // `buffer` would count a reference for each value, for which threads wait.
+                let bytes = array.buffer_handle().as_host().as_slice();
+                let bytes = &bytes[row * size_of::<T>()..][..size_of::<T>()];
+                // SAFETY: The bytes are those of one value of the type that the buffer holds,
+                // which is an integer.
+                let value = unsafe { bytes.as_ptr().cast::<T>().read_unaligned() };
                 let wide = DecimalValue::from(value)
                     .cast::<vortex::dtype::i256>()
                     .map(i256::from)

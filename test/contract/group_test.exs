@@ -567,6 +567,65 @@ defmodule Vortex.GroupTest do
       end
     end
 
+    test "of many different texts, UUIDs and wide decimals agrees with Elixir" do
+      :rand.seed(:exsss, {4, 5, 6})
+      count = 70_000
+      number = fn -> :rand.uniform(1_000_000_000) end
+      long = "https://example.com/" <> String.duplicate("a", 50)
+
+      text = fn
+        1 -> nil
+        2 -> ""
+        3 -> "zebra"
+        n when n < 40 -> "user-"
+        n when n < 60 -> "#{long}/#{rem(number.(), 5)}"
+        _ -> "user-#{number.()}"
+      end
+
+      texts = for _ <- 1..count, do: text.(:rand.uniform(100))
+      decimals = for _ <- 1..count, do: Decimal.new(1, number.() * 10 ** 15, -2)
+      signed = for d <- decimals, do: if(:rand.uniform(2) == 1, do: Decimal.negate(d), else: d)
+
+      uuids =
+        for _ <- 1..count do
+          <<a::binary-4, b::binary-4, c::binary-4, d::binary-12>> =
+            Base.encode16(:rand.bytes(12), case: :lower)
+
+          "0192abcd-#{a}-#{b}-#{c}-#{d}"
+        end
+
+      table =
+        Array.from_columns!(
+          text: texts,
+          decimal: Array.from_list!(signed, dtype: {:decimal, 30, 2}),
+          uuid: Array.from_list!(uuids, dtype: :uuid),
+          i: Enum.to_list(1..count)
+        )
+
+      order = fn keys -> table |> Array.sort!(keys) |> Array.child!("i") |> Array.to_list!() end
+      sorted = fn values, by -> values |> Enum.with_index(1) |> Enum.sort_by(by) end
+      places = fn pairs -> Enum.map(pairs, &elem(&1, 1)) end
+
+      ascending = sorted.(texts, fn {text, _} -> {is_nil(text), text} end)
+      assert order.(:text) == places.(ascending)
+
+      # Descending, but with equal rows in their order and nulls last.
+      groups = ascending |> Enum.reject(&is_nil(elem(&1, 0))) |> Enum.chunk_by(&elem(&1, 0))
+      nulls = Enum.filter(ascending, &is_nil(elem(&1, 0)))
+      descending = Enum.concat(Enum.reverse(groups)) ++ nulls
+      assert order.(desc: :text) == places.(descending)
+
+      for limit <- [10, 50_000, 69_900] do
+        assert {:ok, first} = Array.sort_within(table, [:text], limit, nil)
+        assert Array.to_list!(Array.child!(first, "i")) == places.(Enum.take(ascending, limit))
+      end
+
+      assert order.(:decimal) ==
+               places.(sorted.(signed, &Decimal.to_integer(Decimal.mult(elem(&1, 0), 100))))
+
+      assert order.(:uuid) == places.(sorted.(uuids, &elem(&1, 0)))
+    end
+
     test "of many rows ends at its deadline" do
       {:ok, array} = Array.from_buffer(:crypto.strong_rand_bytes(16_000_000), :i64)
       keys = [asc: Vortex.Expr.root()]
