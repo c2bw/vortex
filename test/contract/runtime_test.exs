@@ -62,6 +62,23 @@ defmodule Vortex.RuntimeTest do
     assert {:ok, %{session: %{active_jobs: 0, busy_rejections: 0}}} = Session.metrics(wide)
   end
 
+  test "G4 no request is turned away while a job or a place in the queue is free", %{path: path} do
+    # As many callers as jobs and places together, each with one request at a time.
+    for {jobs, queued} <- [{4, 16}, {4, 3}, {1, 1}, {4, 0}] do
+      {:ok, session} = Session.new(max_active_jobs: jobs, max_queued: queued)
+      file = Vortex.open!(path, session: session)
+
+      results =
+        1..(jobs + queued)
+        |> Enum.map(fn _ -> Task.async(fn -> for _ <- 1..200, do: Vortex.take(file, [1]) end) end)
+        |> Task.await_many(60_000)
+        |> List.flatten()
+
+      assert Enum.all?(results, &match?({:ok, _}, &1)), "#{jobs} jobs, #{queued} places"
+      assert {:ok, %{session: %{active_jobs: 0, queued_jobs: 0}}} = Session.metrics(session)
+    end
+  end
+
   test "G4 a caller killed mid-request releases its session slot", %{path: path} do
     {:ok, session} = Session.new(max_active_jobs: 1)
     file = Vortex.open!(path, session: session)

@@ -170,130 +170,134 @@ pub struct Executor {
     pub runtime: Runtime,
     pub session: VortexSession,
     permits: Semaphore,
-    queue: StaticQueue,
+    places: StaticPlaces,
     workers: usize,
 }
 
-/// Counts requests waiting for admission on the `'static` process executor without `Arc` wrapping.
-struct StaticQueue {
-    waiting: AtomicUsize,
-    limit: usize,
+/// Bounds the requests that run or wait, for the `'static` process executor (no `Arc` refcount
+/// traffic). Only the running ones hold a permit of the semaphore.
+///
+/// A permit that is given back goes to the first waiting request at once, but the task of that
+/// request runs a little later. If it gave up a place in a queue only then, a request in between
+/// would find the queue full and be turned away without need. So each request has one place from
+/// its start to its end, and the number of waiting ones follows from the permits in use.
+struct StaticPlaces {
+    taken: AtomicUsize,
+    most: usize,
 }
 
-struct StaticWaiting(&'static AtomicUsize);
+struct StaticPlace(&'static AtomicUsize);
 
-impl StaticQueue {
-    fn new(limit: usize) -> Self {
-        Self {
-            waiting: AtomicUsize::new(0),
-            limit,
-        }
-    }
+fn take_place(taken: &AtomicUsize, most: usize) -> bool {
+    taken
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            (taken < most).then_some(taken + 1)
+        })
+        .is_ok()
+}
 
-    fn len(&self) -> usize {
-        self.waiting.load(Ordering::Relaxed)
-    }
-
-    fn enter(&'static self) -> Option<StaticWaiting> {
-        self.waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
-                (waiting < self.limit).then_some(waiting + 1)
-            })
-            .ok()
-            .map(|_| StaticWaiting(&self.waiting))
+impl StaticPlaces {
+    fn take(&'static self) -> Option<StaticPlace> {
+        take_place(&self.taken, self.most).then_some(StaticPlace(&self.taken))
     }
 }
 
-impl Drop for StaticWaiting {
+impl Drop for StaticPlace {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Admission claim on the `'static` process executor (no `Arc` refcount traffic).
+/// Gives back the permit first, as fields are dropped in order.
+struct StaticAdmitted {
+    _permit: SemaphorePermit<'static>,
+    _place: StaticPlace,
+}
+
+/// Admission claim on the `'static` process executor.
 enum StaticAdmission {
-    Admitted(SemaphorePermit<'static>),
-    Queued(&'static Semaphore, StaticWaiting),
+    Admitted(StaticAdmitted),
+    Queued(&'static Semaphore, StaticPlace),
 }
 
 impl StaticAdmission {
     fn request(executor: &'static Executor) -> Option<Self> {
-        match executor.permits.try_acquire() {
-            Ok(permit) => Some(Self::Admitted(permit)),
-            Err(_) => executor
-                .queue
-                .enter()
-                .map(|place| Self::Queued(&executor.permits, place)),
-        }
+        let _place = executor.places.take()?;
+        Some(match executor.permits.try_acquire() {
+            Ok(_permit) => Self::Admitted(StaticAdmitted { _permit, _place }),
+            Err(_) => Self::Queued(&executor.permits, _place),
+        })
     }
 
-    async fn wait(self) -> Result<SemaphorePermit<'static>, Atom> {
+    async fn wait(self) -> Result<StaticAdmitted, Atom> {
         match self {
-            Self::Admitted(permit) => Ok(permit),
-            Self::Queued(permits, _place) => permits.acquire().await.map_err(|_| atoms::internal()),
+            Self::Admitted(admitted) => Ok(admitted),
+            Self::Queued(permits, _place) => {
+                let _permit = permits.acquire().await.map_err(|_| atoms::internal())?;
+                Ok(StaticAdmitted { _permit, _place })
+            }
         }
     }
 }
 
-/// Counts requests waiting for admission and bounds how many may wait (for per-session `Limiter`).
-struct Queue {
-    waiting: Arc<AtomicUsize>,
-    limit: usize,
+/// Bounds the requests that run or wait, for a per-session `Limiter`. See `StaticPlaces`.
+struct Places {
+    taken: Arc<AtomicUsize>,
+    most: usize,
 }
 
-/// One place in a queue, released when the request is admitted or gives up.
-struct Waiting(Arc<AtomicUsize>);
+struct Place(Arc<AtomicUsize>);
 
-impl Queue {
-    fn new(limit: usize) -> Self {
+impl Places {
+    fn new(most: usize) -> Self {
         Self {
-            waiting: Arc::new(AtomicUsize::new(0)),
-            limit,
+            taken: Arc::default(),
+            most,
         }
     }
 
-    fn len(&self) -> usize {
-        self.waiting.load(Ordering::Relaxed)
-    }
-
-    fn enter(&self) -> Option<Waiting> {
-        self.waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
-                (waiting < self.limit).then_some(waiting + 1)
-            })
-            .ok()
-            .map(|_| Waiting(self.waiting.clone()))
+    fn take(&self) -> Option<Place> {
+        take_place(&self.taken, self.most).then(|| Place(self.taken.clone()))
     }
 }
 
-impl Drop for Waiting {
+impl Drop for Place {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// A request's claim on a semaphore: admitted at once, or a place in the queue.
+/// Gives back the permit first, as fields are dropped in order.
+struct Admitted {
+    _permit: OwnedSemaphorePermit,
+    _place: Place,
+}
+
+/// A request's claim on a semaphore: admitted at once, or waiting.
 enum Admission {
-    Admitted(OwnedSemaphorePermit),
-    Queued(Arc<Semaphore>, Waiting),
+    Admitted(Admitted),
+    Queued(Arc<Semaphore>, Place),
 }
 
 impl Admission {
-    fn request(permits: &Arc<Semaphore>, queue: &Queue) -> Option<Self> {
-        match permits.clone().try_acquire_owned() {
-            Ok(permit) => Some(Self::Admitted(permit)),
-            Err(_) => queue
-                .enter()
-                .map(|place| Self::Queued(permits.clone(), place)),
-        }
+    fn request(permits: &Arc<Semaphore>, places: &Places) -> Option<Self> {
+        let _place = places.take()?;
+        Some(match permits.clone().try_acquire_owned() {
+            Ok(_permit) => Self::Admitted(Admitted { _permit, _place }),
+            Err(_) => Self::Queued(permits.clone(), _place),
+        })
     }
 
     /// Waits in arrival order. The semaphore is never closed.
-    async fn wait(self) -> Result<OwnedSemaphorePermit, Atom> {
+    async fn wait(self) -> Result<Admitted, Atom> {
         match self {
-            Self::Admitted(permit) => Ok(permit),
+            Self::Admitted(admitted) => Ok(admitted),
             Self::Queued(permits, _place) => {
-                permits.acquire_owned().await.map_err(|_| atoms::internal())
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| atoms::internal())?;
+                Ok(Admitted { _permit, _place })
             }
         }
     }
@@ -391,7 +395,10 @@ pub fn load(_env: Env, info: rustler::Term) -> bool {
             runtime,
             session,
             permits: Semaphore::new(CAPACITY),
-            queue: StaticQueue::new(max_queued),
+            places: StaticPlaces {
+                taken: AtomicUsize::new(0),
+                most: CAPACITY + max_queued,
+            },
             workers,
         })
         .is_ok()
@@ -785,27 +792,33 @@ fn active_jobs() -> Result<usize, Atom> {
 #[rustler::nif]
 fn runtime_limits() -> Result<(usize, usize, usize), Atom> {
     let executor = executor()?;
-    Ok((executor.queue.len(), executor.queue.limit, executor.workers))
+    let taken = executor.places.taken.load(Ordering::Relaxed);
+    let running = CAPACITY - executor.permits.available_permits();
+    Ok((
+        taken.saturating_sub(running),
+        executor.places.most - CAPACITY,
+        executor.workers,
+    ))
 }
 
 /// Admission control for one `Vortex.Session`, beneath the process-wide cap.
 struct Limiter {
     permits: Arc<Semaphore>,
     capacity: usize,
-    queue: Queue,
+    places: Places,
 }
 
 #[rustler::resource_impl]
 impl Resource for Limiter {}
 
 /// An admitted session request. Released explicitly, or when the BEAM drops the reference.
-struct Permit(Mutex<Option<OwnedSemaphorePermit>>);
+struct Permit(Mutex<Option<Admitted>>);
 
 #[rustler::resource_impl]
 impl Resource for Permit {}
 
 impl Permit {
-    fn new(permit: OwnedSemaphorePermit) -> ResourceArc<Self> {
+    fn new(permit: Admitted) -> ResourceArc<Self> {
         ResourceArc::new(Self(Mutex::new(Some(permit))))
     }
 }
@@ -815,19 +828,18 @@ fn limiter_new(capacity: usize, max_queued: usize) -> ResourceArc<Limiter> {
     ResourceArc::new(Limiter {
         permits: Arc::new(Semaphore::new(capacity)),
         capacity,
-        queue: Queue::new(max_queued),
+        places: Places::new(capacity + max_queued),
     })
 }
 
 /// Returns `{active, queued}`.
 #[rustler::nif]
 fn limiter_stats(limiter: ResourceArc<Limiter>) -> (usize, usize) {
-    (
-        limiter
-            .capacity
-            .saturating_sub(limiter.permits.available_permits()),
-        limiter.queue.len(),
-    )
+    let taken = limiter.places.taken.load(Ordering::Relaxed);
+    let running = limiter
+        .capacity
+        .saturating_sub(limiter.permits.available_permits());
+    (running, taken.saturating_sub(running))
 }
 
 /// Returns `{:permit, permit}` when the session has room. Otherwise the caller waits for
@@ -840,7 +852,8 @@ fn limiter_acquire(
     timeout: u64,
 ) -> Result<(Atom, Option<ResourceArc<Permit>>), Atom> {
     let executor = executor()?;
-    let admission = Admission::request(&limiter.permits, &limiter.queue).ok_or_else(atoms::busy)?;
+    let admission =
+        Admission::request(&limiter.permits, &limiter.places).ok_or_else(atoms::busy)?;
     if let Admission::Admitted(permit) = admission {
         return Ok((atoms::permit(), Some(Permit::new(permit))));
     }
@@ -890,13 +903,33 @@ mod tests {
     }
 
     #[test]
-    fn queue_is_bounded_and_releases_places() {
-        let queue = Queue::new(1);
-        let place = queue.enter();
-        assert!(place.is_some());
-        assert!(queue.enter().is_none());
-        drop(place);
-        assert_eq!(queue.len(), 0);
-        assert!(Queue::new(0).enter().is_none());
+    fn requests_that_run_or_wait_are_bounded() {
+        let (permits, places) = (Arc::new(Semaphore::new(1)), Places::new(2));
+        let running = Admission::request(&permits, &places);
+        assert!(matches!(running, Some(Admission::Admitted(_))));
+        let waiting = Admission::request(&permits, &places);
+        assert!(matches!(waiting, Some(Admission::Queued(..))));
+        assert!(Admission::request(&permits, &places).is_none());
+        // One that gives up leaves its place.
+        drop(waiting);
+        assert!(Admission::request(&permits, &places).is_some());
+        drop(running);
+        assert_eq!(places.taken.load(Ordering::Relaxed), 0);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn a_place_is_free_before_the_next_request_wakes_up() {
+        let (permits, places) = (Arc::new(Semaphore::new(1)), Places::new(2));
+        let running = Admission::request(&permits, &places);
+        let mut next = Box::pin(Admission::request(&permits, &places).unwrap().wait());
+        assert!(next.as_mut().now_or_never().is_none());
+
+        // The permit goes to `next`, whose task has not run since. Nobody waits any more.
+        drop(running);
+        assert_eq!(permits.available_permits(), 0);
+        let last = Admission::request(&permits, &places);
+        assert!(matches!(last, Some(Admission::Queued(..))));
+        assert!(matches!(next.now_or_never(), Some(Ok(_))));
     }
 }
