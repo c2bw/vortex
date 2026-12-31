@@ -262,7 +262,11 @@ impl Plan {
             (bytes / split_bytes).clamp(1, most as u64) as usize
         };
         let remote = self.file.is_remote();
+        let remote_bytes = max_bytes.min(REMOTE_READ_AHEAD);
         let mut most = within(max_bytes, READ_AHEAD);
+        if remote {
+            most = most.max(within(remote_bytes, MAX_REMOTE_READS));
+        }
         // Most of the work of a filter is done by the time its rows are there, and they are few.
         // Splits that are done wait for those before them, so it takes twice the workers.
         if self.filter.is_some() {
@@ -280,12 +284,13 @@ impl Plan {
             }
             .max(prefetch),
             most,
-            known: if remote { REMOTE_KNOWN } else { 1 },
+            known: if remote { MAX_REMOTE_READS } else { 1 },
         };
         let pace = Pace {
             least: prefetch.max(1),
             most,
             max_bytes,
+            remote_bytes: (remote && self.filter.is_none()).then_some(remote_bytes),
         };
 
         let range = self.range.clone().unwrap_or(0..file.row_count());
@@ -658,12 +663,19 @@ struct Pace {
     least: usize,
     most: usize,
     max_bytes: u64,
+    /// Bytes to have on the way from a remote file, if its blocks tell how much was read.
+    remote_bytes: Option<u64>,
 }
 
 impl Pace {
     fn after(&self, bytes: u64) -> usize {
         let within = |budget: u64| usize::try_from(budget / bytes.max(1)).unwrap_or(usize::MAX);
-        self.most.min(within(self.max_bytes)).max(self.least)
+        let mut most = self.most;
+        // The estimate by the size of the file covers all columns, and few may be read.
+        if let Some(budget) = self.remote_bytes {
+            most = most.max(within(budget).min(MAX_REMOTE_READS));
+        }
+        most.min(within(self.max_bytes)).max(self.least)
     }
 }
 
@@ -680,8 +692,9 @@ struct BatchStream {
 const PREFETCH_WORKERS: usize = 16;
 /// Row splits that a cursor decodes at once, unless its byte budget holds fewer.
 const READ_AHEAD: usize = 4;
-/// Further splits of a remote file whose reads can be merged with those in progress.
-const REMOTE_KNOWN: usize = 32;
+/// The same for a remote file with small splits, as far as this many bytes go.
+const MAX_REMOTE_READS: usize = 32;
+const REMOTE_READ_AHEAD: u64 = 32 * 1024 * 1024;
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WORKERS);
 
 type PendingBatch = Result<(ArrayRef, u64), Atom>;

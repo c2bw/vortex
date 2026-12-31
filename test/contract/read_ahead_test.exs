@@ -117,12 +117,57 @@ defmodule Vortex.ReadAheadTest do
       assert bytes < 1_200_000
     end
 
+    test "a narrow column has more requests on the way than a cursor has splits" do
+      # Blocks of 1 MiB, which are not merged. Two splits read each.
+      rows = 20 * 131_072
+      numbers = for i <- 0..(rows - 1), into: <<>>, do: <<i::64-native>>
+
+      bytes =
+        [{"id", Array.from_buffer!(numbers, :i64)}]
+        |> Array.from_columns!()
+        |> Array.to_binary!(compression: :none, chunk_rows: 131_072, chunk_bytes: 1_048_576)
+
+      server = RangeServer.start(bytes)
+      on_exit(fn -> RangeServer.stop(server) end)
+      {:ok, client} = Storage.new(endpoint: elem(server, 3), allow_http: true, cache_bytes: 0)
+      file = Vortex.open!(Storage.object(client, "numbers.vortex"))
+      RangeServer.fault(server, {:barrier, self(), :held})
+
+      reader =
+        Task.async(fn ->
+          for batch <- Vortex.stream!(file), reduce: 0 do
+            row ->
+              assert Array.at!(batch, 0) == %{"id" => row}
+              row + Array.length(batch)
+          end
+        end)
+
+      assert Enum.max(rounds(reader)) > 4
+      assert Task.await(reader) == rows
+    end
+
     test "a cancelled cursor stops its requests", %{server: server, remote: file} do
       RangeServer.fault(server, {:barrier, self(), :held})
       {:ok, cursor} = Scan.cursor(Vortex.scan(file))
       assert {:error, %Error{code: :timeout}} = Cursor.next(cursor, timeout: 200)
       :ok = Cursor.close(cursor)
       assert_receive {:held, :client_closed}, 2_000
+    end
+
+    # Requests that wait at the server at once, which are let go together.
+    defp rounds(reader) do
+      handlers = held(200)
+      for handler <- handlers, do: send(handler, :release)
+      rest = if Process.alive?(reader.pid), do: rounds(reader), else: []
+      [length(handlers) | rest]
+    end
+
+    defp held(wait) do
+      receive do
+        {:held, :arrived, handler, _} -> [handler | held(wait)]
+      after
+        wait -> []
+      end
     end
   end
 end

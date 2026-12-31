@@ -14,9 +14,10 @@ Use the typed error code to diagnose failures. `:invalid_format` means the file 
 
 A cursor starts with one row split and decodes more at once as its consumer goes on, up to
 four. With a filter it goes up to two for each native worker, since few rows of each are left.
-A filter without a limit and a remote file start with four. All of them are fewer when
-`:max_bytes` holds fewer splits of the file, and they are retained until they are read. Pass a
-smaller `:max_bytes` to reduce this. Batches cut from a decoded split are returned without a native job, so they do
+From a remote file it goes up to 32, as far as 32 MiB of them go, to hide the latency. A filter
+without a limit and a remote file start with four. All of them are fewer when `:max_bytes` holds
+fewer splits of the file, and they are retained until they are read. Pass a smaller `:max_bytes`
+to reduce this. Batches cut from a decoded split are returned without a native job, so they do
 not count toward the active-job limits. `Vortex.collect/2` and `Vortex.count/2` start with few
 splits when a filter has a limit, and go on with as many as a full scan if those have few matches.
 
