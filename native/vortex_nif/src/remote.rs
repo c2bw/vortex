@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +10,10 @@ use futures::{FutureExt, StreamExt};
 use object_store::aws::{AmazonS3Builder, AwsCredential, S3ConditionalPut};
 use object_store::client::{CredentialProvider, HttpClient, HttpConnector};
 use object_store::path::Path;
-use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, RetryConfig};
+use object_store::{
+    ClientOptions, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
+    RetryConfig,
+};
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, RANGE,
 };
@@ -33,6 +36,8 @@ const MAX_RANGE: usize = 64 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
 /// Concurrent range requests per client. Further reads wait for a slot.
 const MAX_RANGE_REQUESTS: usize = 32;
+/// The end of a file that is read to open it, as much as the reader of the footer asks for first.
+const TAIL: u64 = 65_535;
 /// Largest range built from several segments.
 const MAX_MERGED: u64 = 1024 * 1024;
 /// Most bytes that merging may add to one request without a reader waiting for them.
@@ -156,6 +161,8 @@ struct Remote {
     bytes: AtomicU64,
     cache_hits: AtomicU64,
     range_slots: Semaphore,
+    /// The server gives no ranges that count from the end of an object.
+    no_suffix: AtomicBool,
 }
 
 struct Storage(
@@ -278,6 +285,7 @@ fn new_storage(
         bytes: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
         range_slots: Semaphore::new(MAX_RANGE_REQUESTS),
+        no_suffix: AtomicBool::new(false),
     };
     Ok(ResourceArc::new(Storage(
         Mutex::new(Some(Arc::new(remote))),
@@ -391,10 +399,7 @@ fn file_open_object(
     let client = storage.get()?;
     check_key(&key)?;
     request::submit(env, owner, timeout, async move {
-        let identity = client
-            .retry(|| client.discover(&key))
-            .await
-            .map_err(Failure::code)?;
+        let (identity, tail) = client.open(&key).await.map_err(Failure::code)?;
         let size = identity.size;
         let reader = Arc::new(RemoteReader {
             client,
@@ -407,7 +412,10 @@ fn file_open_object(
             .without_segment_cache()
             .with_file_size(size)
             .with_initial_read_size(0)
-            .open_read(reader.clone())
+            .open_read(TailReader {
+                reader: reader.as_ref().clone(),
+                tail,
+            })
             .await
             .map_err(local::read_error)?;
         let footer = opened.footer().clone();
@@ -678,7 +686,145 @@ impl VortexReadAt for RemoteReader {
     }
 }
 
+/// Opens a file with the end of it that came along with its identity. The end is not kept after
+/// that, unless the cache has room for it.
+#[derive(Clone)]
+struct TailReader {
+    reader: RemoteReader,
+    tail: Option<ByteBuffer>,
+}
+
+impl VortexReadAt for TailReader {
+    fn concurrency(&self) -> usize {
+        self.reader.concurrency()
+    }
+
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        self.reader.size()
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        if let Some(tail) = &self.tail
+            && let Some(start) = offset.checked_sub(self.reader.identity.size - tail.len() as u64)
+            && start + length as u64 <= tail.len() as u64
+        {
+            let start = start as usize;
+            let data = aligned(tail.slice_unaligned(start..start + length), alignment);
+            return async move { Ok(data) }.boxed();
+        }
+        self.reader.read_at(offset, length, alignment)
+    }
+}
+
 impl Remote {
+    /// Finds out which object a key has now, and reads its end with the same request where the
+    /// server can do that and the cache does not have it.
+    async fn open(&self, object: &str) -> Result<(Identity, Option<ByteBuffer>), Failure> {
+        let cached = self.cache.lock().is_ok_and(|cache| {
+            cache
+                .entries
+                .iter()
+                .any(|(key, _)| key.object.as_ref() == object && key.end == key.identity.size)
+        });
+        let suffix = AtomicBool::new(!cached && !self.no_suffix.load(Ordering::Relaxed));
+        let slot = if suffix.load(Ordering::Relaxed) {
+            self.range_slots.acquire().await.ok()
+        } else {
+            None
+        };
+        let opened = self
+            .retry(|| async {
+                // Only the first attempt, in case it is the kind of range that fails.
+                if !suffix.swap(false, Ordering::Relaxed) {
+                    return Ok((self.discover(object).await?, None));
+                }
+                match self.fetch_tail(object).await {
+                    Ok((identity, tail)) => Ok((identity, Some(tail))),
+                    Err(Failure::InvalidResponse) => {
+                        let identity = self.discover(object).await?;
+                        // An empty object has no range at all.
+                        if identity.size > 0 {
+                            self.no_suffix.store(true, Ordering::Relaxed);
+                        }
+                        Ok((identity, None))
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .await;
+        drop(slot);
+        let (identity, tail) = opened?;
+        if let Some(tail) = &tail
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            let key = RangeKey {
+                object: object.into(),
+                identity: identity.clone(),
+                start: identity.size - tail.len() as u64,
+                end: identity.size,
+            };
+            cache.insert(key, tail.clone(), self.cache_bytes);
+        }
+        Ok((identity, tail))
+    }
+
+    /// Reads the last `TAIL` bytes of an object, or all of a smaller one. A server that does not
+    /// send exactly these gives `InvalidResponse`.
+    async fn fetch_tail(&self, object: &str) -> Result<(Identity, ByteBuffer), Failure> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match &self.store {
+            Store::Http { client, base } => {
+                let response = client
+                    .get(object_url(base, object)?)
+                    .header(RANGE, format!("bytes=-{TAIL}"))
+                    .header(ACCEPT_ENCODING, "identity")
+                    .send()
+                    .await
+                    .map_err(|_| Failure::Temporary)?;
+                if response.status() == StatusCode::NOT_IMPLEMENTED {
+                    return Err(Failure::InvalidResponse);
+                }
+                let tail = |size: u64| size.saturating_sub(TAIL)..size;
+                let (size, etag) = validate_http(&response, tail, None)?;
+                let identity = Identity {
+                    size,
+                    etag: Some(etag),
+                    version: None,
+                };
+                let data = read_http(response, size.min(TAIL) as usize, &self.bytes).await?;
+                Ok((identity, data))
+            }
+            Store::S3(store) => {
+                let options = GetOptions {
+                    range: Some(GetRange::Suffix(TAIL)),
+                    ..Default::default()
+                };
+                let response = store
+                    .client
+                    .get_opts(&object_path(object)?, options)
+                    .await
+                    .map_err(|error| match store_error(&error, false) {
+                        Failure::Temporary if is_range_error(&error.to_string()) => {
+                            Failure::InvalidResponse
+                        }
+                        code => code,
+                    })?;
+                let identity = s3_identity(&response.meta)?;
+                let size = identity.size;
+                if response.range != (size.saturating_sub(TAIL)..size) {
+                    return Err(Failure::InvalidResponse);
+                }
+                let data = read_s3(response, size.min(TAIL) as usize, &self.bytes).await?;
+                Ok((identity, data))
+            }
+        }
+    }
+
     fn cached(&self, key: &RangeKey) -> Option<ByteBuffer> {
         let cache = self.cache.lock().ok()?;
         let (range, data) = cache.entries.iter().find(|(range, _)| range.covers(key))?;
@@ -762,7 +908,7 @@ impl Remote {
                     .send()
                     .await
                     .map_err(|_| Failure::Temporary)?;
-                let (size, etag) = validate_http(&response, 0..1, None)?;
+                let (size, etag) = validate_http(&response, |_| 0..1, None)?;
                 read_http(response, 1, &self.bytes).await?;
                 Ok(Identity {
                     size,
@@ -776,15 +922,7 @@ impl Remote {
                     .head(&object_path(object)?)
                     .await
                     .map_err(|error| store_error(&error, false))?;
-                let etag = meta.e_tag.filter(|etag| strong_etag(etag));
-                if etag.is_none() && meta.version.is_none() {
-                    return Err(Failure::InvalidResponse);
-                }
-                Ok(Identity {
-                    size: meta.size,
-                    etag,
-                    version: meta.version,
-                })
+                s3_identity(&meta)
             }
         }
     }
@@ -804,7 +942,7 @@ impl Remote {
                     .send()
                     .await
                     .map_err(|_| Failure::Temporary)?;
-                validate_http(&response, range, Some(&key.identity))?;
+                validate_http(&response, |_| range, Some(&key.identity))?;
                 read_http(response, length, &self.bytes).await
             }
             Store::S3(store) => {
@@ -841,21 +979,7 @@ impl Remote {
                 if response.range != range {
                     return Err(Failure::InvalidResponse);
                 }
-                let mut stream = response.into_stream();
-                let mut bytes =
-                    ByteBufferMut::with_capacity_aligned(length, Alignment::DEFAULT_ALIGNMENT);
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(|_| Failure::Temporary)?;
-                    self.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    if bytes.len().saturating_add(chunk.len()) > length {
-                        return Err(Failure::InvalidResponse);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                if bytes.len() != length {
-                    return Err(Failure::Temporary);
-                }
-                Ok(bytes.freeze())
+                read_s3(response, length, &self.bytes).await
             }
         }
     }
@@ -876,9 +1000,10 @@ fn object_url(base: &Url, object: &str) -> Result<Url, Failure> {
     Ok(url)
 }
 
+/// Checks a response with a part of an object. `range` gives the part from the size of the object.
 fn validate_http(
     response: &reqwest::Response,
-    range: Range<u64>,
+    range: impl FnOnce(u64) -> Range<u64>,
     expected: Option<&Identity>,
 ) -> Result<(u64, String), Failure> {
     let status = response.status();
@@ -915,6 +1040,7 @@ fn validate_http(
     let (start, end) = interval.split_once('-').ok_or(Failure::InvalidResponse)?;
     let parsed = |value: &str| value.parse::<u64>().map_err(|_| Failure::InvalidResponse);
     let size = parsed(size)?;
+    let range = range(size);
     if parsed(start)? != range.start
         || parsed(end)?.checked_add(1) != Some(range.end)
         || size < range.end
@@ -969,6 +1095,51 @@ async fn read_http(
         return Err(Failure::Temporary);
     }
     Ok(bytes.freeze())
+}
+
+fn s3_identity(meta: &ObjectMeta) -> Result<Identity, Failure> {
+    let etag = meta.e_tag.clone().filter(|etag| strong_etag(etag));
+    if etag.is_none() && meta.version.is_none() {
+        return Err(Failure::InvalidResponse);
+    }
+    Ok(Identity {
+        size: meta.size,
+        etag,
+        version: meta.version.clone(),
+    })
+}
+
+async fn read_s3(response: GetResult, length: usize, measured: &AtomicU64) -> RangeResult {
+    let mut stream = response.into_stream();
+    let mut bytes = ByteBufferMut::with_capacity_aligned(length, Alignment::DEFAULT_ALIGNMENT);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Failure::Temporary)?;
+        measured.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if bytes.len().saturating_add(chunk.len()) > length {
+            return Err(Failure::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != length {
+        return Err(Failure::Temporary);
+    }
+    Ok(bytes.freeze())
+}
+
+/// Whether a store refused a range, or sent something else. The client has no type for this.
+/// Other errors are tried again, without the range.
+fn is_range_error(text: &str) -> bool {
+    [
+        "status code: 400",
+        "status code: 416",
+        "status code: 501",
+        "Received non-partial response",
+        "Content-Range header",
+        "CONTENT_RANGE header",
+        "Requested ",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 fn store_error(error: &object_store::Error, writing: bool) -> Failure {

@@ -106,7 +106,7 @@ defmodule Vortex.TelemetryTest do
     assert Enum.any?(open_events, fn
              {[:vortex, :storage, :transfer], %{attempts: a, bytes_transferred: b},
               %{backend: :http, operation: :open, outcome: :ok}} ->
-               a >= 2 and b > 0
+               a == 1 and b > 0
 
              _ ->
                false

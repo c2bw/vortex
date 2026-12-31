@@ -19,6 +19,8 @@ not count toward the active-job limits.
 
 Remote reads of nearby segments are merged into requests of up to 1 MiB. A request reads at
 most 64 KiB that no reader has asked for. One client sends up to 32 range requests at once.
+Opening a file takes one request, for its last 64 KiB, or more if its footer is larger. It takes one or
+two more on a server that does not support ranges that count from the end (`bytes=-65535`).
 
 The native library uses its own allocator, mimalloc, for the buffers it reads and decodes. The
 BEAM's allocators and settings do not affect them, and `:erlang.memory/0` does not count them.

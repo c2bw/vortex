@@ -68,7 +68,7 @@ defmodule Vortex.StorageTest do
     assert bytes < size
 
     log = RangeServer.request_log(server)
-    assert [%{method: :GET, headers: %{"range" => "bytes=0-0"}} | reads] = log
+    assert [%{method: :GET, headers: %{"range" => "bytes=-65535"}} | reads] = log
     assert Enum.all?(log, &(&1.method == :GET))
     assert Enum.all?(reads, &(&1.headers["if-match"] == ~s("fixture-v1")))
     refute inspect(remote) =~ "events.vortex"
@@ -203,8 +203,9 @@ defmodule Vortex.StorageTest do
       RangeServer.clear_requests(server)
       RangeServer.fault(server, fault)
       assert {:error, %Error{code: :io}} = Vortex.open(source)
-      # Non-transient protocol violations must not retry.
-      assert length(RangeServer.request_log(server)) == 1
+      # Non-transient protocol violations must not retry, apart from asking without a suffix.
+      ranges = for request <- RangeServer.request_log(server), do: request.headers["range"]
+      assert ranges == ["bytes=-65535", "bytes=0-0"]
     end
 
     for fault <- [:unauthorized, :forbidden] do
@@ -276,6 +277,127 @@ defmodule Vortex.StorageTest do
     [e1, e2, e3] = exhausted
     assert e2.at_ms - e1.at_ms >= 20
     assert e3.at_ms - e2.at_ms >= 45
+  end
+
+  describe "opening a remote file" do
+    @tail "bytes=-65535"
+
+    setup do
+      numbers = Array.from_buffer!(:crypto.strong_rand_bytes(400_000), :i64)
+      large = Array.to_binary!(Array.from_columns!(a: numbers), compression: :none)
+      small = Array.to_binary!(Array.from_columns!(a: [1, nil, 3]), compression: :none)
+      %{files: [large: large, small: small]}
+    end
+
+    defp serve(bytes, opts) do
+      server = RangeServer.start(bytes)
+      on_exit(fn -> RangeServer.stop(server) end)
+
+      s3 = [backend: :s3, bucket: "b", region: "us-east-1", credentials: {"k", "secret"}]
+      {backend, opts} = Keyword.pop(opts, :backend, :http)
+      opts = if backend == :s3, do: s3 ++ opts, else: opts
+      {:ok, client} = Storage.new([endpoint: elem(server, 3), allow_http: true] ++ opts)
+      {server, client, Storage.object(client, "file.vortex")}
+    end
+
+    defp ranges(server) do
+      log = for request <- RangeServer.request_log(server), do: request.headers["range"] || "head"
+      RangeServer.clear_requests(server)
+      log
+    end
+
+    test "takes one request, and none for the footer again", %{files: files} do
+      for {size, bytes} <- files, backend <- [:http, :s3], cache <- [0, 1_000_000] do
+        {server, client, source} = serve(bytes, backend: backend, cache_bytes: cache)
+        expected = {:binary, bytes} |> Vortex.read!() |> Array.to_columns!()
+        file = Vortex.open!(source)
+        assert ranges(server) == [@tail]
+        assert {:ok, %{requests: 1, bytes_fetched: fetched}} = Storage.stats(client)
+        assert fetched == min(byte_size(bytes), 65_535)
+
+        assert file |> Vortex.read!() |> Array.to_columns!() == expected
+        read = ranges(server)
+        # All of a small file is there already, if it may be kept.
+        if size == :small and cache > 0, do: assert(read == []), else: assert(read != [])
+
+        # What was cached is only checked against the object as it is now.
+        again = Vortex.open!(source)
+        first = if backend == :s3, do: "head", else: "bytes=0-0"
+        assert ranges(server) == if(cache > 0, do: [first], else: [@tail])
+        assert again |> Vortex.read!() |> Array.to_columns!() == expected
+      end
+    end
+
+    test "falls back when a server has no suffix ranges, and remembers it", %{files: files} do
+      faults = [
+        :ignore,
+        :range_not_satisfiable,
+        :not_implemented,
+        :no_content_range,
+        :malformed_range,
+        :wrong_range
+      ]
+
+      for {_, bytes} <- files, backend <- [:http, :s3], fault <- faults do
+        {server, _client, source} = serve(bytes, backend: backend, cache_bytes: 0)
+        RangeServer.fault(server, {:suffix, fault})
+        expected = {:binary, bytes} |> Vortex.read!() |> Array.to_columns!()
+        file = Vortex.open!(source)
+        first = if backend == :s3, do: "head", else: "bytes=0-0"
+        assert [@tail, ^first, "bytes=" <> _] = ranges(server), "#{backend} #{fault}"
+        assert file |> Vortex.read!() |> Array.to_columns!() == expected
+
+        ranges(server)
+        Vortex.open!(source)
+        assert [^first, "bytes=" <> _] = ranges(server), "#{backend} #{fault}"
+      end
+    end
+
+    test "recovers from a server that is busy or drops the end", %{files: files} do
+      for backend <- [:http, :s3], fault <- [:server_error, :rate_limit, :drop_once] do
+        {server, _client, source} = serve(files[:large], backend: backend, cache_bytes: 0)
+        fault = if fault == :drop_once, do: fault, else: {:script, [fault]}
+        RangeServer.fault(server, fault)
+        assert {:ok, _} = Vortex.open(source)
+        assert hd(ranges(server)) == @tail
+
+        # A passing failure says nothing about the ranges of the server.
+        assert {:ok, _} = Vortex.open(source)
+        assert ranges(server) == [@tail]
+      end
+    end
+
+    test "sees a changed object, and its end belongs to the object it was read from", context do
+      [large: v1, small: v2] = context.files
+
+      for backend <- [:http, :s3] do
+        {server, _client, source} = serve(v1, backend: backend, cache_bytes: 10_000_000)
+        old = Vortex.open!(source)
+        RangeServer.replace(server, ~s("fixture-v2"), v2)
+        assert {:error, %Error{code: :source_changed}} = Vortex.read(old)
+        assert source |> Vortex.read!() |> Array.to_columns!() == %{"a" => [1, nil, 3]}
+      end
+    end
+
+    test "keeps its errors for missing, refused, empty and damaged objects", %{files: files} do
+      for backend <- [:http, :s3] do
+        {server, _client, source} = serve(files[:large], backend: backend)
+
+        for {fault, code} <- [unauthorized: :permission_denied, forbidden: :permission_denied] do
+          RangeServer.fault(server, fault)
+          assert {:error, %Error{code: ^code}} = Vortex.open(source)
+          assert ranges(server) == [@tail]
+        end
+
+        RangeServer.fault(server, nil)
+
+        for bytes <- [binary_part(files[:large], 0, 100_000), "short"] do
+          RangeServer.replace(server, ~s("cut"), bytes)
+          assert {:error, %Error{code: code}} = Vortex.open(source)
+          assert {:error, %Error{code: ^code}} = Vortex.open({:binary, bytes})
+        end
+      end
+    end
   end
 
   test "E2 independent clients isolate caches", %{server: server} do

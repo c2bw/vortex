@@ -248,7 +248,7 @@ defmodule Vortex.S3Test do
     assert {:error, %Error{code: :permission_denied}} =
              Vortex.open(Storage.object(mid_client, mid_key))
 
-    assert {:ok, %{requests: 2}} = Storage.stats(mid_client)
+    assert {:ok, %{requests: 1}} = Storage.stats(mid_client)
 
     assert :ok = Vortex.close(file_a)
     assert :ok = Vortex.close(file_b)

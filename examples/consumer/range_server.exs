@@ -109,6 +109,8 @@ defmodule Vortex.Test.RangeServer do
   end
 
   defp next_fault(:drop_once), do: {:drop_once, nil}
+  # Only for a range that counts from the end.
+  defp next_fault({:suffix, _} = fault), do: {fault, fault}
   defp next_fault({:script, []}), do: {nil, nil}
   defp next_fault({:script, [head | tail]}), do: {head, {:script, tail}}
   defp next_fault(other), do: {other, other}
@@ -124,6 +126,11 @@ defmodule Vortex.Test.RangeServer do
       error ->
         error
     end
+  end
+
+  defp respond(socket, method, bytes, headers, {:suffix, fault}, etag, ignore_if_match) do
+    fault = if match?("bytes=-" <> _, headers["range"]), do: fault
+    respond(socket, method, bytes, headers, fault, etag, ignore_if_match)
   end
 
   defp respond(socket, method, bytes, headers, {:barrier, owner, tag}, etag, ignore_if_match) do
@@ -168,6 +175,9 @@ defmodule Vortex.Test.RangeServer do
       fault == :rate_limit ->
         send_response(socket, "429 Too Many Requests", ["Retry-After: 0\r\n"], "")
 
+      fault == :not_implemented ->
+        send_response(socket, "501 Not Implemented", [], "")
+
       fault == :range_not_satisfiable ->
         send_response(socket, "416 Range Not Satisfiable", [], "")
 
@@ -186,10 +196,14 @@ defmodule Vortex.Test.RangeServer do
         send_response(socket, "200 OK", headers, "", byte_size(bytes))
 
       true ->
-        [_, start, finish] = Regex.run(~r/\Abytes=(\d+)-(\d+)\z/, headers["range"])
-        start = String.to_integer(start)
-        finish = String.to_integer(finish)
         size = byte_size(bytes)
+
+        {start, finish} =
+          case Regex.run(~r/\Abytes=(\d*)-(\d+)\z/, headers["range"]) do
+            [_, "", count] -> {max(size - String.to_integer(count), 0), size - 1}
+            [_, start, finish] -> {String.to_integer(start), String.to_integer(finish)}
+          end
+
         length = finish - start + 1
         data = binary_part(bytes, start, length)
 
@@ -197,6 +211,7 @@ defmodule Vortex.Test.RangeServer do
           case fault do
             :wrong_range -> "Content-Range: bytes #{start + 1}-#{finish}/#{size}\r\n"
             :malformed_range -> "Content-Range: bytes invalid\r\n"
+            :no_content_range -> ""
             _ -> "Content-Range: bytes #{start}-#{finish}/#{size}\r\n"
           end
 
@@ -207,7 +222,9 @@ defmodule Vortex.Test.RangeServer do
             "ETag: #{etag}\r\n"
           end
 
-        resp_headers = [range_header, etag_header]
+        # An S3 client needs the date.
+        date = "Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n"
+        resp_headers = [range_header, etag_header, date]
 
         case fault do
           :drop_once ->
