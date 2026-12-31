@@ -5879,53 +5879,93 @@ fn split(keys: &ArrayRef, rows: &ArrayRef, max_groups: u64) -> Result<Split, Ato
     )
     .map_err(Refusal::code)?;
     let numbers = groups.assign(&fields(keys.clone(), &mut ctx)?, keys.len(), None, &mut ctx)?;
-    let parts = if rows.len() <= u32::MAX as usize {
-        let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups.len];
-        match numbers {
-            None => {
-                if !rows.is_empty() {
-                    members[0] = (0..rows.len() as u32).collect();
-                }
-            }
-            Some(numbers) => {
+    let parts = match numbers {
+        // All rows are in one group, if there are any.
+        _ if groups.len == 1 => vec![compact(rows.clone(), &mut ctx).map_err(read_error)?],
+        None => Vec::new(),
+        Some(numbers) => {
+            let members: Vec<ArrayRef> = if u32::try_from(rows.len()).is_ok() {
+                let mut members: Vec<Vec<u32>> = vec![Vec::new(); groups.len];
                 for (row, group) in numbers.into_iter().enumerate() {
                     members[group as usize].push(row as u32);
                 }
-            }
-        }
-        members
-            .into_iter()
-            .map(|members| {
-                rows.take(row_indices_u32(members))
-                    .and_then(|part| compact(part, &mut ctx))
-                    .map(|part| ResourceArc::new(Array::new(part)))
-            })
-            .collect::<Result<_, _>>()
-            .map_err(read_error)?
-    } else {
-        let mut members: Vec<Vec<u64>> = vec![Vec::new(); groups.len];
-        match numbers {
-            None => {
-                if !rows.is_empty() {
-                    members[0] = (0..rows.len() as u64).collect();
-                }
-            }
-            Some(numbers) => {
+                members.into_iter().map(row_indices_u32).collect()
+            } else {
+                let mut members: Vec<Vec<u64>> = vec![Vec::new(); groups.len];
                 for (row, group) in numbers.into_iter().enumerate() {
                     members[group as usize].push(row as u64);
                 }
-            }
+                members.into_iter().map(row_indices).collect()
+            };
+            split_rows(rows, &members, &mut ctx)?
         }
-        members
-            .into_iter()
-            .map(|members| {
-                rows.take(row_indices(members))
-                    .and_then(|part| compact(part, &mut ctx))
-                    .map(|part| ResourceArc::new(Array::new(part)))
-            })
-            .collect::<Result<_, _>>()
-            .map_err(read_error)?
     };
+    let parts = parts
+        .into_iter()
+        .map(|part| ResourceArc::new(Array::new(part)))
+        .collect();
     let keys = groups.finish(names, &Watch::new(None), &mut ctx)?;
     Ok((ResourceArc::new(Array::new(keys)), parts))
+}
+
+/// Rows from which several threads split a column.
+const SPLIT_ROWS: usize = 65_536;
+/// Groups from which a column is decoded before it is split, and split by several threads. With
+/// fewer, copying the rows takes most of the time, which neither makes faster.
+const SPLIT_GROUPS: usize = 4;
+
+/// Copies the rows of each group. A column is decoded once for all groups, unless there are few,
+/// and only one at a time takes memory beside the result.
+fn split_rows(
+    rows: &ArrayRef,
+    members: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> Result<Vec<ArrayRef>, Atom> {
+    let DType::Struct(names, Nullability::NonNullable) = rows.dtype().clone() else {
+        return split_column(rows, members, ctx);
+    };
+    let mut parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); members.len()];
+    for column in fields(rows.clone(), ctx)? {
+        for (part, column) in parts.iter_mut().zip(split_column(&column, members, ctx)?) {
+            part.push(column);
+        }
+    }
+    let parts = parts.into_iter().zip(members).map(|(columns, members)| {
+        let validity = Validity::NonNullable;
+        StructArray::try_new_with_dtype(columns, names.clone(), members.len(), validity)
+            .map(IntoArray::into_array)
+            .map_err(read_error)
+    });
+    parts.collect()
+}
+
+fn split_column(
+    column: &ArrayRef,
+    members: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> Result<Vec<ArrayRef>, Atom> {
+    let few = members.len() < SPLIT_GROUPS;
+    let column = if few {
+        column.clone()
+    } else if matches!(
+        column.dtype(),
+        DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..)
+    ) {
+        // The columns inside of it are decoded too.
+        compact(column.clone(), ctx).map_err(read_error)?
+    } else {
+        decoded(column, ctx)?
+    };
+    let threads = if few || column.len() < SPLIT_ROWS {
+        1
+    } else {
+        parallel::threads(column.len())
+    };
+    let session = ctx.session().clone();
+    parallel::each(threads, members.iter().collect(), |members: &ArrayRef| {
+        let part = column.take(members.clone());
+        let mut ctx = session.create_execution_ctx();
+        part.and_then(|part| compact(part, &mut ctx))
+            .map_err(read_error)
+    })
 }

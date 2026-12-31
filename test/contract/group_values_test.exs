@@ -357,4 +357,54 @@ defmodule Vortex.GroupValuesTest do
       end
     end
   end
+
+  describe "rows split by :partition_by" do
+    test "are those of each key, in order", %{tmp_dir: dir} do
+      # One key has most of the rows. The larger table is split by several threads.
+      for {count, keys} <- [{70_000, 40}, {300, 100}, {100, 3}, {100, 1}, {0, 1}] do
+        rows =
+          for id <- Enum.take(0..70_000, count) do
+            text = if rem(id, 5) > 0, do: "text #{rem(id, 300)}"
+            longer = if rem(id, 3) == 0, do: "a longer text with the number #{id}"
+
+            %{
+              "key" => if(rem(id, 2) == 0, do: 0, else: rem(id * 7, keys)),
+              "id" => id,
+              "text" => text,
+              "longer" => longer,
+              "on" => if(rem(id, 7) > 0, do: rem(id, 2) == 0),
+              "list" => if(rem(id, 4) > 0, do: List.duplicate(longer, rem(id, 3))),
+              "map" => %{"id" => id, "text" => text}
+            }
+          end
+
+        text = {:nullable, :utf8}
+
+        schema = [
+          key: :i64,
+          id: :i64,
+          text: text,
+          longer: text,
+          on: {:nullable, :bool},
+          list: {:nullable, {:list, text}},
+          map: {:struct, [{"id", :i64}, {"text", text}]}
+        ]
+
+        table = Array.from_rows!(rows, schema: schema)
+        read = table |> open(dir, chunk_rows: 20_000) |> Vortex.collect!()
+
+        for {table, name} <- [{table, "plain"}, {read, "read"}] do
+          folder = Path.join(dir, "#{name} #{count} #{keys}")
+          Vortex.write!(folder, table, partition_by: :key)
+          groups = Enum.group_by(rows, & &1["key"], &Map.delete(&1, "key"))
+          assert length(Path.wildcard(folder <> "/*/*")) == map_size(groups)
+
+          for {key, rows} <- groups do
+            file = Vortex.read!(Path.join(folder, "key=#{key}/part-0.vortex"))
+            assert Array.to_rows!(file) == rows
+          end
+        end
+      end
+    end
+  end
 end
