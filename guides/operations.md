@@ -13,7 +13,8 @@ Keep local files immutable while readers hold them open. Enable `:overwrite` onl
 Use the typed error code to diagnose failures. `:invalid_format` means the file did not open or decode under the pinned engine. `:resource_limit` means an operation exceeded its bounds. For large reads, reduce over a stream or change the applicable budget. Open separate BEAM instances for files from untrusted producers if isolation matters to the application.
 
 A cursor starts with one row split and decodes more at once as its consumer goes on, up to
-four. A filter without a limit and a remote file start with four. All of them are fewer when
+four. With a filter it goes up to two for each native worker, since few rows of each are left.
+A filter without a limit and a remote file start with four. All of them are fewer when
 `:max_bytes` holds fewer splits of the file, and they are retained until they are read. Pass a
 smaller `:max_bytes` to reduce this. Batches cut from a decoded split are returned without a native job, so they do
 not count toward the active-job limits. `Vortex.collect/2` and `Vortex.count/2` start with few

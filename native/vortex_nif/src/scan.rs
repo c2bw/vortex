@@ -253,6 +253,7 @@ impl Plan {
     fn blocks(
         &self,
         file: &VortexFile,
+        max_rows: usize,
         max_bytes: u64,
         prefetch: usize,
     ) -> Result<(Splits<Block>, Pace), Atom> {
@@ -261,15 +262,23 @@ impl Plan {
             (bytes / split_bytes).clamp(1, most as u64) as usize
         };
         let remote = self.file.is_remote();
-        let most = within(max_bytes, READ_AHEAD).max(prefetch);
+        let mut most = within(max_bytes, READ_AHEAD);
+        // Most of the work of a filter is done by the time its rows are there, and they are few.
+        // Splits that are done wait for those before them, so it takes twice the workers.
+        if self.filter.is_some() {
+            let workers = request::executor()?.runtime.metrics().num_workers();
+            most = most.max(within(max_bytes, 2 * workers));
+        }
+        let most = most.max(prefetch);
         let ahead = Ahead {
             // Nothing hides the latency of the first requests but more of them, and one split is
             // seldom enough for a filter, unless there is a limit.
             first: if remote || (self.filter.is_some() && self.limit.is_none()) {
-                most
+                most.min(READ_AHEAD)
             } else {
-                prefetch.max(1)
-            },
+                1
+            }
+            .max(prefetch),
             most,
             known: if remote { REMOTE_KNOWN } else { 1 },
         };
@@ -291,15 +300,19 @@ impl Plan {
             if batch.len() as u64 > limit {
                 batch = batch.slice(0..limit as usize)?;
             }
-            // Filtered rows may keep far more memory alive than they need.
-            let (batch, bytes) = match &session {
-                Some(session) => compact_sparse_with_bytes(session, batch)?,
+            // Filtered rows may keep far more memory alive than they need, and they are decoded
+            // here, on the workers. Others are decoded as they are taken, or those that wait
+            // could take much more memory than their part of the file.
+            match &session {
+                Some(session) => {
+                    let (batch, bytes) = compact_sparse_with_bytes(session, batch)?;
+                    Block::new(batch, bytes, max_bytes).settled(max_rows, max_bytes, session)
+                }
                 None => {
                     let bytes = batch.nbytes();
-                    (batch, bytes)
+                    Ok(Block::new(batch, bytes, max_bytes))
                 }
-            };
-            Ok(Block::new(batch, bytes, max_bytes))
+            }
         });
         Ok((splits, pace))
     }
@@ -852,7 +865,7 @@ fn open_cursor(
     }
     let owner = env.pid();
     let lease = plan.file.lease()?;
-    let (splits, pace) = plan.blocks(&lease, max_bytes, prefetch)?;
+    let (splits, pace) = plan.blocks(&lease, batch_size, max_bytes, prefetch)?;
     let stream = BatchStream {
         splits,
         pace,
