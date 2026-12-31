@@ -31,7 +31,7 @@ use vortex::mask::Mask;
 use vortex::scalar::DecimalValue;
 use vortex::session::VortexSession;
 
-use crate::compact::{compact, compact_slice, compact_sparse};
+use crate::compact::{compact, compact_slice, compact_sparse, decodes_within};
 use crate::group::{Cells, Column, Slot, WIDE, fields, from_decimal, from_float, from_signed};
 use crate::hooks::Fault;
 use crate::local::{engine_error, read_error};
@@ -1471,6 +1471,36 @@ fn compare_row_to_cutoff(
     }
 }
 
+/// The most rows, and the bytes that they may always take, for which `pick_best` decodes them.
+const DECODED_ROWS: usize = 4_096;
+const DECODED_BYTES: u64 = 64 * 1024;
+
+/// How many rows of other files wait before they are sorted into the best, if they are small.
+const WAITING_ROWS: usize = 512;
+
+/// Picks rows that are among the best so far. Those may be compared and picked from many times,
+/// and each time would decode the whole block that encoded rows come from, so few rows are
+/// decoded here, unless they would take noticeably more of `max_bytes`.
+fn pick_best(
+    array: &ArrayRef,
+    indices: ArrayRef,
+    max_bytes: u64,
+    session: &VortexSession,
+    ctx: &mut ExecutionCtx,
+) -> Result<ArrayRef, Atom> {
+    let picked = pick_rows(array, indices, session)?;
+    let most = picked.nbytes().max(DECODED_BYTES.min(max_bytes / 8));
+    if picked.len() > DECODED_ROWS || !decodes_within(&picked, most) {
+        return Ok(picked);
+    }
+    let decoded = compact(picked.clone(), ctx).map_err(read_error)?;
+    Ok(if decoded.nbytes() <= most {
+        decoded
+    } else {
+        picked
+    })
+}
+
 /// The best rows seen so far. Holds at most `count` rows in order, and fewer than that again (or
 /// `max_bytes`) that wait to be sorted into them, so that a large `count` is not sorted anew for
 /// every batch.
@@ -1485,17 +1515,25 @@ struct Best {
     cutoff: Option<Cutoff>,
     /// Later parts, each in order.
     waiting: Vec<Part>,
+    /// How many rows may wait: `count` within a file, where each batch gains from a new cutoff.
+    patience: usize,
 }
 
+/// Keys and rows, in order.
 struct Part {
     keys: ArrayRef,
     rows: ArrayRef,
-    sorted: bool,
+    /// The size of both, which takes a while to add up.
+    nbytes: u64,
 }
 
 impl Part {
-    fn nbytes(&self) -> u64 {
-        self.keys.nbytes() + self.rows.nbytes()
+    fn new(keys: ArrayRef, rows: ArrayRef) -> Self {
+        Self {
+            nbytes: keys.nbytes() + rows.nbytes(),
+            keys,
+            rows,
+        }
     }
 }
 
@@ -1518,6 +1556,7 @@ impl Best {
             held: None,
             cutoff: None,
             waiting: Vec::new(),
+            patience: count,
         })
     }
 
@@ -1589,18 +1628,9 @@ impl Best {
                 }
             };
             if let Some(idx) = winning_idx {
-                let keys = pick_rows(keys, idx.clone(), session)?;
-                let rows = pick_rows(rows, idx, session)?;
-                self.add(
-                    Part {
-                        keys,
-                        rows,
-                        sorted: true,
-                    },
-                    watch,
-                    session,
-                    ctx,
-                )?;
+                let keys = pick_best(keys, idx.clone(), self.max_bytes, session, ctx)?;
+                let rows = pick_best(rows, idx, self.max_bytes, session, ctx)?;
+                self.add(Part::new(keys, rows), watch, session, ctx)?;
             }
             return Ok(());
         }
@@ -1610,7 +1640,7 @@ impl Best {
             return Ok(());
         }
         let idx = first.into_array();
-        let mut keys_picked = pick_rows(keys, idx.clone(), session)?;
+        let mut keys_picked = pick_best(keys, idx.clone(), self.max_bytes, session, ctx)?;
         let wanted = self.wanted(&keys_picked, ctx)?;
         if wanted > 0 {
             let idx = if wanted < keys_picked.len() {
@@ -1619,17 +1649,8 @@ impl Best {
             } else {
                 idx
             };
-            let rows = pick_rows(rows, idx, session)?;
-            self.add(
-                Part {
-                    keys: keys_picked,
-                    rows,
-                    sorted: true,
-                },
-                watch,
-                session,
-                ctx,
-            )?;
+            let rows = pick_best(rows, idx, self.max_bytes, session, ctx)?;
+            self.add(Part::new(keys_picked, rows), watch, session, ctx)?;
         }
         Ok(())
     }
@@ -1647,16 +1668,15 @@ impl Best {
             return Ok(());
         }
         let waiting_rows: usize = self.waiting.iter().map(|p| p.keys.len()).sum::<usize>() + wanted;
-        let will_settle = self.held.is_none() || waiting_rows >= self.count;
+        let will_settle = self.held.is_none() || waiting_rows >= self.patience;
         let part = if wanted < part.keys.len() {
             if will_settle {
                 // `settle` runs immediately and compacts the surviving rows, so avoid an
                 // extra copy of the slice right before settling.
-                Part {
-                    keys: part.keys.slice(0..wanted).map_err(read_error)?,
-                    rows: part.rows.slice(0..wanted).map_err(read_error)?,
-                    sorted: part.sorted,
-                }
+                Part::new(
+                    part.keys.slice(0..wanted).map_err(read_error)?,
+                    part.rows.slice(0..wanted).map_err(read_error)?,
+                )
             } else {
                 // A copy, because a slice kept in `waiting` would pin the whole part.
                 let first = |array: &ArrayRef, ctx: &mut ExecutionCtx| {
@@ -1665,11 +1685,7 @@ impl Best {
                         .and_then(|array| compact(array, ctx))
                         .map_err(read_error)
                 };
-                Part {
-                    keys: first(&part.keys, ctx)?,
-                    rows: first(&part.rows, ctx)?,
-                    sorted: part.sorted,
-                }
+                Part::new(first(&part.keys, ctx)?, first(&part.rows, ctx)?)
             }
         } else {
             part
@@ -1685,6 +1701,7 @@ impl Best {
         session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> Result<(), Atom> {
+        self.patience = self.count.max(WAITING_ROWS);
         for part in other.held.into_iter().chain(other.waiting) {
             self.add_part(part, watch, session, ctx)?;
         }
@@ -1731,8 +1748,12 @@ impl Best {
     ) -> Result<(), Atom> {
         self.waiting.push(part);
         let rows: usize = self.waiting.iter().map(|part| part.keys.len()).sum();
-        let bytes: u64 = self.waiting.iter().map(Part::nbytes).sum();
-        if self.held.is_none() || rows >= self.count || bytes > self.max_bytes {
+        let bytes: u64 = self.waiting.iter().map(|part| part.nbytes).sum();
+        if self.held.is_none()
+            || rows >= self.patience
+            || (rows >= self.count && bytes > DECODED_BYTES)
+            || bytes > self.max_bytes
+        {
             self.settle(watch, session, ctx)?;
         }
         Ok(())
@@ -1751,7 +1772,7 @@ impl Best {
             let mut parts: Vec<Part> = self.held.take().into_iter().collect();
             parts.append(&mut self.waiting);
             if parts.len() > 1 {
-                let (keys_opt, chosen) = if parts.len() == 2 && parts[0].sorted && parts[1].sorted {
+                let (keys_opt, chosen) = if parts.len() == 2 {
                     let chosen = merge_two_sorted(
                         &parts[0].keys,
                         &parts[1].keys,
@@ -1775,11 +1796,10 @@ impl Best {
                     };
                     let idx = chosen.into_array();
                     let rows = join(parts.into_iter().map(|part| part.rows).collect())?;
-                    parts = vec![Part {
-                        keys: pick_rows(&keys, idx.clone(), session)?,
-                        rows: pick_rows(&rows, idx, session)?,
-                        sorted: true,
-                    }];
+                    parts = vec![Part::new(
+                        pick_best(&keys, idx.clone(), self.max_bytes, session, ctx)?,
+                        pick_best(&rows, idx, self.max_bytes, session, ctx)?,
+                    )];
                 }
             }
             self.held = parts.pop();
@@ -1825,7 +1845,8 @@ impl Best {
         for (row, place) in order.into_iter().enumerate() {
             places[place] = row as u64;
         }
-        held.rows = pick_rows(&rows, row_indices(places), session)?;
+        let rows = pick_rows(&rows, row_indices(places), session)?;
+        *held = Part::new(held.keys.clone(), rows);
         if self.nbytes() > self.max_bytes {
             return Err(atoms::resource_limit());
         }
@@ -1836,7 +1857,7 @@ impl Best {
         self.held
             .iter()
             .chain(&self.waiting)
-            .map(Part::nbytes)
+            .map(|part| part.nbytes)
             .sum()
     }
 }
@@ -1881,12 +1902,14 @@ fn is_single_fixed_key(dtype: &DType, descending: &[bool]) -> bool {
             .is_some_and(|key| is_fixed_dtype(&key))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prefilter_fixed_batch(
     batch: ArrayRef,
     descending: bool,
     count: usize,
     cutoff_active: &AtomicBool,
     cutoff_key: &AtomicU64,
+    max_bytes: u64,
     watch: &Watch,
     session: &VortexSession,
 ) -> Result<Option<Part>, Atom> {
@@ -1938,15 +1961,11 @@ fn prefilter_fixed_batch(
     };
 
     watch.check()?;
-    let picked_keys = pick_rows(&keys, idx.clone(), session)?;
+    let picked_keys = pick_best(&keys, idx.clone(), max_bytes, session, &mut ctx)?;
     drop(keys);
-    let picked_rows = pick_rows(&rows, idx, session)?;
+    let picked_rows = pick_best(&rows, idx, max_bytes, session, &mut ctx)?;
     drop(rows);
-    Ok(Some(Part {
-        keys: picked_keys,
-        rows: picked_rows,
-        sorted: true,
-    }))
+    Ok(Some(Part::new(picked_keys, picked_rows)))
 }
 
 /// Files with fewer rows are read at once: few of them can be left out.
@@ -2093,6 +2112,7 @@ fn scan_top(
                                 count,
                                 &cutoff_active,
                                 &cutoff_key,
+                                max_bytes,
                                 &watch,
                                 &session,
                             )
