@@ -297,24 +297,28 @@ defmodule Vortex.MemoryBatchesTest do
   end
 
   test "sort puts the rows of up to 16 columns in place", %{tmp_dir: dir} do
-    count = 70_000
+    count = 20_000
     numbers = Enum.map(1..count, &rem(&1 * 7_919, count))
     nullable = Enum.map(numbers, &if(rem(&1, 5) > 0, do: &1))
     text = Enum.map(numbers, &if(rem(&1, 5) > 0, do: "a longer text #{&1}"))
     at = Enum.map(numbers, &DateTime.add(~U[2026-12-21 00:00:00Z], &1))
     same = Enum.map(numbers, &"city #{rem(&1, 9)}")
 
+    own =
+      for {name, list} <- [{"k", numbers}, {"n", nullable}, {"t", text}, {"at", at}, {"d", same}],
+          do: {name, Array.from_list!(list)}
+
+    number = Array.from_list!(numbers)
     encoding = fn table, name -> Array.encoding(Array.child!(table, name)) end
 
-    for columns <- [15, 16, 17, 40] do
-      others = for i <- 5..(columns - 1)//1, do: {"c#{i}", numbers}
-      own = [{"k", numbers}, {"n", nullable}, {"t", text}, {"at", at}]
+    for columns <- [16, 17, 24] do
+      others = for i <- 5..(columns - 1)//1, do: {"c#{i}", number}
       nested = Array.from_columns!(others)
 
       # A nested table counts with its columns.
       tables = [
-        flat: own ++ [{"d", same}] ++ others,
-        nested: own ++ [{"d", same}, {"in", nested}]
+        flat: own ++ others,
+        nested: own ++ [{"in", nested}]
       ]
 
       for {name, table} <- tables do

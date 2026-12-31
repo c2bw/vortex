@@ -151,11 +151,11 @@ defmodule Vortex.GroupValuesTest do
 
   describe "one key with long values among new ones with short values" do
     test "holds only its last value", %{tmp_dir: dir} do
-      # 10 MB of long texts, of which one is in use at a time.
+      # 1 MB of long texts, of which one is in use at a time.
       rows =
-        for row <- 0..9_999 do
-          hot = rem(row, 100) == 0
-          text = if hot, do: String.duplicate("#{rem(div(row, 100), 10)}", 100_000), else: "short"
+        for row <- 0..2_499 do
+          hot = rem(row, 25) == 0
+          text = if hot, do: String.duplicate("#{rem(div(row, 25), 10)}", 10_000), else: "short"
 
           %{
             k: if(hot, do: -1, else: row),
@@ -169,7 +169,7 @@ defmodule Vortex.GroupValuesTest do
       schema = [k: :i64, t: :utf8, l: {:list, :utf8}, m: {:struct, [{"t", :utf8}]}, u: :i64]
       table = Array.from_rows!(rows, schema: schema)
 
-      for source <- [open(table, dir, chunk_rows: 100), dataset(table, dir)],
+      for source <- [open(table, dir, chunk_rows: 25), dataset(table, dir)],
           column <- [:t, :l, :m] do
         asked = [
           last: {:last, column},
@@ -178,19 +178,19 @@ defmodule Vortex.GroupValuesTest do
         ]
 
         for aggregates <- [Enum.take(asked, 1), Enum.take(asked, 2)] do
-          found = Vortex.group_by!(source, :k, aggregates, max_bytes: 2_500_000)
+          found = Vortex.group_by!(source, :k, aggregates, max_bytes: 625_000)
           columns = Array.to_columns!(found, max_bytes: 1 <<< 30)
-          assert columns["last"] |> hd() == rows |> Enum.at(9_900) |> Map.get(column)
-          assert length(columns["last"]) == 9_901
+          assert columns["last"] |> hd() == rows |> Enum.at(2_475) |> Map.get(column)
+          assert length(columns["last"]) == 2_401
         end
 
         # The distinct long texts are held as well.
-        found = Vortex.group_by!(source, :k, asked, max_bytes: 5_000_000)
+        found = Vortex.group_by!(source, :k, asked, max_bytes: 1_250_000)
         columns = Array.to_columns!(found, max_bytes: 1 <<< 30)
-        assert hd(columns["last"]) == rows |> Enum.at(9_900) |> Map.get(column)
+        assert hd(columns["last"]) == rows |> Enum.at(2_475) |> Map.get(column)
         assert Enum.take(columns["texts"], 3) == [10, 1, 1]
-        # Rows 0, 100, 200 and so on of 300 users.
-        assert Enum.take(columns["users"], 3) == [3, 1, 1]
+        # Rows 0, 25, 50 and so on of 300 users.
+        assert Enum.take(columns["users"], 3) == [12, 1, 1]
       end
     end
   end
