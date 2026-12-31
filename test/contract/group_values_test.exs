@@ -149,6 +149,52 @@ defmodule Vortex.GroupValuesTest do
     end
   end
 
+  describe "one key with long values among new ones with short values" do
+    test "holds only its last value", %{tmp_dir: dir} do
+      # 10 MB of long texts, of which one is in use at a time.
+      rows =
+        for row <- 0..9_999 do
+          hot = rem(row, 100) == 0
+          text = if hot, do: String.duplicate("#{rem(div(row, 100), 10)}", 100_000), else: "short"
+
+          %{
+            k: if(hot, do: -1, else: row),
+            t: text,
+            l: [text],
+            m: %{"t" => text},
+            u: rem(row, 300)
+          }
+        end
+
+      schema = [k: :i64, t: :utf8, l: {:list, :utf8}, m: {:struct, [{"t", :utf8}]}, u: :i64]
+      table = Array.from_rows!(rows, schema: schema)
+
+      for source <- [open(table, dir, chunk_rows: 100), dataset(table, dir)],
+          column <- [:t, :l, :m] do
+        asked = [
+          last: {:last, column},
+          users: {:count_distinct, :u},
+          texts: {:count_distinct, :t}
+        ]
+
+        for aggregates <- [Enum.take(asked, 1), Enum.take(asked, 2)] do
+          found = Vortex.group_by!(source, :k, aggregates, max_bytes: 2_500_000)
+          columns = Array.to_columns!(found, max_bytes: 1 <<< 30)
+          assert columns["last"] |> hd() == rows |> Enum.at(9_900) |> Map.get(column)
+          assert length(columns["last"]) == 9_901
+        end
+
+        # The distinct long texts are held as well.
+        found = Vortex.group_by!(source, :k, asked, max_bytes: 5_000_000)
+        columns = Array.to_columns!(found, max_bytes: 1 <<< 30)
+        assert hd(columns["last"]) == rows |> Enum.at(9_900) |> Map.get(column)
+        assert Enum.take(columns["texts"], 3) == [10, 1, 1]
+        # Rows 0, 100, 200 and so on of 300 users.
+        assert Enum.take(columns["users"], 3) == [3, 1, 1]
+      end
+    end
+  end
+
   describe "a condition that all aggregates share" do
     setup %{tmp_dir: dir} do
       rows =

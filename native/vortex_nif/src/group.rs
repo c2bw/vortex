@@ -20,7 +20,9 @@ use vortex::array::arrays::bool::BoolArrayExt;
 use vortex::array::arrays::chunked::ChunkedArraySlotsExt;
 use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::extension::ExtensionArrayExt;
+use vortex::array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex::array::arrays::listview::{ListViewArrayExt, ListViewArraySlotsExt};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::arrays::{
@@ -3568,11 +3570,97 @@ type Place = (u32, u32);
 /// The place of a value that was not found yet.
 const NOWHERE: Place = (u32::MAX, 0);
 
+/// The bytes that each row of a decoded column takes. A few long values among short ones make an
+/// average useless.
+enum Widths {
+    Each(u64),
+    Text(VarBinViewArray),
+    /// Those of nested columns.
+    Rows(Vec<u64>),
+}
+
+impl Widths {
+    fn new(values: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<Self, Atom> {
+        let rows = values.len();
+        Ok(
+            match values
+                .clone()
+                .execute::<Canonical>(ctx)
+                .map_err(read_error)?
+            {
+                Canonical::VarBinView(array) => Self::Text(array),
+                Canonical::Extension(array) => Self::new(array.storage_array(), ctx)?,
+                Canonical::Struct(array) => {
+                    let mut widths = vec![0; rows];
+                    for field in array.iter_unmasked_fields() {
+                        let field = Self::new(field, ctx)?;
+                        for (row, width) in widths.iter_mut().enumerate() {
+                            *width += field.get(row);
+                        }
+                    }
+                    Self::Rows(widths)
+                }
+                Canonical::FixedSizeList(array) => {
+                    let size = array.list_size() as usize;
+                    let elements = Self::new(array.elements(), ctx)?;
+                    if let Self::Each(width) = elements {
+                        return Ok(Self::Each(width * size as u64));
+                    }
+                    let ends = elements.ends(array.elements().len());
+                    let width = |row| ends[(row + 1) * size] - ends[row * size];
+                    Self::Rows((0..rows).map(width).collect())
+                }
+                Canonical::List(array) => {
+                    let ends = Self::new(array.elements(), ctx)?.ends(array.elements().len());
+                    let width = |row| {
+                        let start = array.offset_at(row, ctx);
+                        // Beside its elements, a list has an offset and a size.
+                        16 + ends[start + array.size_at(row, ctx)] - ends[start]
+                    };
+                    Self::Rows((0..rows).map(width).collect())
+                }
+                _ => Self::Each(values.nbytes().div_ceil(rows.max(1) as u64)),
+            },
+        )
+    }
+
+    fn get(&self, row: usize) -> u64 {
+        match self {
+            Self::Each(width) => *width,
+            Self::Text(array) => {
+                let view = &array.views()[row];
+                let long = if view.is_inlined() { 0 } else { view.len() };
+                size_of::<BinaryView>() as u64 + u64::from(long)
+            }
+            Self::Rows(widths) => widths[row],
+        }
+    }
+
+    fn sum(&self, rows: usize) -> u64 {
+        match self {
+            Self::Each(width) => width * rows as u64,
+            _ => (0..rows).map(|row| self.get(row)).sum(),
+        }
+    }
+
+    /// The bytes before each row, and those of all rows.
+    fn ends(&self, rows: usize) -> Vec<u64> {
+        let mut end = 0;
+        let mut ends = Vec::with_capacity(rows + 1);
+        ends.push(0);
+        for row in 0..rows {
+            end += self.get(row);
+            ends.push(end);
+        }
+        ends
+    }
+}
+
 /// The first or last value of each group that is not null. Reading single values of an encoded
 /// column is slow, so those that a batch adds are taken from it together.
 struct Picked {
-    /// Columns that keep no other memory alive, with the average bytes of a row.
-    parts: Vec<(ArrayRef, u64)>,
+    /// Columns that keep no other memory alive.
+    parts: Vec<(ArrayRef, Widths)>,
     places: Vec<Place>,
     /// Bytes of the values in use, and of all.
     used: u64,
@@ -3625,7 +3713,10 @@ impl Picked {
             let before = self.used;
             self.used = value.approx_nbytes() as u64;
             self.stored = self.used;
-            self.parts = vec![(ConstantArray::new(value, 1).into_array(), self.used)];
+            self.parts = vec![(
+                ConstantArray::new(value, 1).into_array(),
+                Widths::Each(self.used),
+            )];
             self.places[0] = (0, 0);
             return Ok(self.used as i64 - before as i64);
         };
@@ -3668,7 +3759,7 @@ impl Picked {
             if *place == NOWHERE {
                 *place = (part, 0);
             } else if last && place.0 != part {
-                self.used -= self.parts[place.0 as usize].1;
+                self.used -= self.parts[place.0 as usize].1.get(place.1 as usize);
                 *place = (part, 0);
             } else {
                 continue;
@@ -3701,10 +3792,12 @@ impl Picked {
             let values = array.take(rows).and_then(|values| compact(values, ctx));
             values.map_err(read_error)?
         };
-        let width = values.nbytes().div_ceil(values.len() as u64);
-        self.used += width * picked.len() as u64;
-        self.stored += width * values.len() as u64;
-        self.parts.push((values, width));
+        let widths = Widths::new(&values, ctx)?;
+        for &(_, group) in &picked {
+            self.used += widths.get(self.places[group as usize].1 as usize);
+        }
+        self.stored += widths.sum(values.len());
+        self.parts.push((values, widths));
         if self.parts.len() > self.most || self.stored > 2 * self.used + PICKED_SLACK {
             self.join(ctx)?;
         }
@@ -3746,10 +3839,10 @@ impl Picked {
         for (row, place) in known.enumerate() {
             *place = (0, row as u32);
         }
-        let width = values.nbytes().div_ceil(values.len().max(1) as u64);
-        self.used = width * values.len() as u64;
+        let widths = Widths::new(&values, ctx)?;
+        self.used = widths.sum(values.len());
         self.stored = self.used;
-        self.parts = vec![(values, width)];
+        self.parts = vec![(values, widths)];
         Ok(())
     }
 
