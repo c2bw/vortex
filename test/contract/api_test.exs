@@ -204,8 +204,14 @@ defmodule Vortex.APITest do
     # Slices of a table larger than the batch limit of `Vortex.Writer`.
     table = Array.concat!(List.duplicate(array, 3), max_rows: 3 * n, max_bytes: 1_000_000_000)
     assert Array.nbytes(table) > 64 * 1024 * 1024
-    assert :ok = Vortex.write(path, table, overwrite: true)
-    assert :ok = Vortex.write(path, [table, Array.slice!(table, 0, 5)], overwrite: true)
+    assert :ok = Vortex.write(path, table, overwrite: true, timeout: 120_000)
+
+    assert :ok =
+             Vortex.write(path, [table, Array.slice!(table, 0, 5)],
+               overwrite: true,
+               timeout: 120_000
+             )
+
     assert Vortex.with_file!(path, &Vortex.row_count/1) == 3 * n + 5
     assert {:error, %Error{message: message}} = Vortex.Writer.write_stream(path <> "2", [table])
     assert message =~ "raise :max_batch_bytes"

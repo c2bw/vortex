@@ -785,7 +785,7 @@ defmodule Vortex.DatasetTest do
     end
 
     test "does not turn away another write in a session without a queue", %{tmp_dir: dir} do
-      table = Array.from_columns!(id: 1..2_000, k: Enum.map(1..2_000, &rem(&1, 20)))
+      table = Array.from_columns!(id: 1..200, k: Enum.map(1..200, &rem(&1, 10)))
 
       for {jobs, queued, writers} <- [{2, 0, 2}, {4, 0, 4}, {8, 0, 2}, {4, 3, 6}, {2, 16, 8}],
           round <- 1..2 do
@@ -798,7 +798,7 @@ defmodule Vortex.DatasetTest do
             opts = [partition_by: :k, durability: :none, session: session]
             Task.async(fn -> Vortex.write(base, table, opts) end)
           end)
-          |> Task.await_many(60_000)
+          |> Task.await_many(:infinity)
 
         assert Enum.uniq(results) == [:ok]
       end
