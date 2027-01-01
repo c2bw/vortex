@@ -2,6 +2,10 @@
 
 Until 1.0, minor versions may change the API. Such changes are listed here.
 
+## 0.1.11 (unreleased)
+
+- **Fixed**: the text `__HIVE_DEFAULT_PARTITION__` in a column of `:partition_by` was read back as null, as its folder had the name that stands for a missing value. It now gets the folder `%5F_HIVE_DEFAULT_PARTITION__`, and `partitions:` of `Vortex.Dataset.open/2` no longer takes that text for a missing value. In datasets written before, the two cannot be told apart.
+
 ## 0.1.10 (2026-12-31)
 
 - **Fixed**: batches of `Vortex.IPC` and `Vortex.Arrow` streams no longer carry the text of rows outside of the batch. A stream of 500,000 URLs in batches of 1,024 takes 17 MB with `Vortex.IPC` instead of 275. Small batches of a file written with `compression: :compact` no longer fail.

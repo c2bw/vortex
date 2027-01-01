@@ -168,15 +168,20 @@ defmodule Vortex.Dataset do
 
   ## Partition columns
 
+  # Written by Hive, Spark and others for a missing value.
+  @null_folder "__HIVE_DEFAULT_PARTITION__"
+
   defp in_folders?(_source, []), do: true
 
   defp in_folders?(source, wanted) do
     folders = folders(source)
     values = Enum.flat_map(folders, &folder_value/1)
 
-    # A value as it was written, or as it stands in the name of the folder.
+    # A value as it was written, or as it stands in the name of the folder. The name for a missing
+    # value is no value.
     Enum.all?(wanted, fn {key, value} ->
-      {key, value} in values or (value != nil and "#{key}=#{value}" in folders)
+      {key, value} in values or
+        (value not in [nil, @null_folder] and "#{key}=#{value}" in folders)
     end)
   end
 
@@ -184,12 +189,13 @@ defmodule Vortex.Dataset do
   defp folders(path) when is_binary(path), do: path |> Path.dirname() |> Path.split()
   defp folders(_source), do: []
 
-  # Written by Hive, Spark and others for a missing value.
-  @null_folder "__HIVE_DEFAULT_PARTITION__"
-
   @doc false
   def folder(key, nil), do: "#{folder_key(key)}=#{@null_folder}"
-  def folder(key, value), do: "#{folder_key(key)}=#{escape(to_string(value))}"
+  def folder(key, value), do: "#{folder_key(key)}=#{value |> to_string() |> folder_text()}"
+
+  # The same text as a value, which must not become a missing one.
+  defp folder_text(@null_folder = "_" <> rest), do: "%5F" <> rest
+  defp folder_text(text), do: escape(text)
 
   # A folder whose name starts with a dot is hidden.
   defp folder_key("." <> rest), do: "%2E" <> escape(rest)

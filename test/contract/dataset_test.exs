@@ -682,6 +682,67 @@ defmodule Vortex.DatasetTest do
       assert Enum.map(Vortex.schema(Dataset.open!(base)), &elem(&1, 0)) == ["id", "a/b", "a b"]
     end
 
+    test "keeps text apart from missing values that share its name for folders", %{tmp_dir: dir} do
+      null = "__HIVE_DEFAULT_PARTITION__"
+      text = {:nullable, :utf8}
+      # The encoded name as text, and names that differ a little, are values of their own.
+      values = [
+        null,
+        nil,
+        "%5F_HIVE_DEFAULT_PARTITION__",
+        String.downcase(null),
+        null <> "_",
+        nil
+      ]
+
+      rows =
+        for {value, id} <- Enum.with_index(values), do: %{"id" => id, "k" => value, "l" => null}
+
+      base = Path.join(dir, "text and null")
+      Vortex.write!(base, rows, partition_by: [:k, :l], schema: [id: :i64, k: text, l: text])
+
+      # Others read the folder of missing values, which has nothing else.
+      assert [missing] = Path.wildcard(Path.join(base, "k=#{null}/*/*.vortex"))
+      assert columns(Vortex.read!(missing)) == %{"id" => [1, 5]}
+
+      read =
+        &(&1 |> Vortex.collect!() |> Array.to_rows!() |> Enum.sort_by(fn row -> row["id"] end))
+
+      dataset = Dataset.open!(base)
+      assert read.(dataset) == rows
+
+      for value <- Enum.uniq(values) do
+        expected = Enum.filter(rows, &(&1["k"] == value))
+
+        filter =
+          if value, do: Vortex.expr(k == ^value and l == ^null), else: Vortex.expr(is_nil(k))
+
+        assert dataset |> Vortex.filter(filter) |> read.() == expected
+
+        # These may also be given as they stand in the names of folders, as the encoded one does.
+        if value != "%5F_HIVE_DEFAULT_PARTITION__",
+          do: assert(base |> Dataset.open!(partitions: [k: value]) |> read.() == expected)
+      end
+
+      assert dataset |> Vortex.filter(Vortex.expr(not is_nil(k))) |> Vortex.count!() == 4
+      assert code(Dataset.open(base, partitions: [l: nil])) == :not_found
+    end
+
+    test "writes missing values alone as Hive does", %{tmp_dir: dir} do
+      base = Path.join(dir, "null")
+      schema = [id: :i64, n: {:nullable, :i64}]
+      Vortex.write!(base, [%{id: 1, n: nil}, %{id: 2, n: 7}], partition_by: :n, schema: schema)
+      assert File.exists?(Path.join(base, "n=__HIVE_DEFAULT_PARTITION__/part-0.vortex"))
+
+      assert base |> Dataset.open!() |> Vortex.collect!() |> columns() |> Map.fetch!("n") == [
+               7,
+               nil
+             ]
+
+      # A name of a folder is no value of it.
+      assert code(Dataset.open(base, partitions: [n: "__HIVE_DEFAULT_PARTITION__"])) == :not_found
+    end
+
     test "streams batches and queries", %{tmp_dir: dir} do
       base = Path.join(dir, "stream")
       batches = Stream.map(1..20, fn n -> [id: [n, n + 100], shard: [rem(n, 3), 7]] end)
